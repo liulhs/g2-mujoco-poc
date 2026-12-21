@@ -33,6 +33,11 @@ TCP_SITE = "tcp_r"
 COUPLED_MARGIN = 0.02      # rad, same idea as the MoveIt plugins' margin
 ENV_CLEARANCE = 0.05       # m, required distance robot <-> workcell
 SELF_CLEARANCE = 0.02      # m, required distance between non-neighbouring robot parts
+# m, required distance between the forearm camera (with its bracket) and its own arm's links 6 and 7.
+# The bracket is a printed part that stands 11 to 37 mm off the wrist over the wrist's range, never in
+# contact; the forearm camera study required 10 mm for bracket clearances. At SELF_CLEARANCE this pair
+# alone would forbid about 40 % of arm postures. Every other pair keeps SELF_CLEARANCE.
+CAMERA_WRIST_CLEARANCE = 0.01
 HAND_CLEARANCE = 0.005     # m, the two cupped grippers sit ~1 cm apart but must never touch
 MAX_WAIST_SHIFT = 0.13     # m, horizontal shift of body_link5 from its upright position
 MAX_TORSO_TILT = np.deg2rad(10.0)
@@ -63,6 +68,14 @@ def on_robot_branch(q: dict[str, float]) -> bool:
     return all(q[n] < 0.0 for n in SHOULDER_J2 if n in q)
 
 
+# Geom name prefixes g2_model gives a flange-mounted tool (scoop) and the forearm camera with its
+# bracket. Tool pieces sit on arm_<side>_end_link and are that arm's hand, as the gripper_<side>_*
+# bodies are on the Omnipicker model; camera pieces sit on arm_<side>_link5.
+TOOL_GEOM = "tool_"
+CAMERA_GEOM = "fcam_"
+CAMERA_WRIST_LINKS = ("_link6", "_link7")   # own-arm links the camera is held to at CAMERA_WRIST_CLEARANCE
+
+
 def _side(body_name: str) -> str:
     if body_name.startswith(("arm_r", "gripper_r")):
         return "R"
@@ -90,6 +103,7 @@ class Checker:
     robot_geoms: list[int] = field(init=False)
     self_pairs: list[tuple[int, int]] = field(init=False)
     hand_pairs: list[tuple[int, int]] = field(init=False)
+    pair_credit: dict[tuple[int, int], float] = field(init=False)
     upright_waist_b: np.ndarray = field(init=False)
 
     def __post_init__(self) -> None:
@@ -104,10 +118,12 @@ class Checker:
         self.env_geoms = [g for g in range(m.ngeom) if m.geom_bodyid[g] == 0 and m.geom(g).name != "floor"]
         self.robot_geoms = [g for g in range(m.ngeom) if m.geom_bodyid[g] != 0 and m.geom_contype[g] != 0]
         pairs = self._self_pairs()
-        name = lambda g: m.body(m.geom_bodyid[g]).name  # noqa: E731
-        is_hand_pair = lambda a, b: {name(a)[:9], name(b)[:9]} == {"gripper_l", "gripper_r"}  # noqa: E731
+        is_hand_pair = lambda a, b: {self.hand_side(a), self.hand_side(b)} == {"L", "R"}  # noqa: E731
         self.hand_pairs = [(a, b) for a, b in pairs if is_hand_pair(a, b)]
         self.self_pairs = [(a, b) for a, b in pairs if not is_hand_pair(a, b)]
+        # Self pairs with a smaller requirement than SELF_CLEARANCE, and by how much (see min_distance).
+        self.pair_credit = {p: SELF_CLEARANCE - CAMERA_WRIST_CLEARANCE for p in self.self_pairs
+                            if self.camera_wrist_pair(*p)}
         mujoco.mj_forward(m, self.data)
         self.upright_waist_b = self._in_base(self.data.xpos[m.body("body_link5").id])[:2].copy()
 
@@ -117,6 +133,51 @@ class Checker:
         return R.T @ (p - self.data.xpos[b])
 
     # -- geometry helpers ---------------------------------------------------
+    def hand_side(self, geom: int) -> str | None:
+        """"L" / "R" for a geom of a hand (Omnipicker body, or a piece of a flange-mounted tool), else None."""
+        body = self.model.body(self.model.geom_bodyid[geom]).name
+        gname = self.model.geom(geom).name
+        for side in ("l", "r"):
+            if body.startswith(f"gripper_{side}") or gname.startswith(f"{TOOL_GEOM}{side}_"):
+                return side.upper()
+        return None
+
+    def attachment(self, geom: int) -> str | None:
+        """"tool" for a piece of a flange-mounted tool, "camera" for a forearm camera or bracket piece,
+        None for the robot's own geoms (arm links, Omnipicker, body)."""
+        gname = self.model.geom(geom).name
+        return "tool" if gname.startswith(TOOL_GEOM) else "camera" if gname.startswith(CAMERA_GEOM) else None
+
+    def same_arm_pair(self, a: int, b: int) -> bool:
+        """Whether two geoms of one arm are checked against each other (at SELF_CLEARANCE, except
+        the camera vs. links 6 and 7: CAMERA_WRIST_CLEARANCE).
+
+        A scoop reaches 0.4 to 0.5 m past the flange and can fold back into its own upper arm, and
+        the camera bracket stands off the forearm, so every tool or camera piece is checked against
+        the other parts of its own arm: scoop vs. links 1 to 6 and vs. the camera, camera vs. links
+        1 to 4, 6 and 7. Not checked:
+        - link vs. link (as on the Omnipicker model; with no attachment nothing else is left);
+        - two pieces of the same attachment (one rigid part);
+        - a piece vs. the link it is rigidly fixed to (scoop vs. link 7, which carries the flange;
+          camera vs. link 5): their distance never changes, and the mount touches the link there
+          by construction.
+        """
+        ka, kb = self.attachment(a), self.attachment(b)
+        if ka == kb:
+            return False
+        m = self.model
+        return m.body_weldid[m.geom_bodyid[a]] != m.body_weldid[m.geom_bodyid[b]]
+
+    def camera_wrist_pair(self, a: int, b: int) -> bool:
+        """A forearm camera or bracket piece and link 6 or 7 of the same arm."""
+        m = self.model
+        ka, kb = self.attachment(a), self.attachment(b)
+        if {ka, kb} != {"camera", None}:
+            return False
+        cam, link = (a, b) if ka == "camera" else (b, a)
+        nc, nl = m.body(m.geom_bodyid[cam]).name, m.body(m.geom_bodyid[link]).name
+        return _side(nc) == _side(nl) != "B" and nl.endswith(CAMERA_WRIST_LINKS)
+
     def _chain(self, body: int) -> set[int]:
         out = set()
         while body != 0:
@@ -127,8 +188,10 @@ class Checker:
     def _self_pairs(self) -> list[tuple[int, int]]:
         """Both arms/grippers vs. torso/head/chassis, and right arm vs. left arm.
 
-        Skipped: geoms on the same arm (official hulls of neighbouring links overlap by
+        Skipped: link geoms on the same arm (official hulls of neighbouring links overlap by
         design) and each arm's first link vs. the torso link it is mounted on.
+        A flange-mounted tool and a forearm camera are on arm bodies, so they are in all of
+        these pairs, and in the same-arm pairs of same_arm_pair().
         """
         m = self.model
         name = lambda g: m.body(m.geom_bodyid[g]).name  # noqa: E731
@@ -138,6 +201,8 @@ class Checker:
                 na, nb = name(a), name(b)
                 sa, sb = _side(na), _side(nb)
                 if sa == sb:
+                    if sa != "B" and self.same_arm_pair(a, b):
+                        pairs.append((a, b))
                     continue
                 arm, other = (na, nb) if sa != "B" else (nb, na)
                 if arm.endswith(("_link1", "_link2")) and other in ("arm_base_link", "body_link5"):
@@ -168,6 +233,12 @@ class Checker:
         mujoco.mj_kinematics(m, d)
 
     def min_distance(self, pairs: list[tuple[int, int]], cutoff: float) -> tuple[float, tuple[int, int]]:
+        """Smallest distance over the pairs (at most cutoff), and the pair.
+
+        A pair in pair_credit is required to keep less than SELF_CLEARANCE; its distance is returned
+        with the difference added, so that every caller can go on comparing the result with
+        SELF_CLEARANCE. For such a pair the result is that much larger than the true distance
+        (camera vs. own links 6 and 7: +10 mm). The Omnipicker model has no such pair."""
         best, arg = cutoff, (-1, -1)
         fromto = np.zeros(6)
         if not pairs:
@@ -178,6 +249,8 @@ class Checker:
                - self.model.geom_rbound[pa[:, 0]] - self.model.geom_rbound[pa[:, 1]])
         for a, b in pa[gap < cutoff]:
             dist = mujoco.mj_geomDistance(self.model, self.data, a, b, cutoff, fromto)
+            if self.pair_credit:
+                dist += self.pair_credit.get((int(a), int(b)), 0.0)
             if dist < best:
                 best, arg = dist, (a, b)
         return best, arg

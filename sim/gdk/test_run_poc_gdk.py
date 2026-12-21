@@ -32,12 +32,15 @@ SERVO_MODE = 5  # GDK 2.6.3 reports mode=5 (G2 servo) on the real robot
 
 class FakeRobot:
     def __init__(self, arm_type: str | None = "crs", mode: int = SERVO_MODE, rc: int = 0,
-                 gripper_works: bool = True, end_model: str | None = "omnipicker") -> None:
+                 gripper_works: bool = True, end_model: str | None = "omnipicker",
+                 end_models: dict | None = None) -> None:
         self.q = {n: 0.0 for n in rp.COMMANDED}
         self.grip = 0.0
         self.log: list[str] = []
         self.arm_type, self.mode, self.rc, self.gripper_works = arm_type, mode, rc, gripper_works
         self.end_model = end_model
+        self.end_models = end_models      # exact left_end_model / right_end_model fields, when given
+        self.end_state_reads = 0
 
     def get_joint_states(self) -> dict:
         return {"states": [{"name": n, "motor_position": v} for n, v in self.q.items()]}
@@ -59,13 +62,16 @@ class FakeRobot:
         return 0
 
     def get_end_state(self) -> dict:
+        self.end_state_reads += 1
         return {f"{side}_end_state": {"end_states": [{"position": self.grip}]} for side in ("left", "right")}
 
     def get_whole_body_status(self) -> dict:
         st = {"right_arm_error": 0, "right_arm_estop": False}
         if self.arm_type:
             st["right_arm_type"] = self.arm_type
-        if self.end_model:
+        if self.end_models is not None:
+            st.update(self.end_models)
+        elif self.end_model:
             st["left_end_model"] = st["right_end_model"] = self.end_model
         return st
 
@@ -424,3 +430,200 @@ def test_until_stops_after_named_waypoint(monkeypatch: pytest.MonkeyPatch, tmp_p
 
 def test_until_unknown_waypoint_refused(tmp_path: Path) -> None:
     assert rp.main(["--waypoints", str(_doc(tmp_path)), "--until", "NOPE"]) == 2
+
+
+# ---- flange-mounted scoops: no gripper ---------------------------------------------------------------------------
+SCOOP = "reve_s125"
+NO_GRIPPER = dict(left_end_model="", right_end_model="none")
+CONFIRM_SCOOP = ("--confirm-end-effector", SCOOP)
+
+
+def _scoop_doc(tmp_path: Path, end_effector: str = SCOOP, with_gripper_field: bool = False) -> Path:
+    """The plan of _doc as a scoop plan: same poses, no gripper values (or stale ones, which must be ignored)."""
+    doc = json.loads(_doc(tmp_path).read_text())
+    doc["expected_end_effector"] = end_effector
+    for w in doc["waypoints"]:
+        if not with_gripper_field:
+            del w["gripper"]
+    p = tmp_path / "scoop.json"
+    p.write_text(json.dumps(doc))
+    return p
+
+
+def _gripper_calls(robot: FakeRobot) -> int:
+    """Gripper commands sent plus gripper state reads."""
+    return sum(e.startswith("grip:") for e in robot.log) + robot.end_state_reads
+
+
+@pytest.mark.parametrize("with_gripper_field", [False, True])
+def test_scoop_plan_has_no_gripper_steps(tmp_path: Path, with_gripper_field: bool) -> None:
+    plan = rp.load_plan(_scoop_doc(tmp_path, with_gripper_field=with_gripper_field))
+    assert not plan.has_gripper and plan.expected_end_effector == SCOOP
+    steps = rp.plan_steps(plan.moves, plan.moves[0].joints, 0.3, plan.has_gripper)
+    assert [(s.kind, s.name) for s in steps] == [("joints", "A"), ("joints", "B")]
+
+
+def test_omnipicker_plan_keeps_its_gripper_steps(tmp_path: Path) -> None:
+    plan = rp.load_plan(_doc(tmp_path))
+    assert plan.has_gripper and plan.expected_end_effector == "omnipicker"
+    with_default = rp.plan_steps(plan.moves, plan.moves[0].joints, 0.3)
+    assert with_default == rp.plan_steps(plan.moves, plan.moves[0].joints, 0.3, plan.has_gripper)
+    assert [s.kind for s in with_default] == ["gripper", "joints", "gripper", "gripper", "joints"]
+
+
+def test_omnipicker_plan_still_needs_gripper_values(tmp_path: Path) -> None:
+    doc = json.loads(_doc(tmp_path).read_text())
+    del doc["waypoints"][1]["gripper"]
+    p = tmp_path / "nogrip.json"
+    p.write_text(json.dumps(doc))
+    with pytest.raises(KeyError):
+        rp.load_plan(p)
+
+
+def test_scoop_dry_run_lists_no_gripper_step(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("INFO", logger="g2_poc"):
+        assert rp.main(["--waypoints", str(_scoop_doc(tmp_path))]) == 0
+    assert "[grippers]" not in caplog.text and "no gripper steps" in caplog.text
+
+
+def test_scoop_execute_sends_no_gripper_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    robot = FakeRobot(end_models=NO_GRIPPER)
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE, "", ""])
+    assert _run(_scoop_doc(tmp_path), *CONFIRM_SCOOP) == 0
+    assert robot.log == ["joints:g2_poc:A", "joints:g2_poc:B"]
+    assert not _gripper_calls(robot)
+
+
+def test_omnipicker_execute_still_commands_the_grippers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    robot = FakeRobot()
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+    assert _run(_doc(tmp_path)) == 0
+    assert robot.log == ["grip:+0.000", "joints:g2_poc:A", "grip:-0.785", "grip:+0.000", "joints:g2_poc:B"]
+    assert robot.end_state_reads >= 3
+
+
+@pytest.mark.parametrize("reported", [dict(left_end_model="omnipicker", right_end_model="omnipicker"),
+                                      dict(left_end_model="o10_t2", right_end_model="o10_t2"),
+                                      dict(left_end_model="", right_end_model="omnipicker"),
+                                      dict(left_end_model="reve_s100", right_end_model="reve_s100"),
+                                      dict(right_end_model="")])
+def test_scoop_plan_refuses_a_robot_with_grippers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                  reported: dict) -> None:
+    robot = FakeRobot(end_models=reported)
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+    assert _run(_scoop_doc(tmp_path), "--confirm-end-effector", SCOOP) == 2
+    assert robot.log == []
+
+
+@pytest.mark.parametrize("reported", [dict(left_end_model="", right_end_model=""),
+                                      dict(left_end_model=None, right_end_model="None"),
+                                      dict(left_end_model="no_gripper", right_end_model="NO_GRIPPER")])
+def test_scoop_plan_accepts_a_robot_reporting_no_gripper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                         reported: dict) -> None:
+    robot = FakeRobot(end_models=reported)
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+    assert _run(_scoop_doc(tmp_path), *CONFIRM_SCOOP) == 0
+    assert robot.log == ["joints:g2_poc:A", "joints:g2_poc:B"]
+
+
+@pytest.mark.parametrize("reported", [dict(left_end_model="", right_end_model=""),
+                                      dict(left_end_model=None, right_end_model="None"),
+                                      dict(left_end_model="no_gripper", right_end_model="NO_GRIPPER"),
+                                      None])
+def test_scoop_plan_always_needs_the_confirmation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                  caplog: pytest.LogCaptureFixture, reported: dict | None) -> None:
+    """Without the flag a scoop plan sends nothing, even when GDK reports no gripper on both arms."""
+    robot = FakeRobot(end_model=None, end_models=reported)
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+    with caplog.at_level("ERROR", logger="g2_poc"):
+        assert _run(_scoop_doc(tmp_path)) == 2
+    assert robot.log == [] and not _gripper_calls(robot)
+    assert f"always needs --confirm-end-effector {SCOOP}" in caplog.text
+
+
+@pytest.mark.parametrize("wrong", ["reve_s100", "omnipicker"])
+@pytest.mark.parametrize("reported", [NO_GRIPPER, None])
+def test_scoop_plan_refuses_another_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                         caplog: pytest.LogCaptureFixture, wrong: str, reported: dict | None) -> None:
+    robot = FakeRobot(end_model=None, end_models=reported)
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+    with caplog.at_level("ERROR", logger="g2_poc"):
+        assert _run(_scoop_doc(tmp_path), "--confirm-end-effector", wrong) == 2
+    assert robot.log == [] and not _gripper_calls(robot)
+    assert f"--confirm-end-effector {wrong} does not match the plan" in caplog.text and SCOOP in caplog.text
+
+
+@pytest.mark.parametrize("end_model", ["omnipicker", None])
+@pytest.mark.parametrize("mode", [("--execute", "--control-mode", str(SERVO_MODE)), ()])
+def test_omnipicker_plan_refuses_a_scoop_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                              caplog: pytest.LogCaptureFixture, end_model: str | None,
+                                              mode: tuple) -> None:
+    """As on main, where argparse took only omnipicker: refused whether or not GDK reports the grippers,
+    and in a dry run too."""
+    robot = FakeRobot(end_model=end_model)
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+    with caplog.at_level("ERROR", logger="g2_poc"):
+        assert rp.main(["--waypoints", str(_doc(tmp_path)), *mode, "--confirm-end-effector", SCOOP]) == 2
+    assert robot.log == [] and not _gripper_calls(robot)
+    assert "the only value accepted with this plan is omnipicker" in caplog.text
+
+
+def test_omnipicker_plan_still_takes_omnipicker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for end_model in ("omnipicker", None):
+        robot = FakeRobot(end_model=end_model)
+        _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+        assert _run(_doc(tmp_path), "--confirm-end-effector", "omnipicker") == 0
+        assert robot.log[-1] == "joints:g2_poc:B"
+    assert rp.main(["--waypoints", str(_doc(tmp_path)), "--confirm-end-effector", "omnipicker"]) == 0
+
+
+def test_scoop_dry_run_checks_the_name_but_does_not_need_it(tmp_path: Path) -> None:
+    assert rp.main(["--waypoints", str(_scoop_doc(tmp_path))]) == 0
+    assert rp.main(["--waypoints", str(_scoop_doc(tmp_path)), *CONFIRM_SCOOP]) == 0
+    assert rp.main(["--waypoints", str(_scoop_doc(tmp_path)), "--confirm-end-effector", "reve_s100"]) == 2
+
+
+def test_scoop_plan_needs_confirmation_when_not_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for extra, rc in (((), 2), (("--confirm-end-effector", "omnipicker"), 2),
+                      (("--confirm-end-effector", "reve_s100"), 2), (("--confirm-end-effector", SCOOP), 0)):
+        robot = FakeRobot(end_model=None)
+        _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+        assert _run(_scoop_doc(tmp_path), *extra) == rc
+        assert bool(robot.log) == (rc == 0) and not _gripper_calls(robot)
+
+
+def test_wrong_scoop_confirmation_refused_even_when_no_gripper_reported(tmp_path: Path,
+                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    robot = FakeRobot(end_models=NO_GRIPPER)
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+    assert _run(_scoop_doc(tmp_path), "--confirm-end-effector", "reve_s100") == 2
+    assert robot.log == []
+
+
+def test_omnipicker_plan_refuses_a_robot_reporting_no_gripper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    robot = FakeRobot(end_models=NO_GRIPPER)
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+    assert _run(_doc(tmp_path), "--confirm-end-effector", "omnipicker") == 2
+    assert robot.log == []
+
+
+def test_scoop_plan_keeps_the_safety_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Same gates as an Omnipicker plan: E-stop phrase, assumed layout, control mode."""
+    robot = FakeRobot(end_models=NO_GRIPPER)
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+    assert _run(_scoop_doc(tmp_path), *CONFIRM_SCOOP) == 0          # the baseline the gates below stop
+    robot = FakeRobot(end_models=NO_GRIPPER)
+    _install(monkeypatch, robot, ["nope"])
+    assert _run(_scoop_doc(tmp_path), *CONFIRM_SCOOP) == 2
+    doc = json.loads(_scoop_doc(tmp_path).read_text())
+    doc["layout"]["measured"] = False
+    (tmp_path / "assumed.json").write_text(json.dumps(doc))
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+    assert _run(tmp_path / "assumed.json", *CONFIRM_SCOOP) == 2
+    assert rp.main(["--waypoints", str(_scoop_doc(tmp_path)), "--execute", *CONFIRM_SCOOP]) == 2   # no --control-mode
+    assert robot.log == []
+
+
+def test_confirm_end_effector_rejects_unknown_names(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        rp.main(["--waypoints", str(_doc(tmp_path)), "--confirm-end-effector", "swiftpicker"])
