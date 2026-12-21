@@ -3,13 +3,14 @@
 /*
 !/.gitignore
 !/README.md
+!/CLAUDE.md
 !/THIRD_PARTY_NOTICES.md
 !/docs/
 !/sim/
 
-/sim/.venv/
+/sim/.venv
 /sim/build/
-/sim/official/
+/sim/official
 /sim/**/__pycache__/
 /sim/**/.pytest_cache/
 /sim/out/*
