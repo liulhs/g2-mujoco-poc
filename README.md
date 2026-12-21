@@ -70,10 +70,11 @@ DEMO_LANG=en .venv/bin/python record_demo.py   # same video, English-only overla
 | scoop to scoop | `HAND_CLEARANCE` |
 | scoop and camera to body, head, chassis and the whole other arm | `SELF_CLEARANCE` |
 | scoop to its own arm's links 1 to 6 and its own camera | `SELF_CLEARANCE` |
-| camera and bracket to its own arm's links 1 to 4, 6 and 7 | `SELF_CLEARANCE` |
+| camera and bracket to its own arm's links 1 to 4 | `SELF_CLEARANCE` |
+| camera and bracket to its own arm's links 6 and 7 | `CAMERA_WRIST_CLEARANCE` (10 mm) |
 | scoop and camera to the workcell | `ENV_CLEARANCE` |
 
-A scoop reaches 0.4 to 0.5 m past the flange and can fold back into its own upper arm, so the same-arm pairs are needed. Not checked, because the parts are rigidly fixed to each other and touch at the mount by construction: scoop to link 7 (which carries the flange), camera to link 5, and the pieces of one scoop or one camera to each other. Arm link to arm link on one arm is not checked either, as with the Omnipicker.
+The printed camera bracket stands 11 to 37 mm off the wrist links over the wrist's range and never touches them, so that pair is held at 10 mm (the forearm camera study's bracket clearance); at 20 mm it alone would forbid about 40 % of arm postures. The checker adds the 10 mm difference to that pair's distance, so the self clearance it reports is still compared with `SELF_CLEARANCE`. A scoop reaches 0.4 to 0.5 m past the flange and can fold back into its own upper arm, so the same-arm pairs are needed. Not checked, because the parts are rigidly fixed to each other and touch at the mount by construction: scoop to link 7 (which carries the flange), camera to link 5, and the pieces of one scoop or one camera to each other. Arm link to arm link on one arm is not checked either, as with the Omnipicker.
 
 `sim/gdk/run_poc_gdk.py` runs a plan whose `expected_end_effector` is a scoop with no gripper steps and no gripper commands. Executing a scoop plan always needs `--confirm-end-effector <the plan's scoop>` (for example `reve_s125`), whatever GDK reports: GDK cannot name a scoop, and what it reports for a bare flange has not been read on the robot yet. Check by eye that both arms carry that scoop size and no gripper. If GDK reports a gripper on either arm, or only one arm, the plan is refused even with the flag. The flag must name the plan's end effector: an Omnipicker plan takes only `omnipicker`, a scoop plan only its own scoop; any other name aborts, in a dry run too.
 

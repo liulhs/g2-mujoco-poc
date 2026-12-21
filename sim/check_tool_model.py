@@ -247,7 +247,29 @@ def run_one() -> bool:
             check(all(frozenset((a, b)) in pairs for a in cam[s] for b in others + own_links + tool[s]),
                   f"{s}: camera pieces are paired with the body ({len(body_geoms)}), the whole other side "
                   f"({len(others) - len(body_geoms)}), their own links 1 to 4, 6 and 7 ({len(own_links)}) and "
-                  f"their own scoop ({len(tool[s])}) at SELF_CLEARANCE")
+                  f"their own scoop ({len(tool[s])})")
+            wrist = {frozenset((a, b)) for a in cam[s] for b in link[6] + link[7]}
+            mine = {frozenset(p): v for p, v in chk.pair_credit.items() if set(p) & set(cam[s]) and
+                    bname(next(g for g in p if g not in cam[s])).startswith(f"arm_{s}_")}
+            credit = ik.SELF_CLEARANCE - ik.CAMERA_WRIST_CLEARANCE
+            check(set(mine) == wrist and all(abs(v - credit) < 1e-12 for v in mine.values())
+                  and 0 < ik.CAMERA_WRIST_CLEARANCE < ik.SELF_CLEARANCE,
+                  f"{s}: the {len(wrist)} camera x own link 6 / 7 pairs, and no other pair of this camera, are "
+                  f"held at CAMERA_WRIST_CLEARANCE ({ik.CAMERA_WRIST_CLEARANCE * 1e3:.0f} mm)")
+            # a wrist posture with the bracket between the two clearances: allowed, and counted as said
+            arm = ik.ARM_R if s == "r" else ik.ARM_L
+            q0 = {n: 0.0 for n in arm}
+            qw = {**q0, arm[5]: float(np.deg2rad(-53.5)), arm[6]: float(np.deg2rad(43.1))}
+            chk.set_q(qw)
+            wl = [p for p in chk.self_pairs if frozenset(p) in wrist]
+            fromto = np.zeros(6)
+            true = min(mujoco.mj_geomDistance(m, d, a, b, 1.0, fromto) for a, b in wl)
+            counted = chk.min_distance(wl, 1.0)[0]
+            check(ik.CAMERA_WRIST_CLEARANCE <= true < ik.SELF_CLEARANCE and abs(counted - true - credit) < 1e-12
+                  and counted >= ik.SELF_CLEARANCE,
+                  f"{s}: wrist at j6 -53.5, j7 43.1 deg: bracket {true * 1e3:.1f} mm from its own wrist links is "
+                  f"allowed (counted as {counted * 1e3:.1f} mm against SELF_CLEARANCE)")
+            chk.set_q(q0)
             check(not any(frozenset((a, b)) in pairs for a in cam[s] for b in link[5] + cam[s]),
                   f"{s}: camera pieces are not paired with link 5 or each other: rigidly fixed to link 5")
         check({(a, b) for a in cam["r"] + cam["l"] for b in wc} <= set(chk.env_pairs()),
@@ -295,8 +317,8 @@ def run_one() -> bool:
         dist = {k: chk.min_distance(v, 1.0)[0] for k, v in own_arm_groups(chk, ik, s).items()}
         worst = min(dist, key=dist.get)
         check(dist[worst] >= ik.SELF_CLEARANCE,
-              f"{s}: carry: scoop and camera keep SELF_CLEARANCE to their own arm (closest: {worst}, "
-              f"{dist[worst] * 1e3:.1f} mm)")
+              f"{s}: carry: scoop and camera keep their clearance to their own arm (closest: {worst}, "
+              f"{dist[worst] * 1e3:.1f} mm counted against SELF_CLEARANCE)")
 
     # the scoop folded into its own upper arm must be refused: where it overlaps the arm (and the torso
     # too), and where its own arm is the only thing it is too close to
