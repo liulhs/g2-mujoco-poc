@@ -4,7 +4,9 @@
     G2_TOOL=reve_s125 G2_CAMERA=forearm .venv/bin/python check_tool_model.py   # one configuration
 
 For a scoop it checks, against the CAD outputs the model was built from: the pieces are on both
-flanges and in the checker's robot geoms and hand pairs, the TCP sites sit where the proxy file
+flanges and in the checker's robot geoms and hand pairs, each scoop (and camera) is paired with the
+other parts of its own arm and a posture that folds the scoop into its own upper arm is reported as
+a collision, the TCP sites sit where the proxy file
 says, the tool mass and centre of mass are the file's, the left side is the mirror image of the
 right, and in a level carry posture the bowl floor is on the low side with the lip forward on
 both arms. Renders go to out/tool_check/. Prints "TOOL_MODEL_OK True" when everything holds.
@@ -23,6 +25,14 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent
 MIRROR_SIGNS = (-1, 1, -1, 1, -1, 1, -1)     # q_left = MIRROR_SIGNS * q_right is the mirror posture
 MIRROR = np.diag([1.0, -1.0, 1.0])           # across the robot's mid-plane, base frame
+# Right-arm j1..j7 (deg), inside the joint and coupled limits, where the scoop folds back into its own
+# links 1 to 4 (found by the verifier of the tool option: 28 mm deep for s125, 18 mm for s100).
+# j1 moves the whole arm and no distance inside it. In this posture the scoop is also deep in the torso.
+SELF_FOLD_R_DEG = (0.0, -16.5, 15.5, -140.2, -107.9, 19.3, -74.9)
+# Right-arm j1..j7 (deg), inside the limits, with the torso of the carry posture: the scoop is closer than
+# SELF_CLEARANCE to its own link 2 (s125 overlaps it; with the forearm camera, that meets the upper arm
+# too) while every pair that is not within one arm is clear, so only the same-arm pairs can refuse it.
+SELF_ONLY_R_DEG = (-89.1, -82.7, 154.0, -136.0, -75.8, -16.2, -81.7)
 FAILED: list[str] = []
 
 
@@ -41,6 +51,29 @@ def carry_posture(chk, ik, g2_model) -> tuple[dict[str, float], str]:
     q.update({n: float(src[n]) for n in ik.BODY + ik.ARM_R})
     q.update({nl: s * q[nr] for nl, nr, s in zip(ik.ARM_L, ik.ARM_R, MIRROR_SIGNS)})
     return q, f"CARRY of {path.relative_to(g2_model.cad_dir())}"
+
+
+def own_arm_groups(chk, ik, s: str) -> dict[str, list[tuple[int, int]]]:
+    """The checker's self pairs between the scoop / camera of arm s and the other parts of that arm."""
+    m = chk.model
+    bname = lambda g: m.body(m.geom_bodyid[g]).name       # noqa: E731
+
+    def part(g: int) -> str | None:
+        kind = chk.attachment(g)
+        if kind == "tool":
+            return "scoop" if chk.hand_side(g) == s.upper() else None
+        if not bname(g).startswith(f"arm_{s}_"):
+            return None
+        return "camera" if kind == "camera" else bname(g).removeprefix(f"arm_{s}_")
+
+    groups: dict[str, list[tuple[int, int]]] = {}
+    for a, b in chk.self_pairs:
+        pa, pb = part(a), part(b)
+        if pa and pb:
+            if pb in ("scoop", "camera") and pa != "scoop":
+                pa, pb = pb, pa
+            groups.setdefault(f"{pa} x {pb}", []).append((a, b))
+    return groups
 
 
 def world_vertices(model, data, geom: int) -> np.ndarray:
@@ -139,6 +172,18 @@ def run_one() -> bool:
         check(set(tool[s]) <= robot and all(chk.hand_side(g) == s.upper() for g in tool[s]),
               f"{s}: pieces are robot geoms of the checker and count as the {s.upper()} hand")
         other_arm = [g for g in chk.robot_geoms if bname(g).startswith(f"arm_{o}") and g not in tool[o]]
+        own = {k: [g for g in chk.robot_geoms if bname(g) == f"arm_{s}_link{k}" and g not in cam[s]]
+               for k in range(1, 8)}
+        held = [g for k in range(1, 7) for g in own[k]] + cam[s]
+        groups = own_arm_groups(chk, ik, s)
+        want = {f"scoop x link{k}" for k in range(1, 7)} | ({"scoop x camera"} if cam[s] else set())
+        check(all(own[k] for k in own) and want <= set(groups)
+              and all(frozenset((a, b)) in pairs for a in tool[s] for b in held),
+              f"{s}: pieces are paired with their own arm's links 1 to 6 ({len(held) - len(cam[s])} geoms)"
+              + (f" and own camera ({len(cam[s])})" if cam[s] else "") + " at SELF_CLEARANCE")
+        check(not any(frozenset((a, b)) in pairs | hand for a in tool[s] for b in own[7] + tool[s])
+              and all(m.body_weldid[m.geom_bodyid[g]] == m.body(f"arm_{s}_link7").id for g in tool[s]),
+              f"{s}: not paired with link 7 or each other: the scoop is rigidly fixed to link 7 (the flange)")
         check(all(frozenset((a, b)) in pairs for a in tool[s] for b in body_geoms + other_arm),
               f"{s}: pieces are paired with every body/head/chassis geom ({len(body_geoms)}) and the other arm "
               f"({len(other_arm)}) at SELF_CLEARANCE")
@@ -196,11 +241,15 @@ def run_one() -> bool:
                       f"{s}: {part['name']} mass {b.mass[0]:.4f} kg (manifest {part['mass_g']} g)")
             o = "l" if s == "r" else "r"
             others = body_geoms + [g for g in chk.robot_geoms if bname(g).startswith(f"arm_{o}")]
-            own_upper = [g for g in chk.robot_geoms if bname(g).startswith(f"arm_{s}")
-                         and bname(g).endswith(ik.CAMERA_OWN_ARM_LINKS)]
-            check(all(frozenset((a, b)) in pairs for a in cam[s] for b in others + own_upper),
+            link = {k: [g for g in chk.robot_geoms if bname(g) == f"arm_{s}_link{k}" and g not in cam[s]]
+                    for k in range(1, 8)}
+            own_links = [g for k in (1, 2, 3, 4, 6, 7) for g in link[k]]
+            check(all(frozenset((a, b)) in pairs for a in cam[s] for b in others + own_links + tool[s]),
                   f"{s}: camera pieces are paired with the body ({len(body_geoms)}), the whole other side "
-                  f"({len(others) - len(body_geoms)}) and their own upper arm ({len(own_upper)}) at SELF_CLEARANCE")
+                  f"({len(others) - len(body_geoms)}), their own links 1 to 4, 6 and 7 ({len(own_links)}) and "
+                  f"their own scoop ({len(tool[s])}) at SELF_CLEARANCE")
+            check(not any(frozenset((a, b)) in pairs for a in cam[s] for b in link[5] + cam[s]),
+                  f"{s}: camera pieces are not paired with link 5 or each other: rigidly fixed to link 5")
         check({(a, b) for a in cam["r"] + cam["l"] for b in wc} <= set(chk.env_pairs()),
               "every camera piece is paired with every workcell geom at ENV_CLEARANCE")
     else:
@@ -242,6 +291,45 @@ def run_one() -> bool:
     rep = ik.evaluate_multi(chk, q)
     print(f"  clearances in this posture: scoop to scoop {rep.hand_clear * 1e3:.1f} mm, other self pairs "
           f"{rep.self_clear * 1e3:.1f} mm (no workcell nearby: chassis at the origin)")
+    for s in "rl":
+        dist = {k: chk.min_distance(v, 1.0)[0] for k, v in own_arm_groups(chk, ik, s).items()}
+        worst = min(dist, key=dist.get)
+        check(dist[worst] >= ik.SELF_CLEARANCE,
+              f"{s}: carry: scoop and camera keep SELF_CLEARANCE to their own arm (closest: {worst}, "
+              f"{dist[worst] * 1e3:.1f} mm)")
+
+    # the scoop folded into its own upper arm must be refused: where it overlaps the arm (and the torso
+    # too), and where its own arm is the only thing it is too close to
+    for s in "rl":
+        arm = ik.ARM_R if s == "r" else ik.ARM_L
+        sign = (1,) * 7 if s == "r" else MIRROR_SIGNS
+        lo, hi = (np.array([m.jnt_range[m.joint(n).id][i] for n in arm]) for i in (0, 1))
+        groups = own_arm_groups(chk, ik, s)
+        upper = [p for k in range(1, 5) for p in groups.get(f"scoop x link{k}", [])]
+        own = [p for pairs_ in groups.values() for p in pairs_]
+        rest = sorted(set(chk.self_pairs) - set(own))
+        for label, deg in (("overlap", SELF_FOLD_R_DEG), ("own arm only", SELF_ONLY_R_DEG)):
+            x = np.deg2rad(deg) * sign
+            qf = {**q, **dict(zip(arm, x.tolist()))}
+            rep = ik.evaluate_multi(chk, qf)
+            inside = bool(np.all(x >= lo) and np.all(x <= hi) and rep.coupled == 0.0)
+            d_upper, (ga, gb) = chk.min_distance(upper, 1.0)
+            d_own, d_rest = chk.min_distance(own, 1.0)[0], chk.min_distance(rest, 1.0)[0]
+            names = sorted((gname(ga), gname(gb)), key=lambda n: not n.startswith(ik.TOOL_GEOM))
+            at = ", ".join(f"{v:.0f}" for v in np.rad2deg(x))
+            if label == "overlap":
+                check(inside and d_upper < 0.0 and rep.self_clear <= d_upper + 1e-9 and not rep.ok(),
+                      f"{s}: scoop folded into its own links 1 to 4 (arm at {at} deg, inside the joint and coupled "
+                      f"limits): {names[0]} x {names[1]} {d_upper * 1e3:.1f} mm, reported as a collision (self "
+                      f"clearance {rep.self_clear * 1e3:.1f} mm; the scoop is in the torso too)")
+            else:
+                check(inside and d_upper < ik.SELF_CLEARANCE <= d_rest and abs(rep.self_clear - d_own) < 1e-9
+                      and d_own <= d_upper and rep.hand_clear >= ik.HAND_CLEARANCE and not rep.ok(),
+                      f"{s}: only the same-arm pairs refuse this one (arm at {at} deg, inside the limits): "
+                      f"{names[0]} x {names[1]} {d_upper * 1e3:.1f} mm, closest same-arm pair {d_own * 1e3:.1f} mm "
+                      f"= the reported self clearance; every pair not within this arm {d_rest * 1e3:.1f} mm or "
+                      f"more, scoop to scoop {rep.hand_clear * 1e3:.1f} mm")
+    chk.set_q(q)
     mujoco.mj_forward(m, d)
     for s in "rl":      # static check of the mass and its lever: what the wrist joints hold in this posture
         j6, j7 = (m.joint(n).dofadr[0] for n in ((ik.ARM_R if s == "r" else ik.ARM_L)[5:]))

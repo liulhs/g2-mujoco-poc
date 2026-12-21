@@ -435,6 +435,7 @@ def test_until_unknown_waypoint_refused(tmp_path: Path) -> None:
 # ---- flange-mounted scoops: no gripper ---------------------------------------------------------------------------
 SCOOP = "reve_s125"
 NO_GRIPPER = dict(left_end_model="", right_end_model="none")
+CONFIRM_SCOOP = ("--confirm-end-effector", SCOOP)
 
 
 def _scoop_doc(tmp_path: Path, end_effector: str = SCOOP, with_gripper_field: bool = False) -> Path:
@@ -488,7 +489,7 @@ def test_scoop_dry_run_lists_no_gripper_step(tmp_path: Path, caplog: pytest.LogC
 def test_scoop_execute_sends_no_gripper_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     robot = FakeRobot(end_models=NO_GRIPPER)
     _install(monkeypatch, robot, [rp.ESTOP_PHRASE, "", ""])
-    assert _run(_scoop_doc(tmp_path)) == 0
+    assert _run(_scoop_doc(tmp_path), *CONFIRM_SCOOP) == 0
     assert robot.log == ["joints:g2_poc:A", "joints:g2_poc:B"]
     assert not _gripper_calls(robot)
 
@@ -521,8 +522,65 @@ def test_scoop_plan_accepts_a_robot_reporting_no_gripper(tmp_path: Path, monkeyp
                                                          reported: dict) -> None:
     robot = FakeRobot(end_models=reported)
     _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
-    assert _run(_scoop_doc(tmp_path)) == 0
+    assert _run(_scoop_doc(tmp_path), *CONFIRM_SCOOP) == 0
     assert robot.log == ["joints:g2_poc:A", "joints:g2_poc:B"]
+
+
+@pytest.mark.parametrize("reported", [dict(left_end_model="", right_end_model=""),
+                                      dict(left_end_model=None, right_end_model="None"),
+                                      dict(left_end_model="no_gripper", right_end_model="NO_GRIPPER"),
+                                      None])
+def test_scoop_plan_always_needs_the_confirmation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                  caplog: pytest.LogCaptureFixture, reported: dict | None) -> None:
+    """Without the flag a scoop plan sends nothing, even when GDK reports no gripper on both arms."""
+    robot = FakeRobot(end_model=None, end_models=reported)
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+    with caplog.at_level("ERROR", logger="g2_poc"):
+        assert _run(_scoop_doc(tmp_path)) == 2
+    assert robot.log == [] and not _gripper_calls(robot)
+    assert f"always needs --confirm-end-effector {SCOOP}" in caplog.text
+
+
+@pytest.mark.parametrize("wrong", ["reve_s100", "omnipicker"])
+@pytest.mark.parametrize("reported", [NO_GRIPPER, None])
+def test_scoop_plan_refuses_another_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                         caplog: pytest.LogCaptureFixture, wrong: str, reported: dict | None) -> None:
+    robot = FakeRobot(end_model=None, end_models=reported)
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+    with caplog.at_level("ERROR", logger="g2_poc"):
+        assert _run(_scoop_doc(tmp_path), "--confirm-end-effector", wrong) == 2
+    assert robot.log == [] and not _gripper_calls(robot)
+    assert f"--confirm-end-effector {wrong} does not match the plan" in caplog.text and SCOOP in caplog.text
+
+
+@pytest.mark.parametrize("end_model", ["omnipicker", None])
+@pytest.mark.parametrize("mode", [("--execute", "--control-mode", str(SERVO_MODE)), ()])
+def test_omnipicker_plan_refuses_a_scoop_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                              caplog: pytest.LogCaptureFixture, end_model: str | None,
+                                              mode: tuple) -> None:
+    """As on main, where argparse took only omnipicker: refused whether or not GDK reports the grippers,
+    and in a dry run too."""
+    robot = FakeRobot(end_model=end_model)
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+    with caplog.at_level("ERROR", logger="g2_poc"):
+        assert rp.main(["--waypoints", str(_doc(tmp_path)), *mode, "--confirm-end-effector", SCOOP]) == 2
+    assert robot.log == [] and not _gripper_calls(robot)
+    assert "the only value accepted with this plan is omnipicker" in caplog.text
+
+
+def test_omnipicker_plan_still_takes_omnipicker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for end_model in ("omnipicker", None):
+        robot = FakeRobot(end_model=end_model)
+        _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+        assert _run(_doc(tmp_path), "--confirm-end-effector", "omnipicker") == 0
+        assert robot.log[-1] == "joints:g2_poc:B"
+    assert rp.main(["--waypoints", str(_doc(tmp_path)), "--confirm-end-effector", "omnipicker"]) == 0
+
+
+def test_scoop_dry_run_checks_the_name_but_does_not_need_it(tmp_path: Path) -> None:
+    assert rp.main(["--waypoints", str(_scoop_doc(tmp_path))]) == 0
+    assert rp.main(["--waypoints", str(_scoop_doc(tmp_path)), *CONFIRM_SCOOP]) == 0
+    assert rp.main(["--waypoints", str(_scoop_doc(tmp_path)), "--confirm-end-effector", "reve_s100"]) == 2
 
 
 def test_scoop_plan_needs_confirmation_when_not_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -552,14 +610,17 @@ def test_omnipicker_plan_refuses_a_robot_reporting_no_gripper(tmp_path: Path, mo
 def test_scoop_plan_keeps_the_safety_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Same gates as an Omnipicker plan: E-stop phrase, assumed layout, control mode."""
     robot = FakeRobot(end_models=NO_GRIPPER)
+    _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
+    assert _run(_scoop_doc(tmp_path), *CONFIRM_SCOOP) == 0          # the baseline the gates below stop
+    robot = FakeRobot(end_models=NO_GRIPPER)
     _install(monkeypatch, robot, ["nope"])
-    assert _run(_scoop_doc(tmp_path)) == 2
+    assert _run(_scoop_doc(tmp_path), *CONFIRM_SCOOP) == 2
     doc = json.loads(_scoop_doc(tmp_path).read_text())
     doc["layout"]["measured"] = False
     (tmp_path / "assumed.json").write_text(json.dumps(doc))
     _install(monkeypatch, robot, [rp.ESTOP_PHRASE] + [""] * 8)
-    assert _run(tmp_path / "assumed.json") == 2
-    assert rp.main(["--waypoints", str(_scoop_doc(tmp_path)), "--execute"]) == 2   # no --control-mode
+    assert _run(tmp_path / "assumed.json", *CONFIRM_SCOOP) == 2
+    assert rp.main(["--waypoints", str(_scoop_doc(tmp_path)), "--execute", *CONFIRM_SCOOP]) == 2   # no --control-mode
     assert robot.log == []
 
 

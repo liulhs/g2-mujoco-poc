@@ -68,7 +68,6 @@ def on_robot_branch(q: dict[str, float]) -> bool:
 # bodies are on the Omnipicker model; camera pieces sit on arm_<side>_link5.
 TOOL_GEOM = "tool_"
 CAMERA_GEOM = "fcam_"
-CAMERA_OWN_ARM_LINKS = ("_link1", "_link2", "_link3")   # folded elbow: the bracket can meet the upper arm
 
 
 def _side(body_name: str) -> str:
@@ -133,6 +132,31 @@ class Checker:
                 return side.upper()
         return None
 
+    def attachment(self, geom: int) -> str | None:
+        """"tool" for a piece of a flange-mounted tool, "camera" for a forearm camera or bracket piece,
+        None for the robot's own geoms (arm links, Omnipicker, body)."""
+        gname = self.model.geom(geom).name
+        return "tool" if gname.startswith(TOOL_GEOM) else "camera" if gname.startswith(CAMERA_GEOM) else None
+
+    def same_arm_pair(self, a: int, b: int) -> bool:
+        """Whether two geoms of one arm are checked against each other (at SELF_CLEARANCE).
+
+        A scoop reaches 0.4 to 0.5 m past the flange and can fold back into its own upper arm, and
+        the camera bracket stands off the forearm, so every tool or camera piece is checked against
+        the other parts of its own arm: scoop vs. links 1 to 6 and vs. the camera, camera vs. links
+        1 to 4, 6 and 7. Not checked:
+        - link vs. link (as on the Omnipicker model; with no attachment nothing else is left);
+        - two pieces of the same attachment (one rigid part);
+        - a piece vs. the link it is rigidly fixed to (scoop vs. link 7, which carries the flange;
+          camera vs. link 5): their distance never changes, and the mount touches the link there
+          by construction.
+        """
+        ka, kb = self.attachment(a), self.attachment(b)
+        if ka == kb:
+            return False
+        m = self.model
+        return m.body_weldid[m.geom_bodyid[a]] != m.body_weldid[m.geom_bodyid[b]]
+
     def _chain(self, body: int) -> set[int]:
         out = set()
         while body != 0:
@@ -143,21 +167,20 @@ class Checker:
     def _self_pairs(self) -> list[tuple[int, int]]:
         """Both arms/grippers vs. torso/head/chassis, and right arm vs. left arm.
 
-        Skipped: geoms on the same arm (official hulls of neighbouring links overlap by
+        Skipped: link geoms on the same arm (official hulls of neighbouring links overlap by
         design) and each arm's first link vs. the torso link it is mounted on.
         A flange-mounted tool and a forearm camera are on arm bodies, so they are in all of
-        these pairs. One same-arm pair is kept: the forearm camera vs. its own upper arm.
+        these pairs, and in the same-arm pairs of same_arm_pair().
         """
         m = self.model
         name = lambda g: m.body(m.geom_bodyid[g]).name  # noqa: E731
-        is_cam = lambda g: m.geom(g).name.startswith(CAMERA_GEOM)  # noqa: E731
         pairs = []
         for i, a in enumerate(self.robot_geoms):
             for b in self.robot_geoms[i + 1:]:
                 na, nb = name(a), name(b)
                 sa, sb = _side(na), _side(nb)
                 if sa == sb:
-                    if sa != "B" and is_cam(a) != is_cam(b) and (nb if is_cam(a) else na).endswith(CAMERA_OWN_ARM_LINKS):
+                    if sa != "B" and self.same_arm_pair(a, b):
                         pairs.append((a, b))
                     continue
                 arm, other = (na, nb) if sa != "B" else (nb, na)

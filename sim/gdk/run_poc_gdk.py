@@ -23,9 +23,11 @@ Safety gates on --execute:
 - the layout in the plan must be marked measured (or --accept-assumed-layout);
 - the robot's arm type must match the plan (read from GDK, or --confirm-arm);
 - both end effectors must be the plan's (Omnipicker; read from GDK, or --confirm-end-effector);
-  for a plan made with flange-mounted scoops (expected_end_effector such as reve_s125) GDK must report
-  no gripper on either arm, or, when it reports nothing, the operator passes --confirm-end-effector
-  <that scoop>. GDK cannot tell which scoop is bolted on: check the size against the plan by eye;
+  a plan made with flange-mounted scoops (expected_end_effector such as reve_s125) always needs
+  --confirm-end-effector <that scoop>, whatever GDK reports: GDK cannot name a scoop, and what it
+  reports for a bare flange has not been read on the robot. Check by eye that both arms carry that
+  scoop size and no gripper. If GDK does report a gripper on either arm, the plan is refused anyway.
+  When given, --confirm-end-effector must name the plan's end effector (also in a dry run);
 - the motion control mode read from GDK must equal --control-mode; the script never switches modes;
 - the robot must already be within 0.05 rad of the plan's first pose (or --approach-home, only for
   joints within 0.5 rad: a bigger gap usually means a different IK branch, not a small offset);
@@ -474,24 +476,38 @@ def verify_arm(g2: G2, plan: Plan, confirm_arm: str | None) -> None:
                     "after checking the arm (upper arm ~287 mm crs vs ~332 mm crsB)")
 
 
+def check_end_effector_confirmation(plan: Plan, confirm: str | None) -> None:
+    """--confirm-end-effector, when given, must name the plan's end effector: an Omnipicker plan takes
+    only omnipicker, a scoop plan only its own scoop."""
+    if confirm is not None and confirm != plan.expected_end_effector:
+        raise Abort(f"--confirm-end-effector {confirm} does not match the plan: {plan.source.name} was made for "
+                    f"{plan.expected_end_effector}; the only value accepted with this plan is "
+                    f"{plan.expected_end_effector}")
+
+
 def verify_end_effector(g2: G2, plan: Plan, confirm: str | None) -> None:
+    check_end_effector_confirmation(plan, confirm)
     models = g2.end_models()
     LOG.info("robot reports end effectors: %s", models or "(not exposed by this GDK)")
     want = plan.expected_end_effector.lower()
     if not plan.has_gripper:
-        # A scoop is a passive part on the flange: GDK can at most say that no gripper is fitted.
-        if confirm is not None and confirm != plan.expected_end_effector:
-            raise Abort(f"plan was made for {plan.expected_end_effector} but --confirm-end-effector says {confirm}")
+        # A scoop is a passive part on the flange: GDK can at most say that no gripper is fitted, and the
+        # strings in NO_GRIPPER_REPORTS are guesses until a bare flange has been read on the robot (an
+        # unpowered or unknown gripper may read empty too). So the operator always confirms the scoop.
+        if confirm != plan.expected_end_effector:
+            raise Abort(f"a scoop plan always needs --confirm-end-effector {plan.expected_end_effector}, whatever "
+                        f"GDK reports ({models or 'nothing'}): check by eye that both arms carry that scoop and "
+                        "no gripper")
         if models:
             fitted = {k: v for k, v in models.items() if v is not None and str(v).strip().lower() not in NO_GRIPPER_REPORTS}
             if fitted or len(models) < 2:
                 raise Abort(f"plan was made for {plan.expected_end_effector} scoops bolted to both arm flanges (no "
                             f"gripper) but robot reports {models}; collision checks do not apply")
-            LOG.info("no gripper on either arm. GDK cannot tell which scoop is fitted: the plan needs %s on both",
+            LOG.info("GDK reports no gripper on either arm; %s on both arms confirmed by the operator",
                      plan.expected_end_effector)
-        elif confirm != plan.expected_end_effector:
-            raise Abort(f"GDK does not report the end effectors; pass --confirm-end-effector "
-                        f"{plan.expected_end_effector} after checking that both arms carry that scoop and no gripper")
+        else:
+            LOG.info("GDK does not report the end effectors; %s on both arms confirmed by the operator",
+                     plan.expected_end_effector)
         return
     if models:
         wrong = {k: v for k, v in models.items() if want not in str(v).lower()}
@@ -535,7 +551,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check-joints", action="store_true")
     ap.add_argument("--confirm-arm", choices=["crs", "crsB"])
     ap.add_argument("--confirm-end-effector", type=_end_effector_arg, metavar="{omnipicker,<scoop>}",
-                    help="omnipicker, or the plan's scoop (e.g. reve_s125) when GDK does not report the end effectors")
+                    help="the plan's end effector: omnipicker when GDK does not report the end effectors; "
+                         "the plan's scoop (e.g. reve_s125), always required to execute a scoop plan")
     ap.add_argument("--control-mode", type=int,
                     help="motion control mode (get_motion_control_status().mode) the robot must already be in")
     ap.add_argument("--accept-assumed-layout", action="store_true")
@@ -548,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         plan = load_plan(args.waypoints)
+        check_end_effector_confirmation(plan, args.confirm_end_effector)
     except Abort as exc:
         LOG.error("ABORT: %s", exc)
         return 2

@@ -63,7 +63,19 @@ DEMO_LANG=en .venv/bin/python record_demo.py   # same video, English-only overla
 | `G2_CAMERA` | `forearm` (only with a scoop) | adds the forearm camera and bracket envelopes of `G2/cad/camera_forearm/out/bracket` to both `arm_*_link5`, with their mass |
 | `G2_CAD_DIR` | path | where `G2/cad` is, if not next to `sim/` |
 
-`sim/ik.py` treats the scoop pieces as the hands (scoop to scoop at `HAND_CLEARANCE`, scoop and camera to body, other arm and workcell at the usual clearances, camera to its own upper arm). `sim/gdk/run_poc_gdk.py` runs a plan whose `expected_end_effector` is a scoop with no gripper steps and no gripper commands.
+`sim/ik.py` treats the scoop pieces as the hands. Pairs it checks with a scoop (the Omnipicker pairs are unchanged):
+
+| Pair | Clearance |
+|---|---|
+| scoop to scoop | `HAND_CLEARANCE` |
+| scoop and camera to body, head, chassis and the whole other arm | `SELF_CLEARANCE` |
+| scoop to its own arm's links 1 to 6 and its own camera | `SELF_CLEARANCE` |
+| camera and bracket to its own arm's links 1 to 4, 6 and 7 | `SELF_CLEARANCE` |
+| scoop and camera to the workcell | `ENV_CLEARANCE` |
+
+A scoop reaches 0.4 to 0.5 m past the flange and can fold back into its own upper arm, so the same-arm pairs are needed. Not checked, because the parts are rigidly fixed to each other and touch at the mount by construction: scoop to link 7 (which carries the flange), camera to link 5, and the pieces of one scoop or one camera to each other. Arm link to arm link on one arm is not checked either, as with the Omnipicker.
+
+`sim/gdk/run_poc_gdk.py` runs a plan whose `expected_end_effector` is a scoop with no gripper steps and no gripper commands. Executing a scoop plan always needs `--confirm-end-effector <the plan's scoop>` (for example `reve_s125`), whatever GDK reports: GDK cannot name a scoop, and what it reports for a bare flange has not been read on the robot yet. Check by eye that both arms carry that scoop size and no gripper. If GDK reports a gripper on either arm, or only one arm, the plan is refused even with the flag. The flag must name the plan's end effector: an Omnipicker plan takes only `omnipicker`, a scoop plan only its own scoop; any other name aborts, in a dry run too.
 
 ```bash
 cd sim
