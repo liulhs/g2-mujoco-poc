@@ -52,6 +52,27 @@ DEMO_LANG=en .venv/bin/python record_demo.py   # same video, English-only overla
 .venv/bin/python -m pytest -q gdk          # GDK runner tests (fake robot)
 ```
 
+## Scoop tool instead of the Omnipicker (model only, no plan yet)
+
+`sim/g2_model.py` builds the robot with another end effector when asked by environment variable. The default is the Omnipicker and is unchanged.
+
+| Variable | Value | Effect |
+|---|---|---|
+| `G2_TOOL` | `omnipicker` (default) | both Omnipickers, as before |
+| `G2_TOOL` | `reve_s100`, `reve_s125` (`<rev>_<size tag>`) | official arm-only model (`g2_<arm>_no_gripper.urdf.xacro`, fine collision) with a broccoli scoop on each arm flange: convex collision pieces, tool mass and the TCP sites `tcp_r` / `tcp_l` at the lip centre, read at build time from `G2/cad/broccoli_scoop/<rev>/out/<tag>/collision_proxy.json` |
+| `G2_CAMERA` | `forearm` (only with a scoop) | adds the forearm camera and bracket envelopes of `G2/cad/camera_forearm/out/bracket` to both `arm_*_link5`, with their mass |
+| `G2_CAD_DIR` | path | where `G2/cad` is, if not next to `sim/` |
+
+`sim/ik.py` treats the scoop pieces as the hands (scoop to scoop at `HAND_CLEARANCE`, scoop and camera to body, other arm and workcell at the usual clearances, camera to its own upper arm). `sim/gdk/run_poc_gdk.py` runs a plan whose `expected_end_effector` is a scoop with no gripper steps and no gripper commands.
+
+```bash
+cd sim
+.venv/bin/python check_tool_model.py --all     # every tool and camera option; must print "ALL_TOOL_MODELS_OK True"
+G2_TOOL=reve_s125 G2_CAMERA=forearm .venv/bin/python check_tool_model.py   # one option; renders in out/tool_check/
+```
+
+`plan_bimanual.py`, `replay.py` and the videos still assume the Omnipicker (gripper joints, cupping posture); planning with scoops is not done.
+
 ## Real robot (`sim/gdk/run_poc_gdk.py`)
 
 The runner does a dry run by default. Real motion needs `--execute` and passing the following safety gates:

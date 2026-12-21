@@ -63,6 +63,14 @@ def on_robot_branch(q: dict[str, float]) -> bool:
     return all(q[n] < 0.0 for n in SHOULDER_J2 if n in q)
 
 
+# Geom name prefixes g2_model gives a flange-mounted tool (scoop) and the forearm camera with its
+# bracket. Tool pieces sit on arm_<side>_end_link and are that arm's hand, as the gripper_<side>_*
+# bodies are on the Omnipicker model; camera pieces sit on arm_<side>_link5.
+TOOL_GEOM = "tool_"
+CAMERA_GEOM = "fcam_"
+CAMERA_OWN_ARM_LINKS = ("_link1", "_link2", "_link3")   # folded elbow: the bracket can meet the upper arm
+
+
 def _side(body_name: str) -> str:
     if body_name.startswith(("arm_r", "gripper_r")):
         return "R"
@@ -104,8 +112,7 @@ class Checker:
         self.env_geoms = [g for g in range(m.ngeom) if m.geom_bodyid[g] == 0 and m.geom(g).name != "floor"]
         self.robot_geoms = [g for g in range(m.ngeom) if m.geom_bodyid[g] != 0 and m.geom_contype[g] != 0]
         pairs = self._self_pairs()
-        name = lambda g: m.body(m.geom_bodyid[g]).name  # noqa: E731
-        is_hand_pair = lambda a, b: {name(a)[:9], name(b)[:9]} == {"gripper_l", "gripper_r"}  # noqa: E731
+        is_hand_pair = lambda a, b: {self.hand_side(a), self.hand_side(b)} == {"L", "R"}  # noqa: E731
         self.hand_pairs = [(a, b) for a, b in pairs if is_hand_pair(a, b)]
         self.self_pairs = [(a, b) for a, b in pairs if not is_hand_pair(a, b)]
         mujoco.mj_forward(m, self.data)
@@ -117,6 +124,15 @@ class Checker:
         return R.T @ (p - self.data.xpos[b])
 
     # -- geometry helpers ---------------------------------------------------
+    def hand_side(self, geom: int) -> str | None:
+        """"L" / "R" for a geom of a hand (Omnipicker body, or a piece of a flange-mounted tool), else None."""
+        body = self.model.body(self.model.geom_bodyid[geom]).name
+        gname = self.model.geom(geom).name
+        for side in ("l", "r"):
+            if body.startswith(f"gripper_{side}") or gname.startswith(f"{TOOL_GEOM}{side}_"):
+                return side.upper()
+        return None
+
     def _chain(self, body: int) -> set[int]:
         out = set()
         while body != 0:
@@ -129,15 +145,20 @@ class Checker:
 
         Skipped: geoms on the same arm (official hulls of neighbouring links overlap by
         design) and each arm's first link vs. the torso link it is mounted on.
+        A flange-mounted tool and a forearm camera are on arm bodies, so they are in all of
+        these pairs. One same-arm pair is kept: the forearm camera vs. its own upper arm.
         """
         m = self.model
         name = lambda g: m.body(m.geom_bodyid[g]).name  # noqa: E731
+        is_cam = lambda g: m.geom(g).name.startswith(CAMERA_GEOM)  # noqa: E731
         pairs = []
         for i, a in enumerate(self.robot_geoms):
             for b in self.robot_geoms[i + 1:]:
                 na, nb = name(a), name(b)
                 sa, sb = _side(na), _side(nb)
                 if sa == sb:
+                    if sa != "B" and is_cam(a) != is_cam(b) and (nb if is_cam(a) else na).endswith(CAMERA_OWN_ARM_LINKS):
+                        pairs.append((a, b))
                     continue
                 arm, other = (na, nb) if sa != "B" else (nb, na)
                 if arm.endswith(("_link1", "_link2")) and other in ("arm_base_link", "body_link5"):

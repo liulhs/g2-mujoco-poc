@@ -2,9 +2,22 @@
 
 All layout numbers come from drawing G1-LAY-001 (inches, origin = lower-left
 inside corner of the room, x right, y up). They are converted to metres here.
+
+End effector, by environment variable:
+    G2_TOOL=omnipicker        (default) both Omnipicker grippers, as in the official model
+    G2_TOOL=reve_s125         a broccoli scoop bolted to each arm flange instead of the gripper:
+                              revision "reve", size tag "s125" (also reve_s100, or any <rev>_<tag>
+                              with G2/cad/broccoli_scoop/<rev>/out/<tag>/collision_proxy.json)
+    G2_CAMERA=forearm         also attach the forearm camera and its bracket to arm_*_link5
+                              (G2/cad/camera_forearm/out/bracket); only with a scoop
+    G2_CAD_DIR=<path>         where G2/cad is, when it is not next to sim/ (a git worktree finds
+                              the main checkout's through the sim/official link)
+The scoop and camera shapes, poses and masses are read from those CAD outputs at build time.
 """
 from __future__ import annotations
 
+import json
+import os
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -22,7 +35,23 @@ BUILD = ROOT / "build"
 ARM = __import__("os").environ.get("G2_ARM", "crs")          # "crs" or "crsB": must match the real robot
 if ARM not in ("crs", "crsB"):
     raise ValueError(f"G2_ARM must be crs or crsB, got {ARM!r}")
-URDF_SRC = BUILD / "official" / f"g2_{ARM}_omnipicker_fine.urdf"
+TOOL = os.environ.get("G2_TOOL", "omnipicker")
+_TOOL_RE = re.fullmatch(r"(rev[a-z0-9]+)_(s\d+)", TOOL)
+if TOOL != "omnipicker" and not _TOOL_RE:
+    raise ValueError(f"G2_TOOL must be omnipicker or <rev>_<size tag> such as reve_s125, got {TOOL!r}")
+HAS_GRIPPER = TOOL == "omnipicker"
+CAMERA = os.environ.get("G2_CAMERA", "")
+if CAMERA not in ("", "forearm"):
+    raise ValueError(f"G2_CAMERA must be unset or forearm, got {CAMERA!r}")
+if CAMERA and HAS_GRIPPER:
+    raise ValueError("G2_CAMERA=forearm needs a scoop tool (G2_TOOL=reve_...): the Omnipicker model keeps its own camera")
+# official top-level xacro: with the Omnipicker, or the arm alone (no gripper, no wrist camera)
+XACRO_VARIANT = "omnipicker" if HAS_GRIPPER else "no_gripper"
+URDF_SRC = BUILD / "official" / f"g2_{ARM}_{XACRO_VARIANT}_fine.urdf"
+# geom name prefixes ik.py keys on: tool_<side>_* are the hands, fcam_<side>_* the forearm camera
+TOOL_GEOM_PREFIX = "tool_"
+CAMERA_GEOM_PREFIX = "fcam_"
+CAMERA_SLAB_M = 0.035      # the bracket is cut into convex slabs this long along the forearm
 # Official TCP note: the URDF no longer has a gripper centre link and asks downstream
 # code to offset from gripper_<side>_base_link; Genie Sim configs place the grasp
 # centre ~0.13 m past the end-effector mount, i.e. ~0.131 m from gripper_r_base_link.
@@ -68,8 +97,8 @@ def ensure_official_urdf() -> Path:
         shutil.copy(f, src / f.name)
     for f in src.rglob("*.xacro"):
         f.write_text(f.read_text().replace("$(find genie_sim_robot_model)/robots/genie/g2", str(src)))
-    top = src / f"g2_{ARM}_omnipicker.urdf.xacro"
-    fine = src / f"g2_{ARM}_omnipicker_fine.urdf.xacro"
+    top = src / f"g2_{ARM}_{XACRO_VARIANT}.urdf.xacro"
+    fine = src / f"g2_{ARM}_{XACRO_VARIANT}_fine.urdf.xacro"
     fine.write_text(top.read_text().replace('collision_type="coarse"', 'collision_type="fine"'))
     URDF_SRC.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([str(ROOT / ".venv" / "bin" / "xacro"), str(fine), "-o", str(URDF_SRC)], check=True)
@@ -96,7 +125,7 @@ def _prepared_urdf() -> Path:
     mj = ET.SubElement(root, "mujoco")
     ET.SubElement(mj, "compiler", dict(discardvisual="true", fusestatic="false",
                                        strippath="false", balanceinertia="true"))
-    out = BUILD / f"g2_{ARM}_prepared.urdf"
+    out = BUILD / (f"g2_{ARM}_prepared.urdf" if HAS_GRIPPER else f"g2_{ARM}_{XACRO_VARIANT}_prepared.urdf")
     tree.write(out)
     return out
 
@@ -156,6 +185,218 @@ def _add_official_visuals(spec: mujoco.MjSpec) -> None:
             g.density = 0
             g.mass = 0
             g.rgba = [0.9, 0.9, 0.92, 1] if "arm" in link.get("name") or "body" in link.get("name") else [0.75, 0.75, 0.78, 1]
+
+
+# ---- scoop tool and forearm camera (read from the CAD outputs) -----------------
+def cad_dir() -> Path:
+    """G2/cad (not in git): next to sim/, or in the main checkout a worktree links to."""
+    if os.environ.get("G2_CAD_DIR"):
+        return Path(os.environ["G2_CAD_DIR"]).expanduser()
+    for sim in (ROOT, (ROOT / "official").resolve().parent):
+        cand = sim.parent / "G2" / "cad"
+        if cand.is_dir():
+            return cand
+    raise FileNotFoundError("G2/cad not found next to sim/; set G2_CAD_DIR")
+
+
+def tool_proxy_path() -> Path:
+    rev, tag = _TOOL_RE.groups()
+    return cad_dir() / "broccoli_scoop" / rev / "out" / tag / "collision_proxy.json"
+
+
+def load_tool_proxy() -> dict:
+    """The scoop's collision proxy file, checked for the frame and units this module assumes."""
+    path = tool_proxy_path()
+    if not path.exists():
+        raise FileNotFoundError(f"G2_TOOL={TOOL}: {path} not found")
+    doc = json.loads(path.read_text())
+    if doc.get("frame") != "arm_r_end_link" or doc.get("units") != "m":
+        raise ValueError(f"{path}: expected frame arm_r_end_link in m, got {doc.get('frame')!r} in {doc.get('units')!r}")
+    return doc
+
+
+def tool_left_map(doc: dict) -> np.ndarray:
+    """Diagonal map right end-link coordinates -> left end-link coordinates, from the file's `left_arm` text."""
+    m = re.search(r"\(\s*(-?)x\s*,\s*(-?)y\s*,\s*(-?)z\s*\)", doc.get("left_arm", ""))
+    if not m:
+        raise ValueError(f"cannot read the left-arm mapping from left_arm = {doc.get('left_arm')!r}")
+    return np.diag([-1.0 if s else 1.0 for s in m.groups()])
+
+
+def tool_tcp(doc: dict, side: str) -> tuple[np.ndarray, np.ndarray]:
+    """TCP the proxy file suggests, in arm_<side>_end_link: origin at the lip centre, x along the floor
+    toward the lip, z the floor normal (bowl opening side). Returns (position, rotation matrix)."""
+    tcp = doc["tcp"]
+    axes = tcp["axes_in_end_link"]
+    axis = lambda key: np.array(next(v for k, v in axes.items() if k.startswith(key)), float)  # noqa: E731
+    S = np.eye(3) if side == "r" else tool_left_map(doc)
+    pos = S @ np.array(tcp["lip_centre"]["xyz_m"], float)
+    x, z = S @ axis("floor_forward"), S @ axis("floor_normal")
+    x, z = x / np.linalg.norm(x), z / np.linalg.norm(z)
+    return pos, np.c_[x, np.cross(z, x), z]
+
+
+def _mat_quat(R: np.ndarray) -> list[float]:
+    q = np.zeros(4)
+    mujoco.mju_mat2Quat(q, np.asarray(R, float).ravel())
+    return q.tolist()
+
+
+def _hull(V: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Convex hull of points as (vertices, faces wound outward)."""
+    from scipy.spatial import ConvexHull
+
+    hull = ConvexHull(V)
+    idx = np.unique(hull.simplices)
+    remap = -np.ones(len(V), int)
+    remap[idx] = np.arange(len(idx))
+    Vh, F = V[idx], remap[hull.simplices]
+    n = np.cross(Vh[F[:, 1]] - Vh[F[:, 0]], Vh[F[:, 2]] - Vh[F[:, 0]])
+    flip = np.einsum("ij,ij->i", n, Vh[F[:, 0]] - Vh.mean(0)) < 0
+    F[flip] = F[flip][:, ::-1]
+    return Vh, F
+
+
+def _add_convex(spec: mujoco.MjSpec, body, name: str, V: np.ndarray, rgba: list[float]) -> None:
+    """One convex collision piece on `body`: collides like the robot's own hulls, carries no mass
+    (the mass is on a separate inertial body), and is drawn (group 1) since it has no visual mesh."""
+    Vh, F = _hull(np.asarray(V, float))
+    mesh = spec.add_mesh()
+    mesh.name = f"{name}_mesh"
+    mesh.uservert = Vh.ravel()
+    mesh.userface = F.astype(np.int32).ravel()
+    g = body.add_geom()
+    g.name = name
+    g.type = mujoco.mjtGeom.mjGEOM_MESH
+    g.meshname = mesh.name
+    g.contype = 1
+    g.conaffinity = 2
+    g.group = 1
+    g.density = 0
+    g.mass = 0
+    g.rgba = rgba
+
+
+def _solid_inertia(pieces: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """(centre of mass, 3x3 inertia about it per unit mass) of convex pieces filled at one density."""
+    spec = mujoco.MjSpec()
+    body = spec.worldbody.add_body()
+    for i, V in enumerate(pieces):
+        Vh, F = _hull(np.asarray(V, float))
+        mesh = spec.add_mesh()
+        mesh.name = f"p{i}"
+        mesh.uservert = Vh.ravel()
+        mesh.userface = F.astype(np.int32).ravel()
+        g = body.add_geom()
+        g.type = mujoco.mjtGeom.mjGEOM_MESH
+        g.meshname = mesh.name
+    m = spec.compile()
+    R = np.zeros(9)
+    mujoco.mju_quat2Mat(R, m.body_iquat[1])
+    R = R.reshape(3, 3)
+    return m.body_ipos[1].copy(), R @ np.diag(m.body_inertia[1]) @ R.T / m.body_mass[1]
+
+
+def _add_inertial(parent, name: str, mass: float, com: np.ndarray, unit_inertia: np.ndarray) -> None:
+    """A massless-geometry child body that carries `mass` at `com` (parent frame)."""
+    b = parent.add_body()
+    b.name = name
+    b.mass = mass
+    b.ipos = com
+    I = mass * unit_inertia
+    b.fullinertia = [I[0, 0], I[1, 1], I[2, 2], I[0, 1], I[0, 2], I[1, 2]]
+    b.explicitinertial = True
+
+
+def _add_scoops(spec: mujoco.MjSpec) -> None:
+    """Scoop collision pieces, mass and TCP site on both arm_*_end_link, as the proxy file says.
+
+    Mass and centre of mass are the file's (empty tool with its bolts, no product). The file gives
+    no inertia tensor: the pieces' own (as solids of one density, about their centroid) is scaled to
+    the tool mass. The right TCP site is at the file's suggested TCP; the left one is its mirror.
+    """
+    doc = load_tool_proxy()
+    pay = doc["payload_for_the_sim"]
+    for side in ("r", "l"):
+        S = np.eye(3) if side == "r" else tool_left_map(doc)
+        end = spec.body(f"arm_{side}_end_link")
+        pieces = [np.array(p["vertices_m"], float) @ S.T for p in doc["pieces"]]
+        for p, V in zip(doc["pieces"], pieces):
+            _add_convex(spec, end, f"{TOOL_GEOM_PREFIX}{side}_{p['name']}", V, [0.78, 0.80, 0.83, 1])
+        _, unit_inertia = _solid_inertia(pieces)
+        _add_inertial(end, f"tool_{side}", float(pay["tool_mass_kg"]), S @ np.array(pay["tool_com_m"], float),
+                      unit_inertia)
+        pos, R = tool_tcp(doc, side)
+        site = end.add_site()
+        site.name = f"tcp_{side}"
+        site.pos = pos
+        site.quat = _mat_quat(R)
+        site.size = [0.01, 0, 0]
+
+
+def load_camera_parts() -> tuple[dict, list[tuple[dict, np.ndarray]]]:
+    """Forearm camera manifest and each part's STL vertices (arm_r_link5 frame, metres)."""
+    import trimesh
+
+    folder = cad_dir() / "camera_forearm" / "out" / "bracket"
+    man = json.loads((folder / "manifest.json").read_text())
+    frame = man.get("frame", "")
+    if "arm_r_link5" not in frame or "mirror y" not in frame or not man.get("units", "").startswith("mm"):
+        raise ValueError(f"{folder / 'manifest.json'}: expected the arm_r_link5 frame in mm with the left arm "
+                         f"as its y mirror, got frame {frame!r}, units {man.get('units')!r}")
+    return man, [(p, np.asarray(trimesh.load(folder / p["stl"], force="mesh").vertices, float) * 1e-3)
+                 for p in man["parts"]]
+
+
+def _clip_z(poly: np.ndarray, z: float, keep_above: bool) -> np.ndarray:
+    """Clip a convex polygon (n x 3) by the plane z = const, keeping one side."""
+    d = (poly[:, 2] - z) * (1.0 if keep_above else -1.0)
+    out = []
+    for i in range(len(poly)):
+        j = (i + 1) % len(poly)
+        if d[i] >= 0:
+            out.append(poly[i])
+        if (d[i] > 0) != (d[j] > 0) and d[i] != d[j]:
+            out.append(poly[i] + (poly[j] - poly[i]) * (d[i] / (d[i] - d[j])))
+    return np.array(out).reshape(-1, 3)
+
+
+def _slabs(stl: Path) -> list[np.ndarray]:
+    """Cut a mesh (mm) into slabs along z (the forearm axis); returns each slab's points in metres.
+    Their hulls together cover the part, and follow an L-shaped bracket far closer than one hull."""
+    import trimesh
+
+    tris = np.asarray(trimesh.load(stl, force="mesh").triangles, float)
+    z0, z1 = tris[:, :, 2].min(), tris[:, :, 2].max()
+    n = max(1, int(np.ceil((z1 - z0) / (CAMERA_SLAB_M * 1e3) - 1e-9)))
+    edges = np.linspace(z0, z1, n + 1)
+    out = []
+    for a, b in zip(edges[:-1], edges[1:]):
+        pts = [_clip_z(_clip_z(t, a, True), b, False) for t in tris
+               if t[:, 2].max() >= a and t[:, 2].min() <= b]
+        V = np.unique(np.round(np.vstack([p for p in pts if len(p)]), 6), axis=0) if pts else np.zeros((0, 3))
+        if len(V) >= 4 and np.ptp(V, axis=0).min() > 1e-6:
+            out.append(V * 1e-3)
+    return out
+
+
+def _add_forearm_cameras(spec: mujoco.MjSpec) -> None:
+    """Camera head and bracket envelopes on both arm_*_link5, as convex collision pieces with their mass.
+
+    The bracket envelope is L-shaped, so it is cut into slabs along the forearm and each slab's hull is
+    one piece (a single hull would fill the space between the riser and the forearm).
+    """
+    man, parts = load_camera_parts()
+    folder = cad_dir() / "camera_forearm" / "out" / "bracket"
+    for side in ("r", "l"):
+        S = np.diag([1.0, 1.0, 1.0] if side == "r" else [1.0, -1.0, 1.0])   # manifest: left arm = y mirror
+        l5 = spec.body(f"arm_{side}_link5")
+        for part, _ in parts:
+            pieces = [V @ S.T for V in _slabs(folder / part["stl"])]
+            for i, V in enumerate(pieces):
+                _add_convex(spec, l5, f"{CAMERA_GEOM_PREFIX}{side}_{part['name']}_{i}", V, [0.95, 0.45, 0.10, 1])
+            com, unit_inertia = _solid_inertia(pieces)
+            _add_inertial(l5, f"fcam_{side}_{part['name']}", float(part["mass_g"]) * 1e-3, com, unit_inertia)
 
 
 def _box(body, name, center, half, rgba, group=1):
@@ -287,11 +528,16 @@ def build_model() -> mujoco.MjModel:
         g.group = 3        # official collision hulls: hidden in renders
         g.rgba = [0.85, 0.85, 0.88, 0.5]
     _add_official_visuals(spec)
-    for side in ("r", "l"):
-        site = spec.body(f"gripper_{side}_base_link").add_site()
-        site.name = f"tcp_{side}"
-        site.pos = [0, 0, TCP_OFFSET_FROM_GRIPPER_BASE]
-        site.size = [0.01, 0, 0]
+    if HAS_GRIPPER:
+        for side in ("r", "l"):
+            site = spec.body(f"gripper_{side}_base_link").add_site()
+            site.name = f"tcp_{side}"
+            site.pos = [0, 0, TCP_OFFSET_FROM_GRIPPER_BASE]
+            site.size = [0.01, 0, 0]
+    else:
+        _add_scoops(spec)
+        if CAMERA == "forearm":
+            _add_forearm_cameras(spec)
     # put the wheels on the floor (base_link origin sits above the wheel contact point)
     probe = spec.compile()
     base.pos = [0.0, 0.0, -_lowest_robot_point(probe)]

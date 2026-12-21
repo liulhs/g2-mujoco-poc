@@ -23,6 +23,9 @@ Safety gates on --execute:
 - the layout in the plan must be marked measured (or --accept-assumed-layout);
 - the robot's arm type must match the plan (read from GDK, or --confirm-arm);
 - both end effectors must be the plan's (Omnipicker; read from GDK, or --confirm-end-effector);
+  for a plan made with flange-mounted scoops (expected_end_effector such as reve_s125) GDK must report
+  no gripper on either arm, or, when it reports nothing, the operator passes --confirm-end-effector
+  <that scoop>. GDK cannot tell which scoop is bolted on: check the size against the plan by eye;
 - the motion control mode read from GDK must equal --control-mode; the script never switches modes;
 - the robot must already be within 0.05 rad of the plan's first pose (or --approach-home, only for
   joints within 0.5 rad: a bigger gap usually means a different IK branch, not a small offset);
@@ -38,6 +41,8 @@ API used (GDK 2.6.x / 3.3.x Python): gdk_init/gdk_release, Robot.get_joint_state
 Robot.joint_control_request(JointControlReq), Robot.move_ee_pos(JointStates),
 Robot.get_end_state, get_whole_body_status, get_motion_control_status (`mode`),
 Pnc.relative_move/get_task_state/cancel_task.
+
+A scoop plan has no gripper steps and sends no gripper command (no move_ee_pos, no get_end_state).
 """
 from __future__ import annotations
 
@@ -45,6 +50,7 @@ import argparse
 import json
 import logging
 import math
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -71,6 +77,15 @@ TASK_START_TIMEOUT = 3.0   # s for get_task_state to show the new leg's task id
 MAX_TURN = 1.5708 + 1e-6   # rad, longest single relative_move rotation
 TASK_SUCCESS, TASK_FAIL, TASK_CANCELED = 9, 8, 7
 ESTOP_PHRASE = "ESTOP-READY"
+# A scoop bolted to the arm flange in place of the gripper: <revision>_<size tag>, as G2_TOOL in g2_model.py.
+SCOOP_END_EFFECTOR = re.compile(r"rev[a-z0-9]+_s\d+")
+# What whole-body status may say for an arm with nothing GDK knows on its flange (compared in lower case).
+NO_GRIPPER_REPORTS = ("", "none", "null", "no_gripper", "nogripper", "no_end", "no_end_effector", "empty")
+
+
+def is_scoop(end_effector: str) -> bool:
+    """True for a flange-mounted scoop: nothing to open or close, and nothing GDK can identify."""
+    return bool(SCOOP_END_EFFECTOR.fullmatch(end_effector))
 
 
 class Abort(RuntimeError):
@@ -111,6 +126,10 @@ class Plan:
     layout_measured: bool
     source: Path
 
+    @property
+    def has_gripper(self) -> bool:
+        return not is_scoop(self.expected_end_effector)
+
 
 def load_plan(path: Path) -> Plan:
     doc = json.loads(path.read_text())
@@ -118,6 +137,8 @@ def load_plan(path: Path) -> Plan:
         raise Abort(f"{path.name} is not marked all_ok by the simulator; refusing to run it")
     if doc.get("expected_arm") not in ("crs", "crsB"):
         raise Abort(f"{path.name} does not say which arm (crs/crsB) it was planned for")
+    end_effector = doc.get("expected_end_effector", "omnipicker")
+    scoop = is_scoop(end_effector)
     moves = []
     for w in doc["waypoints"]:
         missing = [n for n in COMMANDED if n not in w["joints"]]
@@ -130,8 +151,9 @@ def load_plan(path: Path) -> Plan:
         elif w.get("kind") == "drive" and not w.get("combo_group"):
             raise Abort(f"drive waypoint {w['name']} has no relative_move")
         moves.append(Move(w["name"], w.get("note", ""), {n: float(w["joints"][n]) for n in COMMANDED},
-                          float(w["gripper"]), w.get("kind", "arm"), rel, w.get("combo_group")))
-    return Plan(moves, doc["expected_arm"], doc.get("expected_end_effector", "omnipicker"), bool(doc.get("layout", {}).get("measured")), path)
+                          0.0 if scoop else float(w["gripper"]), w.get("kind", "arm"), rel,
+                          w.get("combo_group")))
+    return Plan(moves, doc["expected_arm"], end_effector, bool(doc.get("layout", {}).get("measured")), path)
 
 
 def synced_velocities(q0: dict[str, float], q1: dict[str, float], vmax: float) -> tuple[tuple[float, ...], float]:
@@ -173,8 +195,10 @@ def combo_step(group: list[Move], q_prev: dict[str, float], vmax: float) -> Step
     return Step("combo", last.name, last.note, rel=last.rel, sub=tuple(sub), legs=legs)
 
 
-def plan_steps(moves: list[Move], start: dict[str, float], vmax: float) -> list[Step]:
-    """Joint move to each waypoint, then any gripper change; drive legs become chassis steps."""
+def plan_steps(moves: list[Move], start: dict[str, float], vmax: float, gripper: bool = True) -> list[Step]:
+    """Joint move to each waypoint, then any gripper change; drive legs become chassis steps.
+
+    gripper=False (a scoop plan): no gripper steps at all."""
     steps, q_prev, g_prev = [], start, None
     i = 0
     while i < len(moves):
@@ -195,7 +219,7 @@ def plan_steps(moves: list[Move], start: dict[str, float], vmax: float) -> list[
             continue
         if any(abs(mv.joints[n] - q_prev[n]) > 1e-4 for n in COMMANDED):
             steps.append(_joint_step(mv.name, mv.note, q_prev, mv.joints, vmax))
-        if g_prev is None or abs(mv.gripper - g_prev) > 1e-3:
+        if gripper and (g_prev is None or abs(mv.gripper - g_prev) > 1e-3):
             steps.append(Step("gripper", mv.name, mv.note, gripper=mv.gripper))
             g_prev = mv.gripper
         q_prev = mv.joints
@@ -454,6 +478,21 @@ def verify_end_effector(g2: G2, plan: Plan, confirm: str | None) -> None:
     models = g2.end_models()
     LOG.info("robot reports end effectors: %s", models or "(not exposed by this GDK)")
     want = plan.expected_end_effector.lower()
+    if not plan.has_gripper:
+        # A scoop is a passive part on the flange: GDK can at most say that no gripper is fitted.
+        if confirm is not None and confirm != plan.expected_end_effector:
+            raise Abort(f"plan was made for {plan.expected_end_effector} but --confirm-end-effector says {confirm}")
+        if models:
+            fitted = {k: v for k, v in models.items() if v is not None and str(v).strip().lower() not in NO_GRIPPER_REPORTS}
+            if fitted or len(models) < 2:
+                raise Abort(f"plan was made for {plan.expected_end_effector} scoops bolted to both arm flanges (no "
+                            f"gripper) but robot reports {models}; collision checks do not apply")
+            LOG.info("no gripper on either arm. GDK cannot tell which scoop is fitted: the plan needs %s on both",
+                     plan.expected_end_effector)
+        elif confirm != plan.expected_end_effector:
+            raise Abort(f"GDK does not report the end effectors; pass --confirm-end-effector "
+                        f"{plan.expected_end_effector} after checking that both arms carry that scoop and no gripper")
+        return
     if models:
         wrong = {k: v for k, v in models.items() if want not in str(v).lower()}
         if wrong:
@@ -475,6 +514,12 @@ def check_joints(g2: G2, delta: float = 0.05) -> None:
             g2.move_joints(_joint_step(n, "jog", g2.joint_positions(), q, 0.1))
 
 
+def _end_effector_arg(value: str) -> str:
+    if value != "omnipicker" and not is_scoop(value):
+        raise argparse.ArgumentTypeError(f"{value!r}: expected omnipicker or a scoop such as reve_s125")
+    return value
+
+
 def _require(answer: str, phrase: str) -> None:
     if answer.strip() != phrase:
         raise Abort(f"confirmation phrase not entered ({phrase}); nothing was moved")
@@ -489,7 +534,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--i-have-run-this-before", action="store_true", help="required with --no-step")
     ap.add_argument("--check-joints", action="store_true")
     ap.add_argument("--confirm-arm", choices=["crs", "crsB"])
-    ap.add_argument("--confirm-end-effector", choices=["omnipicker"])
+    ap.add_argument("--confirm-end-effector", type=_end_effector_arg, metavar="{omnipicker,<scoop>}",
+                    help="omnipicker, or the plan's scoop (e.g. reve_s125) when GDK does not report the end effectors")
     ap.add_argument("--control-mode", type=int,
                     help="motion control mode (get_motion_control_status().mode) the robot must already be in")
     ap.add_argument("--accept-assumed-layout", action="store_true")
@@ -509,12 +555,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.execute and not args.check_joints:
         try:
-            steps = truncate_until(plan_steps(plan.moves, plan.moves[0].joints, vmax), args.until)
+            steps = truncate_until(plan_steps(plan.moves, plan.moves[0].joints, vmax, plan.has_gripper), args.until)
         except Abort as exc:
             LOG.error("ABORT: %s", exc)
             return 2
         LOG.info("DRY RUN: %s, planned for the %s arm, layout measured: %s", plan.source.name,
                  plan.expected_arm, plan.layout_measured)
+        if not plan.has_gripper:
+            LOG.info("End effector: %s scoops on both arm flanges, no gripper: no gripper steps.",
+                     plan.expected_end_effector)
         LOG.info("The robot must already be within %.2f rad of %s on every joint.", START_TOL, plan.moves[0].name)
         for s in steps:
             LOG.info("  %s", describe(s))
@@ -542,7 +591,7 @@ def main(argv: list[str] | None = None) -> int:
                         "or pass --accept-assumed-layout")
         start = g2.joint_positions()
         dev = start_deviation(start, plan.moves[0])
-        steps = plan_steps(plan.moves, {n: start[n] for n in COMMANDED}, vmax)
+        steps = plan_steps(plan.moves, {n: start[n] for n in COMMANDED}, vmax, plan.has_gripper)
         if dev:
             LOG.warning("robot is not at %s: %s", plan.moves[0].name, {k: round(v, 3) for k, v in dev.items()})
             if not args.approach_home:
@@ -554,7 +603,7 @@ def main(argv: list[str] | None = None) -> int:
                             "branch than the robot; report it instead of moving there")
             first = _joint_step(plan.moves[0].name, "UNCHECKED approach to first pose", start,
                                 plan.moves[0].joints, APPROACH_SPEED)
-            steps = [first] + plan_steps(plan.moves, plan.moves[0].joints, vmax)
+            steps = [first] + plan_steps(plan.moves, plan.moves[0].joints, vmax, plan.has_gripper)
             _require(input("The first move is NOT collision-checked. Type APPROACH to allow it: "), "APPROACH")
         steps = truncate_until(steps, args.until)
         _require(input(f"A move cannot be cancelled from software once sent. Keep a hand on the hardware "
@@ -568,6 +617,8 @@ def main(argv: list[str] | None = None) -> int:
                 input("  Enter = send this step (E-STOP to stop it), Ctrl-C = abort before sending ")
             g2.check_ok()
             if s.kind == "gripper":
+                if not plan.has_gripper:
+                    raise Abort(f"{s.name}: gripper step in a {plan.expected_end_effector} plan")
                 g2.set_grippers(s.gripper)
             elif s.kind == "chassis":
                 g2.relative_move(s)
