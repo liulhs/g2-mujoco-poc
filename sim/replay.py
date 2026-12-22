@@ -34,6 +34,7 @@ GRIPPER_TIME = 1.0      # s per open/close
 SETTLE_TIME = 0.15      # s hold at each waypoint
 KP, KV = 30000.0, 2500.0  # waist/leg servo gains (stiff high-ratio actuators)
 MOTION_OUT = os.environ.get("MOTION_OUT", "")
+ARM_VELOCITY_FF = os.environ.get("ARM_VELOCITY_FF", "0") == "1"
 VIDEO_FPS = 30
 # kg of product in each scoop of a scoop plan, held from the start to the end (the worst case: the real load
 # is there only between the dig and the dump). It sits at the centroid of a struck-full bowl and, unlike the
@@ -239,6 +240,9 @@ def main() -> int:
     arm_idx = [i for i, n in enumerate(joints) if "gripper" not in n and n not in ik.BASE]
     base_idx = [i for i, n in enumerate(joints) if n in ik.BASE]
     max_base_err = 0.0
+    # ARM_VELOCITY_FF=1: velocity feed-forward for the arm servos (kv / kp of each, times the planned joint speed)
+    ff_idx = np.array([i for i, n in enumerate(joints) if "arm_" in n and "gripper" not in n], dtype=int)
+    ff_gain = np.array([-model.actuator_biasprm[i, 2] / -model.actuator_biasprm[i, 1] for i in ff_idx])
 
     contacts_env, contacts_self = {}, {}
     max_err, max_err_at = 0.0, ""
@@ -255,6 +259,9 @@ def main() -> int:
     while data.time < t_end:
         q_ref, seg = target_at(keys, data.time)
         data.ctrl[:] = q_ref
+        if ARM_VELOCITY_FF:      # the servo's damping term acts against the planned speed too: lead the target by it
+            q_next, _ = target_at(keys, data.time + model.opt.timestep)
+            data.ctrl[ff_idx] += ff_gain * (q_next[ff_idx] - q_ref[ff_idx]) / model.opt.timestep
         mujoco.mj_step(model, data)
         if motion is not None:                                    # every physics step: 500 Hz
             motion["t"].append(data.time)
@@ -330,6 +337,7 @@ def main() -> int:
                   max_chassis_tracking_error=round(max_base_err, 4),
                   chassis_speed=dict(linear_m_s=BASE_LIN_SPEED, yaw_rad_s=BASE_YAW_SPEED,
                                      linear_accel_m_s2=BASE_LIN_ACCEL, yaw_accel_rad_s2=BASE_YAW_ACCEL),
+                  arm_velocity_feed_forward=bool(ARM_VELOCITY_FF),
                   plan=plan.name, arm=g2_model.ARM, frame_beam_in=g2_model.FRAME_SLAB_IN,
                   robot_workcell_contacts=contacts_env, robot_self_contacts=contacts_self,
                   min_env_clearance_m=round(low["env"]["distance"], 4), min_env_at=low["env"]["at"],

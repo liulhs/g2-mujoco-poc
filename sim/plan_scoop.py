@@ -63,6 +63,7 @@ DUMP_PITCHES = (-67.0, -66.0, -65.3)   # deg, tried in this order
 DUMP_ENDS = ((0.22, 0.06), (0.22, 0.03), (0.22, 0.0), (0.28, 0.0), (0.28, 0.08), (0.16, 0.06), (0.16, 0.0), (0.16, -0.03),
              (0.22, -0.03))   # m: (past the near rim, above the rim)
 DIG_SPEED = 1.0                # set by --dig-speed
+LIFT_SPEED = 1.0               # set by --lift-speed
 FAST = False                   # set by --fast
 RULE_OVERRIDES: dict = {}      # set by --camera-above / --arm-above
 UNFOLD_MAX_Z = 1.9             # m, the scoops stay below this on the way out of the reset pose when a path allows
@@ -850,6 +851,8 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         w.pop("_ctx"), w.pop("_pitch_free")
         if w["dig"] and w["kind"] == "arm" and DIG_SPEED != 1.0 and w["name"].split("~")[0] in ("PLUNGE", "PUSH", "TURN"):
             w["speed_scale"] = DIG_SPEED       # the quick, short moves in the product: the torso servo lags at full speed
+        if w["dig"] and w["kind"] == "arm" and LIFT_SPEED != 1.0 and w["name"].split("~")[0] in ("LIFT", "TURN_UP", "CLEAR"):
+            w["speed_scale"] = LIFT_SPEED      # the loaded lift out of the product: keeps the lip's acceleration down
     if FAST:
         print(f"      blended runs of arm waypoints: {blend(wps)}", flush=True)
     R = rig.rules
@@ -933,6 +936,7 @@ def main() -> int:
     ap.add_argument("--camera-above", type=float, default=None, help="camera and bracket above the product, m (rule, default 0.05)")
     ap.add_argument("--arm-above", type=float, default=None,
                     help="arm links above the product, m (rule, default 0.01; negative lets the flange dip in)")
+    ap.add_argument("--lift-speed", type=float, default=1.0, help="speed of the loaded lift out of the product against the others")
     ap.add_argument("--dig-speed", type=float, default=1.0,
                     help="speed of the dig moves against the others (speed_scale of those waypoints, read by replay.py)")
     ap.add_argument("--out", default=os.environ.get("PLAN_OUT"))
@@ -944,8 +948,8 @@ def main() -> int:
     if out.name == "bimanual_plan.json":
         raise SystemExit("refusing to overwrite the tracked Omnipicker plan")
     inner = (a.bin - g2_model.SOURCE_BIN["wall"]) * IN
-    global DIG_SPEED, FAST
-    DIG_SPEED, FAST = a.dig_speed, a.fast
+    global DIG_SPEED, FAST, LIFT_SPEED
+    DIG_SPEED, FAST, LIFT_SPEED = a.dig_speed, a.fast, a.lift_speed
     if a.camera_above is not None:
         RULE_OVERRIDES["food"] = a.camera_above
     if a.arm_above is not None:
