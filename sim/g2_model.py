@@ -28,7 +28,11 @@ Workcell options, by environment variable (defaults: today's workcell, nothing a
     JIB_POST_DX_IN, JIB_POST_DY_IN, JIB_POST_DIA_IN, JIB_POST_TOP_IN, JIB_ARM_JOINT_IN,
     JIB_ARM_TIP_IN, JIB_ARM_H_IN, JIB_ARM_W_IN   their sizes, see BAIL and JIB below
     FRAME_SLAB_IN=1           the older stand-in: a solid slab over the whole hopper base
-BAIL, JIB, HOPPER and SOURCE_BIN are plain dicts read by build_model(), so a script can also change
+    BIN_CUTOUT_W_IN=24        an access cutout this wide in one wall of the source bin, open to the rim
+                              (0 = off, the default); BIN_CUTOUT_SILL_IN its lower edge above the floor,
+                              BIN_CUTOUT_SIDE the wall (w, e, s, n; w faces the bin station),
+                              BIN_CUTOUT_X_IN its offset from the wall's middle (BIN_CUTOUT)
+BAIL, JIB, HOPPER, SOURCE_BIN and BIN_CUTOUT are plain dicts read by build_model(), so a script can also change
 a value and build again.
 """
 from __future__ import annotations
@@ -142,6 +146,63 @@ BAIL_GEOM_PREFIX = "hopper_bail_"
 JIB_GEOM_PREFIX = "hopper_jib_"
 BIN_HEIGHT_IN = float(__import__("os").environ.get("BIN_HEIGHT_IN", "30"))
 SOURCE_BIN = dict(x0=132, y0=40, w=48, d=48, h=BIN_HEIGHT_IN, wall=0.5)  # height TBD
+# Access cutout in one wall of the source bin: a notch open to the rim. Size and place are not
+# measured. With w = 0 (the default) the wall is one box, as before.
+BIN_WALLS = ("w", "e", "s", "n")      # -x, +x, -y, +y; the bin station faces the w wall
+BIN_CUTOUT = dict(
+    w=_env_float("BIN_CUTOUT_W_IN", 0.0),          # width of the opening along the wall; 0 = no cutout
+    sill=_env_float("BIN_CUTOUT_SILL_IN", 24.0),   # lower edge of the opening above the room floor
+    side=os.environ.get("BIN_CUTOUT_SIDE", "w"),   # which wall
+    x=_env_float("BIN_CUTOUT_X_IN", 0.0),          # centre of the opening from the wall's middle: toward +y
+)                                                  # on the w and e walls, toward +x on the s and n walls
+BIN_WALL_GEOM_PREFIX = "bin_wall_"
+
+
+def bin_cutout() -> dict:
+    """The cutout's parameters (inches) when it is on, checked against the bin; {} when it is off."""
+    c, sb = BIN_CUTOUT, SOURCE_BIN
+    if c["w"] == 0:
+        return {}
+    if c["side"] not in BIN_WALLS:
+        raise ValueError(f"BIN_CUTOUT_SIDE must be one of {BIN_WALLS}, got {c['side']!r}")
+    length = sb["d"] if c["side"] in ("w", "e") else sb["w"]
+    if c["w"] < 0 or abs(c["x"]) + c["w"] / 2 > length / 2:
+        raise ValueError(f"bin cutout {c['w']} in wide at offset {c['x']} in does not fit the {length} in wall")
+    if not 0 <= c["sill"] < sb["h"]:
+        raise ValueError(f"BIN_CUTOUT_SILL_IN must be at least 0 and under the bin height {sb['h']}, got {c['sill']}")
+    return dict(c)
+
+
+def bin_wall_boxes(side: str) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    """The boxes one bin wall is made of, as (geom name, centre, half sizes) in the room frame, inches.
+
+    Without a cutout in this wall: one box, bin_wall_<side>. With one: bin_wall_<side>_sill under the
+    opening over the wall's whole length, and bin_wall_<side>_a / _b beside the opening (toward the
+    lower / higher coordinate along the wall) from the sill to the rim. They do not overlap and add up
+    to the wall minus the opening; a piece of no size is left out. Every name keeps "wall" in it, so
+    that ik.Relax can never name one.
+    """
+    sb, cut = SOURCE_BIN, bin_cutout()
+    along = 1 if side in ("w", "e") else 0                    # axis the wall runs along
+    length = sb["d"] if along == 1 else sb["w"]
+    mid = np.array([sb["x0"] + sb["w"] / 2, sb["y0"] + sb["d"] / 2])
+    face = (sb["w"] if along == 1 else sb["d"]) / 2 - sb["wall"] / 2
+    sign = -1.0 if side in ("w", "s") else 1.0
+
+    def box(name: str, a0: float, a1: float, z0: float, z1: float):
+        centre, half = np.zeros(3), np.zeros(3)
+        centre[along], half[along] = mid[along] + (a0 + a1) / 2, (a1 - a0) / 2
+        centre[1 - along], half[1 - along] = mid[1 - along] + sign * face, sb["wall"] / 2
+        centre[2], half[2] = (z0 + z1) / 2, (z1 - z0) / 2
+        return name, centre, half
+
+    name = f"{BIN_WALL_GEOM_PREFIX}{side}"
+    if not cut or cut["side"] != side:
+        return [box(name, -length / 2, length / 2, 0.0, sb["h"])]
+    lo, hi, sill = cut["x"] - cut["w"] / 2, cut["x"] + cut["w"] / 2, cut["sill"]
+    parts = [(f"{name}_sill", -length / 2, length / 2, 0.0, sill),
+             (f"{name}_a", -length / 2, lo, sill, sb["h"]), (f"{name}_b", hi, length / 2, sill, sb["h"])]
+    return [box(*p) for p in parts if p[2] - p[1] > 1e-9 and p[4] - p[3] > 1e-9]
 
 # joints that stay fixed in the POC (chassis does not move)
 LOCKED_PATTERNS = ("wheel", "steer")
@@ -712,10 +773,15 @@ def _add_workcell(spec: mujoco.MjSpec) -> None:
     hx, hy, hz, t = sb["w"] / 2 * IN, sb["d"] / 2 * IN, sb["h"] / 2 * IN, sb["wall"] / 2 * IN
     blue = [0.20, 0.40, 0.80, 1]
     _box(wb, "bin_floor", [cx, cy, t], [hx, hy, t], blue)
-    _box(wb, "bin_wall_w", [cx - hx + t, cy, hz], [t, hy, hz], blue)
-    _box(wb, "bin_wall_e", [cx + hx - t, cy, hz], [t, hy, hz], blue)
-    _box(wb, "bin_wall_s", [cx, cy - hy + t, hz], [hx, t, hz], blue)
-    _box(wb, "bin_wall_n", [cx, cy + hy - t, hz], [hx, t, hz], blue)
+    if not bin_cutout():      # the tracked plan's model: these four lines, unchanged
+        _box(wb, "bin_wall_w", [cx - hx + t, cy, hz], [t, hy, hz], blue)
+        _box(wb, "bin_wall_e", [cx + hx - t, cy, hz], [t, hy, hz], blue)
+        _box(wb, "bin_wall_s", [cx, cy - hy + t, hz], [hx, t, hz], blue)
+        _box(wb, "bin_wall_n", [cx, cy + hy - t, hz], [hx, t, hz], blue)
+    else:
+        for side in BIN_WALLS:
+            for name, centre, half in bin_wall_boxes(side):
+                _box(wb, name, centre * IN, half * IN, blue)
 
     light = wb.add_light()
     light.pos = [2.4, 1.6, 4.0]
