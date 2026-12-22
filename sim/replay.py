@@ -33,6 +33,10 @@ GRIPPER_TIME = 1.0      # s per open/close
 SETTLE_TIME = 0.15      # s hold at each waypoint
 KP, KV = 30000.0, 2500.0  # waist/leg servo gains (stiff high-ratio actuators)
 VIDEO_FPS = 30
+# kg of product in each scoop of a scoop plan, held from the start to the end (the worst case: the real load
+# is there only between the dig and the dump). It sits at the centroid of a struck-full bowl and, unlike the
+# robot's own links, is not gravity compensated: the servos have to hold it.
+PAYLOAD_KG = float(os.environ.get("PAYLOAD_KG", "0"))
 
 
 def add_servos(spec: mujoco.MjSpec, joints: list[str]) -> None:
@@ -68,7 +72,19 @@ def build() -> tuple[mujoco.MjModel, list[str]]:
         if j.name.startswith("idx"):
             j.armature = 0.05 if "gripper" in j.name else 0.2   # geared-motor rotor inertia
             j.damping = [0.05 if "gripper" in j.name else 1.0, 0, 0]
-    joints = ik.BASE + ik.BODY + ik.ARM_R + ik.ARM_L + ik.HEAD + [ik.GRIP_R, ik.GRIP_L]
+    if PAYLOAD_KG > 0:
+        if g2_model.HAS_GRIPPER:
+            raise ValueError("PAYLOAD_KG needs a scoop tool (G2_TOOL)")
+        for side in ("r", "l"):
+            doc = g2_model.load_tool_proxy(side)
+            b = spec.body(f"arm_{side}_end_link").add_body()
+            b.name = f"payload_{side}"
+            b.mass = PAYLOAD_KG
+            b.ipos = g2_model.tool_side_map(doc, side) @ np.array(doc["payload_for_the_sim"]["struck_centroid_m"], float)
+            b.inertia = [PAYLOAD_KG * 0.05**2] * 3      # a lump about 0.1 m across
+            b.explicitinertial = True
+            b.gravcomp = 0.0
+    joints = ik.BASE + ik.BODY + ik.ARM_R + ik.ARM_L + ik.HEAD + ([ik.GRIP_R, ik.GRIP_L] if g2_model.HAS_GRIPPER else [])
     add_servos(spec, joints)
     return spec.compile(), joints
 
@@ -162,14 +178,25 @@ def target_at(keys: list, t: float) -> tuple[np.ndarray, str]:
 
 def main() -> int:
     plan = OUT / os.environ.get("PLAN_FILE", "bimanual_plan.json")
-    tag = plan.stem.replace("waypoints_", "")
+    tag = plan.stem.replace("waypoints_", "") + (f"_payload{PAYLOAD_KG:g}kg" if PAYLOAD_KG > 0 else "")
     doc = json.loads(plan.read_text())
     wps = doc["waypoints"]
+    if doc.get("expected_end_effector", "omnipicker") != g2_model.TOOL:
+        raise SystemExit(f"{plan.name} was planned for {doc.get('expected_end_effector')}, the model is built for "
+                         f"{g2_model.TOOL}: set G2_TOOL (and G2_CAMERA) as for the planner")
+    cell = doc.get("workcell")
+    if cell:      # a scoop plan names the workcell variant it was planned in; build the same one
+        g2_model.SOURCE_BIN["h"] = float(cell["bin_height_in"])
+        g2_model.BAIL["on"], g2_model.JIB["on"] = bool(cell["bail"]), bool(cell["jib"])
+        g2_model.JIB["corner"] = cell.get("jib_corner") or g2_model.JIB["corner"]
     model, joints = build()
     chk = ik.Checker(model)            # same geoms; used for distance-based clearance on the live state
-    env_pairs, self_pairs = chk.env_pairs(), chk.self_pairs
-    min_env, min_env_at, min_self, min_self_at = 1.0, "", 1.0, ""
-    fromto = np.zeros(6)
+    # a scoop plan marks its digging waypoints: on the way to one the scoop may come as near the bin floor as
+    # the plan says (ik.dig_relax); everything else keeps its own requirement
+    dig_names = {w["name"] for w in wps if w.get("dig")}
+    relax = ik.dig_relax(float(doc["dig"]["floor_clearance_m"])) if dig_names else None
+    groups = ("env", "self") + (() if g2_model.HAS_GRIPPER else ("hand",))
+    low = {g: dict(margin=1.0, distance=1.0, required=0.0, at="") for g in groups}
     data = mujoco.MjData(model)
     qadr = [model.jnt_qposadr[model.joint(n).id] for n in joints]
     data.qpos[qadr] = [wps[0]["joints"][n] for n in joints]
@@ -211,14 +238,15 @@ def main() -> int:
         if int(round(data.time / model.opt.timestep)) % 10 == 0:   # every 20 ms of sim time
             chk.data.qpos[:] = data.qpos
             mujoco.mj_kinematics(model, chk.data)
-            d_env, (a, b) = chk.min_distance(env_pairs, 0.2)
-            if d_env < min_env and a >= 0:
-                min_env, min_env_at = d_env, f"{model.body(model.geom_bodyid[a]).name}<->{model.geom(b).name} {seg}@{data.time:.1f}s"
-            d_self, (a, b) = chk.min_distance(self_pairs, 0.2)
-            if d_self < min_self and a >= 0:
-                min_self, min_self_at = d_self, f"{model.body(model.geom_bodyid[a]).name}<->{model.body(model.geom_bodyid[b]).name} {seg}@{data.time:.1f}s"
-                if d_self < 0:
-                    contacts_self.setdefault(min_self_at, "penetration")
+            for g in groups:
+                c = chk.clearance(g, 0.2, relax if g == "env" and seg in dig_names else None)
+                if c.pair[0] >= 0 and c.margin < low[g]["margin"]:
+                    a, b = c.pair
+                    other = model.geom(b).name if g == "env" else model.body(model.geom_bodyid[b]).name
+                    low[g] = dict(margin=c.margin, distance=c.distance, required=c.required,
+                                  at=f"{model.body(model.geom_bodyid[a]).name}<->{other} {seg}@{data.time:.1f}s")
+                    if g != "env" and c.distance < 0:
+                        contacts_self.setdefault(low[g]["at"], "penetration")
         if data.time >= next_frame:
             renderer.update_scene(data, camera=cam)
             frames.append(renderer.render().copy())
@@ -234,13 +262,18 @@ def main() -> int:
                                      linear_accel_m_s2=BASE_LIN_ACCEL, yaw_accel_rad_s2=BASE_YAW_ACCEL),
                   plan=plan.name, arm=g2_model.ARM, frame_beam_in=g2_model.FRAME_SLAB_IN,
                   robot_workcell_contacts=contacts_env, robot_self_contacts=contacts_self,
-                  min_env_clearance_m=round(min_env, 4), min_env_at=min_env_at,
-                  min_self_clearance_m=round(min_self, 4), min_self_at=min_self_at,
+                  min_env_clearance_m=round(low["env"]["distance"], 4), min_env_at=low["env"]["at"],
+                  min_self_clearance_m=round(low["self"]["distance"], 4), min_self_at=low["self"]["at"],
                   video=str(video.relative_to(ROOT)))
+    if not g2_model.HAS_GRIPPER:      # a scoop plan: each pair has its own requirement, so say which one was nearest
+        result.update(tool=g2_model.TOOL, payload_kg_per_scoop=PAYLOAD_KG,
+                      least_margin={g: dict(distance_m=round(v["distance"], 4), required_m=round(v["required"], 4),
+                                            at=v["at"]) for g, v in low.items()})
     (OUT / f"replay_report_{tag}.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result, indent=2))
+    # 5 mm of slack on every requirement, as before (the servos lag the planned path a little)
     ok = (not contacts_env and not contacts_self and max_err < 0.05
-          and min_env >= ik.ENV_CLEARANCE - 0.005 and min_self >= ik.SELF_CLEARANCE - 0.005)
+          and all(v["margin"] >= -0.005 for v in low.values()))
     print("REPLAY_OK", ok)
     return 0 if ok else 1
 
