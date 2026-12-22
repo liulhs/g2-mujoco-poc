@@ -57,8 +57,10 @@ The plan above assumes nothing overhead. `sim/g2_model.py` can add the two parts
 | `JIB_ARM_H_IN`, `JIB_ARM_W_IN` | 3, 1.5 | arm section |
 | `HOPPER_RIM_IN` | 50 | rim height; the bail and the jib follow it |
 | `FRAME_SLAB_IN=1` | off | the older stand-in: a solid slab over the whole hopper base |
+| `BIN_CUTOUT_W_IN` | 0 (off) | width of an access cutout in one wall of the source bin, a notch open to the rim. The wall is then built from boxes round the opening (`bin_wall_<side>_sill`, `_a`, `_b`); size and place are not measured |
+| `BIN_CUTOUT_SILL_IN`, `BIN_CUTOUT_SIDE`, `BIN_CUTOUT_X_IN` | 24, `w`, 0 | lower edge of the opening above the room floor; which wall (`w`, `e`, `s`, `n` = −x, +x, −y, +y; `w` faces the bin station); centre of the opening from the wall's middle (toward +y on `w` and `e`, +x on `s` and `n`; −4 puts it in front of the bin station) |
 
-With the defaults the lifting eye tops out at 63 in and the jib arm at about 71 in above the floor. A plan made with either part on records the parameters under `layout.hopper_overhead_in`. `check_workcell_model.py` measures the built parts against the parameters and shows that an arm touching the bail or the jib is refused.
+With the defaults the lifting eye tops out at 63 in and the jib arm at about 71 in above the floor. A plan made with either part on records the parameters under `layout.hopper_overhead_in`. `check_workcell_model.py` measures the built parts against the parameters and shows that an arm touching the bail or the jib is refused. A plan made with the bin cutout on records it under `layout.bin_cutout_in`; the check shows that an arm through the opening is allowed and one on the sill or on a side of it is refused. Every piece of a wall keeps `wall` in its geom name, so a digging exemption cannot name it.
 
 ## Run
 
