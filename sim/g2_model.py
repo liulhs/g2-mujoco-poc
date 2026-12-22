@@ -8,6 +8,9 @@ End effector, by environment variable:
     G2_TOOL=reve_s125         a broccoli scoop bolted to each arm flange instead of the gripper:
                               revision "reve", size tag "s125" (also reve_s100, or any <rev>_<tag>
                               with G2/cad/broccoli_scoop/<rev>/out/<tag>/collision_proxy.json)
+    G2_TOOL=revf2_a | revf2_b the Rev F2 scoop A (ramp 28.7 deg) or B (ramp 23 deg) on both flanges
+    G2_TOOL=revf2_ab          Rev F2 scoop A on the right arm and B on the left
+                              (G2/cad/broccoli_scoop/revf2/out/proxy/<A|B>_m10/collision_proxy.json)
     G2_CAMERA=forearm         also attach the forearm camera and its bracket to arm_*_link5
                               (G2/cad/camera_forearm/out/bracket); only with a scoop
     G2_CAD_DIR=<path>         where G2/cad is, when it is not next to sim/ (a git worktree finds
@@ -51,8 +54,12 @@ if ARM not in ("crs", "crsB"):
     raise ValueError(f"G2_ARM must be crs or crsB, got {ARM!r}")
 TOOL = os.environ.get("G2_TOOL", "omnipicker")
 _TOOL_RE = re.fullmatch(r"(rev[a-z0-9]+)_(s\d+)", TOOL)
-if TOOL != "omnipicker" and not _TOOL_RE:
-    raise ValueError(f"G2_TOOL must be omnipicker or <rev>_<size tag> such as reve_s125, got {TOOL!r}")
+# Rev F2: which scoop option is on the (right, left) arm; both are mounted 10 deg (folder tag m10)
+REVF2_TOOLS = {"revf2_a": ("A", "A"), "revf2_b": ("B", "B"), "revf2_ab": ("A", "B")}
+REVF2_MOUNT_TAG = "m10"
+if TOOL != "omnipicker" and TOOL not in REVF2_TOOLS and not _TOOL_RE:
+    raise ValueError("G2_TOOL must be omnipicker, revf2_a, revf2_b, revf2_ab or <rev>_<size tag> such as "
+                     f"reve_s125, got {TOOL!r}")
 HAS_GRIPPER = TOOL == "omnipicker"
 CAMERA = os.environ.get("G2_CAMERA", "")
 if CAMERA not in ("", "forearm"):
@@ -262,14 +269,20 @@ def cad_dir() -> Path:
     raise FileNotFoundError("G2/cad not found next to sim/; set G2_CAD_DIR")
 
 
-def tool_proxy_path() -> Path:
+def tool_proxy_path(side: str = "r") -> Path:
+    """The collision proxy file of the scoop on arm `side` ("r" or "l")."""
+    if TOOL in REVF2_TOOLS:
+        option = REVF2_TOOLS[TOOL]["rl".index(side)]
+        return (cad_dir() / "broccoli_scoop" / "revf2" / "out" / "proxy" / f"{option}_{REVF2_MOUNT_TAG}"
+                / "collision_proxy.json")
     rev, tag = _TOOL_RE.groups()
     return cad_dir() / "broccoli_scoop" / rev / "out" / tag / "collision_proxy.json"
 
 
-def load_tool_proxy() -> dict:
-    """The scoop's collision proxy file, checked for the frame and units this module assumes."""
-    path = tool_proxy_path()
+def load_tool_proxy(side: str = "r") -> dict:
+    """The proxy file of the scoop on arm `side`, checked for the frame and units this module assumes.
+    Every file is written for the right arm; tool_left_map() carries it to the left one."""
+    path = tool_proxy_path(side)
     if not path.exists():
         raise FileNotFoundError(f"G2_TOOL={TOOL}: {path} not found")
     doc = json.loads(path.read_text())
@@ -286,17 +299,62 @@ def tool_left_map(doc: dict) -> np.ndarray:
     return np.diag([-1.0 if s else 1.0 for s in m.groups()])
 
 
+def tool_side_map(doc: dict, side: str) -> np.ndarray:
+    """Map from the file's frame (arm_r_end_link) to arm_<side>_end_link."""
+    return np.eye(3) if side == "r" else tool_left_map(doc)
+
+
 def tool_tcp(doc: dict, side: str) -> tuple[np.ndarray, np.ndarray]:
     """TCP the proxy file suggests, in arm_<side>_end_link: origin at the lip centre, x along the floor
     toward the lip, z the floor normal (bowl opening side). Returns (position, rotation matrix)."""
     tcp = doc["tcp"]
     axes = tcp["axes_in_end_link"]
     axis = lambda key: np.array(next(v for k, v in axes.items() if k.startswith(key)), float)  # noqa: E731
-    S = np.eye(3) if side == "r" else tool_left_map(doc)
+    S = tool_side_map(doc, side)
     pos = S @ np.array(tcp["lip_centre"]["xyz_m"], float)
     x, z = S @ axis("floor_forward"), S @ axis("floor_normal")
     x, z = x / np.linalg.norm(x), z / np.linalg.norm(z)
     return pos, np.c_[x, np.cross(z, x), z]
+
+
+def tool_inertia(doc: dict, side: str) -> np.ndarray | None:
+    """The file's inertia tensor of the empty tool about its centre of mass (kg m2), axes parallel to
+    arm_<side>_end_link, or None when the file has none (Rev E)."""
+    inr = doc["payload_for_the_sim"].get("inertia")
+    if not inr:
+        return None
+    if not inr.get("frame", "").startswith("arm_r_end_link") or "minus sign" not in inr.get("sign", ""):
+        raise ValueError(f"inertia: expected the arm_r_end_link frame and tensor elements, got {inr.get('frame')!r}")
+    t = inr["about_com_kg_m2"]
+    I = np.array([[t["ixx"], t["ixy"], t["ixz"]], [t["ixy"], t["iyy"], t["iyz"]], [t["ixz"], t["iyz"], t["izz"]]], float)
+    S = tool_side_map(doc, side)
+    return S @ I @ S.T
+
+
+def bowl_frame(side: str, doc: dict | None = None) -> dict:
+    """The bowl of the scoop on arm `side`, in arm_<side>_end_link (metres), so that a planner can ask
+    for the pitch of the flat floor without knowing the mounting angle or which option is on the arm.
+
+    R: columns x = along the flat floor toward the lip, y = across, z = floor normal (opening side);
+    lip_centre (the TCP), floor_front (end of the flat floor, start of the bend), floor_centre and
+    floor_rear (rear end of the flat floor: the file gives the centre and the front end of the flat
+    floor on its centre line; the rear end is the front end mirrored about the centre). Files without
+    these points (Rev E: one straight floor) give None for them. The pitch of the flat floor in the
+    world is asin of the z component of the x axis, positive with the lip up; ik.Checker.bowl() does it.
+    """
+    doc = doc or load_tool_proxy(side)
+    S = tool_side_map(doc, side)
+    pos, R = tool_tcp(doc, side)
+    tcp = doc["tcp"]
+    point = lambda key: S @ np.array(tcp[key]["xyz_m"], float) if key in tcp else None  # noqa: E731
+    centre, front = point("bowl_centre"), point("ramp_start_centre")
+    rear = None if centre is None or front is None else 2 * centre - front
+    num = lambda key: float(doc[key]) if key in doc else None  # noqa: E731
+    return dict(R=R, lip_centre=pos, floor_front=front, floor_centre=centre, floor_rear=rear,
+                option=doc.get("option"), mount_deg=num("m_deg"), ramp_deg=num("ramp_deg"),
+                best_carry_pitch_deg=num("best_carry_pitch_deg"),
+                mass_kg=float(doc["payload_for_the_sim"]["tool_mass_kg"]),
+                struck_volume_L=doc["payload_for_the_sim"].get("struck_volume_L"))
 
 
 def _mat_quat(R: np.ndarray) -> list[float]:
@@ -360,41 +418,53 @@ def _solid_inertia(pieces: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
     return m.body_ipos[1].copy(), R @ np.diag(m.body_inertia[1]) @ R.T / m.body_mass[1]
 
 
-def _add_inertial(parent, name: str, mass: float, com: np.ndarray, unit_inertia: np.ndarray) -> None:
-    """A massless-geometry child body that carries `mass` at `com` (parent frame)."""
+def _add_inertial(parent, name: str, mass: float, com: np.ndarray, I: np.ndarray) -> None:
+    """A massless-geometry child body that carries `mass` at `com` (parent frame) with the inertia
+    tensor `I` about `com`, axes parallel to the parent's."""
     b = parent.add_body()
     b.name = name
     b.mass = mass
     b.ipos = com
-    I = mass * unit_inertia
     b.fullinertia = [I[0, 0], I[1, 1], I[2, 2], I[0, 1], I[0, 2], I[1, 2]]
     b.explicitinertial = True
 
 
-def _add_scoops(spec: mujoco.MjSpec) -> None:
-    """Scoop collision pieces, mass and TCP site on both arm_*_end_link, as the proxy file says.
+# sites on arm_<side>_end_link next to tcp_<side>, same axes: the ends and centre of the flat floor
+BOWL_SITES = {"floor_rear": "bowl_rear_", "floor_centre": "bowl_centre_", "floor_front": "bowl_front_"}
 
-    Mass and centre of mass are the file's (empty tool with its bolts, no product). The file gives
-    no inertia tensor: the pieces' own (as solids of one density, about their centroid) is scaled to
-    the tool mass. The right TCP site is at the file's suggested TCP; the left one is its mirror.
+
+def _add_scoops(spec: mujoco.MjSpec) -> None:
+    """Scoop collision pieces, mass and TCP site on both arm_*_end_link, as each side's proxy file says.
+
+    Mass, centre of mass and (where the file has one) the inertia tensor are the file's: the empty tool
+    with its bolts, no product. They are not taken from the collision pieces, which are solid hulls
+    around a thin shell. A file with no inertia tensor (Rev E) gets the pieces' own, as solids of one
+    density about their centroid, scaled to the tool mass. Sites: tcp_<side> at the lip centre and
+    bowl_rear_ / bowl_centre_ / bowl_front_<side> on the flat floor (see bowl_frame), all with x along
+    the flat floor toward the lip and z the floor normal. The left side is the file's own mapping.
     """
-    doc = load_tool_proxy()
-    pay = doc["payload_for_the_sim"]
     for side in ("r", "l"):
-        S = np.eye(3) if side == "r" else tool_left_map(doc)
+        doc = load_tool_proxy(side)
+        pay = doc["payload_for_the_sim"]
+        S = tool_side_map(doc, side)
         end = spec.body(f"arm_{side}_end_link")
         pieces = [np.array(p["vertices_m"], float) @ S.T for p in doc["pieces"]]
         for p, V in zip(doc["pieces"], pieces):
             _add_convex(spec, end, f"{TOOL_GEOM_PREFIX}{side}_{p['name']}", V, [0.78, 0.80, 0.83, 1])
-        _, unit_inertia = _solid_inertia(pieces)
-        _add_inertial(end, f"tool_{side}", float(pay["tool_mass_kg"]), S @ np.array(pay["tool_com_m"], float),
-                      unit_inertia)
-        pos, R = tool_tcp(doc, side)
-        site = end.add_site()
-        site.name = f"tcp_{side}"
-        site.pos = pos
-        site.quat = _mat_quat(R)
-        site.size = [0.01, 0, 0]
+        mass = float(pay["tool_mass_kg"])
+        inertia = tool_inertia(doc, side)
+        if inertia is None:
+            inertia = mass * _solid_inertia(pieces)[1]
+        _add_inertial(end, f"tool_{side}", mass, S @ np.array(pay["tool_com_m"], float), inertia)
+        bowl = bowl_frame(side, doc)
+        for key, name in {"lip_centre": "tcp_", **BOWL_SITES}.items():
+            if bowl[key] is None:
+                continue
+            site = end.add_site()
+            site.name = f"{name}{side}"
+            site.pos = bowl[key]
+            site.quat = _mat_quat(bowl["R"])
+            site.size = [0.01 if key == "lip_centre" else 0.004, 0, 0]
 
 
 def load_camera_parts() -> tuple[dict, list[tuple[dict, np.ndarray]]]:
@@ -459,7 +529,8 @@ def _add_forearm_cameras(spec: mujoco.MjSpec) -> None:
             for i, V in enumerate(pieces):
                 _add_convex(spec, l5, f"{CAMERA_GEOM_PREFIX}{side}_{part['name']}_{i}", V, [0.95, 0.45, 0.10, 1])
             com, unit_inertia = _solid_inertia(pieces)
-            _add_inertial(l5, f"fcam_{side}_{part['name']}", float(part["mass_g"]) * 1e-3, com, unit_inertia)
+            mass = float(part["mass_g"]) * 1e-3
+            _add_inertial(l5, f"fcam_{side}_{part['name']}", mass, com, mass * unit_inertia)
 
 
 def _box(body, name, center, half, rgba, group=1):

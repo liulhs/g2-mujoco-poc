@@ -5,6 +5,11 @@ Constraints (soft, via least squares residuals; checked hard afterwards):
 - AgiBot coupled-joint limits (A q <= b - margin) from genie_sim_moveit_plugins
 - torso upright and waist shift (keeps the centre of mass near the chassis)
 - clearance to the workcell and to the robot's own body
+
+Clearances: every checked pair of geoms has its own required distance (Checker.required), and
+Checker.clearance() returns the true distance and the requirement of the pair with the least margin.
+A caller that digs passes a Relax (see dig_relax) to lower or drop the requirement of named
+scoop-to-workcell pairs for that call only.
 """
 from __future__ import annotations
 
@@ -36,9 +41,10 @@ SELF_CLEARANCE = 0.02      # m, required distance between non-neighbouring robot
 # m, required distance between the forearm camera (with its bracket) and its own arm's links 6 and 7.
 # The bracket is a printed part that stands 11 to 37 mm off the wrist over the wrist's range, never in
 # contact; the forearm camera study required 10 mm for bracket clearances. At SELF_CLEARANCE this pair
-# alone would forbid about 40 % of arm postures. Every other pair keeps SELF_CLEARANCE.
+# alone would forbid about 40 % of arm postures. Every other self pair keeps SELF_CLEARANCE.
 CAMERA_WRIST_CLEARANCE = 0.01
-HAND_CLEARANCE = 0.005     # m, the two cupped grippers sit ~1 cm apart but must never touch
+HAND_CLEARANCE = 0.005     # m, the two cupped Omnipickers sit ~1 cm apart but must never touch
+SCOOP_CLEARANCE = 0.02     # m, required distance between the two flange-mounted scoops
 MAX_WAIST_SHIFT = 0.13     # m, horizontal shift of body_link5 from its upright position
 MAX_TORSO_TILT = np.deg2rad(10.0)
 LIMIT_MARGIN = 0.03        # rad, stay off the hard joint limits (GDK soft limits sit there)
@@ -76,6 +82,43 @@ CAMERA_GEOM = "fcam_"
 CAMERA_WRIST_LINKS = ("_link6", "_link7")   # own-arm links the camera is held to at CAMERA_WRIST_CLEARANCE
 
 
+@dataclass(frozen=True)
+class Clearance:
+    """The pair with the least margin in one group of pairs: its true distance, its own requirement,
+    and the two geoms ((-1, -1) and the largest requirement of the group when no pair is nearer than
+    the cutoff; the distance is then the cutoff)."""
+    distance: float
+    required: float
+    pair: tuple[int, int] = (-1, -1)
+
+    @property
+    def margin(self) -> float:
+        return self.distance - self.required
+
+    def ok(self) -> bool:
+        return self.distance >= self.required
+
+
+@dataclass(frozen=True)
+class Relax:
+    """Pairs whose requirement one call changes, for digging. Each rule is (tool geom name prefix,
+    workcell geom name prefix, required distance in m, or None for "not checked"). Only pairs of a
+    flange-mounted tool piece and a workcell geom can be named, and never a wall (a geom with "wall" in
+    its name): Checker refuses such a rule. Every pair no rule names keeps its requirement."""
+    rules: tuple[tuple[str, str, float | None], ...]
+
+
+def dig_relax(floor_clearance: float, sides: str = "rl", floor: str = "bin_floor",
+              product: str = "product") -> Relax:
+    """The digging exemption for the scoops of `sides`: scoop to the bin floor at `floor_clearance`
+    (m) instead of ENV_CLEARANCE, scoop to product (workcell geoms named product*, if the model has
+    any) not checked. Bin walls, the arm, the camera and everything else stay as they are."""
+    rules = []
+    for s in sides:
+        rules += [(f"{TOOL_GEOM}{s}_", floor, float(floor_clearance)), (f"{TOOL_GEOM}{s}_", product, None)]
+    return Relax(tuple(rules))
+
+
 def _side(body_name: str) -> str:
     if body_name.startswith(("arm_r", "gripper_r")):
         return "R"
@@ -103,7 +146,8 @@ class Checker:
     robot_geoms: list[int] = field(init=False)
     self_pairs: list[tuple[int, int]] = field(init=False)
     hand_pairs: list[tuple[int, int]] = field(init=False)
-    pair_credit: dict[tuple[int, int], float] = field(init=False)
+    required: dict[tuple[int, int], float] = field(init=False)
+    _groups: dict = field(init=False, default_factory=dict)
     upright_waist_b: np.ndarray = field(init=False)
 
     def __post_init__(self) -> None:
@@ -121,9 +165,13 @@ class Checker:
         is_hand_pair = lambda a, b: {self.hand_side(a), self.hand_side(b)} == {"L", "R"}  # noqa: E731
         self.hand_pairs = [(a, b) for a, b in pairs if is_hand_pair(a, b)]
         self.self_pairs = [(a, b) for a, b in pairs if not is_hand_pair(a, b)]
-        # Self pairs with a smaller requirement than SELF_CLEARANCE, and by how much (see min_distance).
-        self.pair_credit = {p: SELF_CLEARANCE - CAMERA_WRIST_CLEARANCE for p in self.self_pairs
-                            if self.camera_wrist_pair(*p)}
+        # Required distance of every checked pair: robot to workcell, self pairs (the camera against
+        # its own wrist links has its own), and the two hands (scoops or Omnipickers).
+        self.required = {p: ENV_CLEARANCE for p in self.env_pairs()}
+        self.required.update({p: CAMERA_WRIST_CLEARANCE if self.camera_wrist_pair(*p) else SELF_CLEARANCE
+                              for p in self.self_pairs})
+        self.required.update({p: SCOOP_CLEARANCE if self.attachment(p[0]) == self.attachment(p[1]) == "tool"
+                              else HAND_CLEARANCE for p in self.hand_pairs})
         mujoco.mj_forward(m, self.data)
         self.upright_waist_b = self._in_base(self.data.xpos[m.body("body_link5").id])[:2].copy()
 
@@ -233,15 +281,11 @@ class Checker:
         mujoco.mj_kinematics(m, d)
 
     def min_distance(self, pairs: list[tuple[int, int]], cutoff: float) -> tuple[float, tuple[int, int]]:
-        """Smallest distance over the pairs (at most cutoff), and the pair.
-
-        A pair in pair_credit is required to keep less than SELF_CLEARANCE; its distance is returned
-        with the difference added, so that every caller can go on comparing the result with
-        SELF_CLEARANCE. For such a pair the result is that much larger than the true distance
-        (camera vs. own links 6 and 7: +10 mm). The Omnipicker model has no such pair."""
+        """Smallest true distance over the pairs (at most cutoff), and the pair. It knows nothing of
+        the pairs' requirements: use clearance() to judge a posture."""
         best, arg = cutoff, (-1, -1)
         fromto = np.zeros(6)
-        if not pairs:
+        if not len(pairs):
             return best, arg
         pa = np.asarray(pairs)
         # broad phase: skip pairs whose bounding spheres are already farther apart than the cutoff
@@ -249,11 +293,91 @@ class Checker:
                - self.model.geom_rbound[pa[:, 0]] - self.model.geom_rbound[pa[:, 1]])
         for a, b in pa[gap < cutoff]:
             dist = mujoco.mj_geomDistance(self.model, self.data, a, b, cutoff, fromto)
-            if self.pair_credit:
-                dist += self.pair_credit.get((int(a), int(b)), 0.0)
             if dist < best:
-                best, arg = dist, (a, b)
+                best, arg = dist, (int(a), int(b))
         return best, arg
+
+    def _group(self, pairs, relax: Relax | None) -> tuple[np.ndarray, np.ndarray, float]:
+        """(pairs, their required distances, the largest of them) for "env" / "self" / "hand" or a list
+        of pairs, with the rules of `relax` applied. The named groups are cached per relax."""
+        key = (pairs, relax) if isinstance(pairs, str) else None
+        if key in self._groups:
+            return self._groups[key]
+        plist = {"env": self.env_pairs, "self": lambda: self.self_pairs,
+                 "hand": lambda: self.hand_pairs}[pairs]() if isinstance(pairs, str) else list(pairs)
+        plist = [(int(a), int(b)) for a, b in plist]
+        unknown = [p for p in plist if p not in self.required]
+        if unknown:
+            raise ValueError(f"{len(unknown)} pairs are not pairs of this checker, e.g. {unknown[0]}")
+        lim: dict[tuple[int, int], float | None] = {p: self.required[p] for p in plist}
+        env = set(self.env_geoms)
+        gname = lambda g: self.model.geom(g).name  # noqa: E731
+        for tool, wc, value in (relax.rules if relax else ()):
+            if not tool.startswith(TOOL_GEOM) or not wc:
+                raise ValueError(f"Relax rule ({tool!r}, {wc!r}): only tool pieces ({TOOL_GEOM}<side>_...) against "
+                                 "a named workcell geom can be relaxed")
+            for a, b in plist:
+                if b in env and gname(a).startswith(tool) and gname(b).startswith(wc):
+                    if "wall" in gname(b):
+                        raise ValueError(f"Relax rule ({tool!r}, {wc!r}) names the wall {gname(b)!r}: walls are "
+                                         "always checked")
+                    lim[(a, b)] = value
+        kept = [p for p in plist if lim[p] is not None]
+        out = (np.array(kept, int).reshape(-1, 2), np.array([lim[p] for p in kept], float),
+               max((v for v in lim.values() if v is not None), default=0.0))
+        if key:
+            self._groups[key] = out
+        return out
+
+    def max_required(self, pairs, relax: Relax | None = None) -> float:
+        """Largest required distance in a group of pairs (0 for an empty group)."""
+        return self._group(pairs, relax)[2]
+
+    def clearance(self, pairs, cutoff: float = 1.0, relax: Relax | None = None) -> Clearance:
+        """The pair with the least margin (true distance minus its own requirement) among `pairs`:
+        "env" (robot to workcell), "self", "hand" (scoop to scoop, or gripper to gripper), or a list of
+        pairs taken from those. Only pairs nearer than `cutoff` (m) are measured. `relax` changes the
+        requirement of the pairs it names, or drops them, for this call."""
+        pa, lim, lim_max = self._group(pairs, relax)
+        best = Clearance(cutoff, lim_max)
+        if not len(pa):
+            return best
+        fromto = np.zeros(6)
+        gap = (np.linalg.norm(self.data.geom_xpos[pa[:, 0]] - self.data.geom_xpos[pa[:, 1]], axis=1)
+               - self.model.geom_rbound[pa[:, 0]] - self.model.geom_rbound[pa[:, 1]])
+        best_margin = np.inf
+        for i in np.flatnonzero(gap < cutoff):
+            a, b = pa[i]
+            dist = mujoco.mj_geomDistance(self.model, self.data, a, b, cutoff, fromto)
+            if dist < cutoff and dist - lim[i] < best_margin:
+                best_margin = dist - lim[i]
+                best = Clearance(float(dist), float(lim[i]), (int(a), int(b)))
+        return best
+
+    def pair_names(self, pair: tuple[int, int]) -> str:
+        """"<geom or body> x <geom or body>" of a pair, for reports ("" for (-1, -1))."""
+        if pair[0] < 0:
+            return ""
+        m = self.model
+        return " x ".join(m.geom(g).name or m.body(m.geom_bodyid[g]).name for g in pair)
+
+    def bowl(self, side: str) -> dict:
+        """Where the scoop bowl of arm `side` ("r" / "l") is in the world, at the posture last set:
+        pitch_deg of the flat floor (lip up positive, whatever the mounting angle), roll_deg (the
+        across axis against the horizontal), the lip centre, the front and rear end of the flat floor
+        (None for a scoop file without them), and the floor's forward and normal axes."""
+        m, d = self.model, self.data
+        tcp = m.site(f"tcp_{side}").id
+        R = d.site_xmat[tcp].reshape(3, 3)
+
+        def point(name: str):
+            sid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, f"{name}_{side}")
+            return None if sid < 0 else d.site_xpos[sid].copy()
+
+        return dict(pitch_deg=float(np.rad2deg(np.arcsin(np.clip(R[2, 0], -1, 1)))),
+                    roll_deg=float(np.rad2deg(np.arcsin(np.clip(R[2, 1], -1, 1)))),
+                    lip=d.site_xpos[tcp].copy(), floor_front=point("bowl_front"), floor_centre=point("bowl_centre"),
+                    floor_rear=point("bowl_rear"), forward=R[:, 0].copy(), normal=R[:, 2].copy())
 
     def env_pairs(self) -> list[tuple[int, int]]:
         m = self.model
@@ -288,7 +412,6 @@ def solve(chk: Checker, target: Target, seed: dict[str, float],
     """Solve IK for IK_JOINTS; `fixed` joints (head, left arm, grippers) are held."""
     lo, hi = bounds(chk.model, IK_JOINTS)
     x0 = np.clip(np.array([seed[n] for n in IK_JOINTS]), lo + 1e-4, hi - 1e-4)
-    env_pairs = chk.env_pairs()
     tpos, tapp = np.array(target.pos), np.array(target.approach) / np.linalg.norm(target.approach)
 
     def residual(x: np.ndarray) -> np.ndarray:
@@ -301,10 +424,7 @@ def solve(chk: Checker, target: Target, seed: dict[str, float],
         res.append(20.0 * np.array(cv))
         tilt, shift = chk.torso_state()
         res.append(20.0 * np.array([max(0.0, tilt - MAX_TORSO_TILT), max(0.0, shift - MAX_WAIST_SHIFT)]))
-        d_env, _ = chk.min_distance(env_pairs, ENV_CLEARANCE + 0.05)
-        d_self, _ = chk.min_distance(chk.self_pairs, SELF_CLEARANCE + 0.05)
-        res.append(30.0 * np.array([max(0.0, ENV_CLEARANCE + 0.01 - d_env),
-                                    max(0.0, SELF_CLEARANCE + 0.01 - d_self)]))
+        res.append(30.0 * _clearance_residual(chk, 0.01, None, hands=False))
         res.append(reg * (x - x0))
         return np.concatenate(res)
 
@@ -316,7 +436,6 @@ def repair(chk: Checker, q_mid: dict[str, float], fixed: dict[str, float]) -> di
     """Nudge a via-point so it meets clearance/coupled/torso limits, staying near q_mid."""
     lo, hi = bounds(chk.model, IK_JOINTS)
     x0 = np.clip(np.array([q_mid[n] for n in IK_JOINTS]), lo + 1e-4, hi - 1e-4)
-    env_pairs = chk.env_pairs()
     margin = 0.03  # aim above the requirement so the interpolated path keeps clearance
 
     def residual(x: np.ndarray) -> np.ndarray:
@@ -325,13 +444,10 @@ def repair(chk: Checker, q_mid: dict[str, float], fixed: dict[str, float]) -> di
         for idx, A, b in chk.coupled:
             cv.extend(np.maximum(0.0, A @ chk.data.qpos[idx] - (b - COUPLED_MARGIN)))
         tilt, shift = chk.torso_state()
-        d_env, _ = chk.min_distance(env_pairs, ENV_CLEARANCE + margin + 0.05)
-        d_self, _ = chk.min_distance(chk.self_pairs, SELF_CLEARANCE + margin + 0.05)
         return np.concatenate([
             20.0 * np.array(cv),
             20.0 * np.array([max(0.0, tilt - MAX_TORSO_TILT), max(0.0, shift - MAX_WAIST_SHIFT)]),
-            30.0 * np.array([max(0.0, ENV_CLEARANCE + margin - d_env),
-                             max(0.0, SELF_CLEARANCE + margin - d_self)]),
+            30.0 * _clearance_residual(chk, margin, None, hands=False),
             0.05 * (x - x0),
         ])
 
@@ -341,6 +457,10 @@ def repair(chk: Checker, q_mid: dict[str, float], fixed: dict[str, float]) -> di
 
 @dataclass(frozen=True)
 class Report:
+    """One posture against the limits. env_clear, self_clear and hand_clear are true distances (m): of
+    the pair with the least margin in each group, see Checker.clearance(). `required` holds that pair's
+    own requirement per group, and `closest` its geoms; they are not dataclass fields, so that the
+    plan files keep their layout (limits() and as_dict() give them)."""
     pos_err: float
     approach_err_deg: float
     coupled: float
@@ -350,52 +470,80 @@ class Report:
     self_clear: float
     hand_clear: float = 1.0
 
+    required = None     # {"env": m, "self": m, "hand": m}, set by evaluate() / evaluate_multi()
+    closest = None      # {"env": "geom x geom", ...}
+
+    def limits(self) -> dict[str, float]:
+        """Required distance per group. A Report rebuilt from a plan file has the general ones."""
+        return dict(self.required or dict(env=ENV_CLEARANCE, self=SELF_CLEARANCE, hand=HAND_CLEARANCE))
+
+    def as_dict(self) -> dict:
+        """The fields, and each clearance with its limit and pair."""
+        lim, near = self.limits(), self.closest or {}
+        return {**{k: getattr(self, k) for k in self.__dataclass_fields__},
+                "clearance": {g: dict(distance_m=getattr(self, f"{g}_clear"), required_m=lim[g], pair=near.get(g, ""))
+                              for g in ("env", "self", "hand")}}
+
     def ok(self, target: Target | None = None) -> bool:
         reach = target is None or (self.pos_err <= target.pos_tol and self.approach_err_deg <= target.approach_tol_deg)
+        lim = self.limits()
         # torso limits are this project's own stability margins (not AgiBot limits); soft-solved, 1 cm / 0.5 deg slack
         return (reach and self.coupled <= 1e-3 and self.tilt_deg <= np.rad2deg(MAX_TORSO_TILT) + 0.5
-                and self.shift <= MAX_WAIST_SHIFT + 0.01 and self.env_clear >= ENV_CLEARANCE
-                and self.self_clear >= SELF_CLEARANCE and self.hand_clear >= HAND_CLEARANCE)
+                and self.shift <= MAX_WAIST_SHIFT + 0.01 and self.env_clear >= lim["env"]
+                and self.self_clear >= lim["self"] and self.hand_clear >= lim["hand"])
 
 
-def evaluate(chk: Checker, q: dict[str, float], target: Target | None = None) -> Report:
+def _report(chk: Checker, relax: Relax | None, hands: bool, *head: float) -> Report:
+    groups = ("env", "self") + (("hand",) if hands else ())
+    c = {g: chk.clearance(g, 1.0, relax) for g in groups}
+    rep = Report(*head, *(c[g].distance for g in groups))
+    object.__setattr__(rep, "required", {**{g: c[g].required for g in groups},
+                                         **({} if hands else {"hand": HAND_CLEARANCE})})
+    object.__setattr__(rep, "closest", {g: chk.pair_names(c[g].pair) for g in groups})
+    return rep
+
+
+def _clearance_residual(chk: Checker, margin: float, relax: Relax | None, hands: bool = True) -> np.ndarray:
+    """How far the env, self (and hand) pair with the least margin is below its requirement + margin
+    (the hands: + 2 mm). Pairs farther than that + 0.05 m are not measured."""
+    out = []
+    for group, extra in (("env", margin), ("self", margin)) + ((("hand", 0.0),) if hands else ()):
+        c = chk.clearance(group, chk.max_required(group, relax) + extra + 0.05, relax)
+        out.append(max(0.0, c.required + (extra if group != "hand" else 0.002) - c.distance))
+    return np.array(out)
+
+
+def evaluate(chk: Checker, q: dict[str, float], target: Target | None = None, relax: Relax | None = None) -> Report:
     chk.set_q(q)
     p, a = chk.tcp()
     tilt, shift = chk.torso_state()
-    d_env, _ = chk.min_distance(chk.env_pairs(), 1.0)
-    d_self, _ = chk.min_distance(chk.self_pairs, 1.0)
     pos_err = float(np.linalg.norm(p - np.array(target.pos))) if target else 0.0
     app_err = 0.0
     if target:
         ta = np.array(target.approach) / np.linalg.norm(target.approach)
         app_err = float(np.rad2deg(np.arccos(np.clip(a @ ta, -1, 1))))
-    return Report(pos_err, app_err, max(0.0, chk.coupled_violation()), float(np.rad2deg(tilt)),
-                  shift, d_env, d_self)
+    return _report(chk, relax, False, pos_err, app_err, max(0.0, chk.coupled_violation()),
+                   float(np.rad2deg(tilt)), shift)
 
 
-def _residual_common(chk: Checker, env_pairs, margin: float) -> list[np.ndarray]:
+def _residual_common(chk: Checker, margin: float, relax: Relax | None = None) -> list[np.ndarray]:
     cv = []
     for idx, A, b in chk.coupled:
         cv.extend(np.maximum(0.0, A @ chk.data.qpos[idx] - (b - COUPLED_MARGIN)))
     tilt, shift = chk.torso_state()
-    d_env, _ = chk.min_distance(env_pairs, ENV_CLEARANCE + margin + 0.05)
-    d_self, _ = chk.min_distance(chk.self_pairs, SELF_CLEARANCE + margin + 0.05)
-    d_hand, _ = chk.min_distance(chk.hand_pairs, HAND_CLEARANCE + 0.05)
     return [20.0 * np.array(cv),
             20.0 * np.array([max(0.0, tilt - (MAX_TORSO_TILT - np.deg2rad(0.3))),
                              max(0.0, shift - (MAX_WAIST_SHIFT - 0.003))]),
-            30.0 * np.array([max(0.0, ENV_CLEARANCE + margin - d_env),
-                             max(0.0, SELF_CLEARANCE + margin - d_self),
-                             max(0.0, HAND_CLEARANCE + 0.002 - d_hand)])]
+            30.0 * _clearance_residual(chk, margin, relax)]
 
 
 def solve_multi(chk: Checker, targets: dict[str, Target], seed: dict[str, float],
                 fixed: dict[str, float], joints: list[str] = BIMANUAL_JOINTS,
-                reg: float = 0.02, max_nfev: int = 500) -> dict[str, float]:
-    """IK for several TCP sites at once (e.g. both hands), with all clearance constraints."""
+                reg: float = 0.02, max_nfev: int = 500, relax: Relax | None = None) -> dict[str, float]:
+    """IK for several TCP sites at once (e.g. both hands), with all clearance constraints.
+    `relax`: the digging exemption for this call (dig_relax)."""
     lo, hi = bounds(chk.model, joints)
     x0 = np.clip(np.array([seed[n] for n in joints]), lo + 1e-4, hi - 1e-4)
-    env_pairs = chk.env_pairs()
     tgts = [(site, np.array(t.pos), np.array(t.approach) / np.linalg.norm(t.approach),
              None if t.up is None else np.array(t.up) / np.linalg.norm(t.up)) for site, t in targets.items()]
 
@@ -407,7 +555,7 @@ def solve_multi(chk: Checker, targets: dict[str, Target], seed: dict[str, float]
             res += [10.0 * (p - tp), 2.0 * (a - ta)]
             if tu is not None:
                 res.append(2.0 * (chk.tcp_up(site) - tu))
-        res += _residual_common(chk, env_pairs, 0.01)
+        res += _residual_common(chk, 0.01, relax)
         res.append(reg * (x - x0))
         return np.concatenate(res)
 
@@ -416,27 +564,25 @@ def solve_multi(chk: Checker, targets: dict[str, Target], seed: dict[str, float]
 
 
 def repair_multi(chk: Checker, q_mid: dict[str, float], fixed: dict[str, float],
-                 joints: list[str] = BIMANUAL_JOINTS) -> dict[str, float]:
+                 joints: list[str] = BIMANUAL_JOINTS, relax: Relax | None = None) -> dict[str, float]:
     """Nudge a via-point to meet clearance/coupled/torso limits, staying near q_mid."""
     lo, hi = bounds(chk.model, joints)
     x0 = np.clip(np.array([q_mid[n] for n in joints]), lo + 1e-4, hi - 1e-4)
-    env_pairs = chk.env_pairs()
 
     def residual(x: np.ndarray) -> np.ndarray:
         chk.set_q({**fixed, **dict(zip(joints, x))})
-        return np.concatenate(_residual_common(chk, env_pairs, 0.03) + [0.05 * (x - x0)])
+        return np.concatenate(_residual_common(chk, 0.03, relax) + [0.05 * (x - x0)])
 
     sol = least_squares(residual, x0, bounds=(lo, hi), diff_step=1e-3, max_nfev=300)
     return dict(zip(joints, sol.x))
 
 
-def evaluate_multi(chk: Checker, q: dict[str, float], targets: dict[str, Target] | None = None) -> Report:
-    """Worst-case report over all TCP targets (or just constraints when targets is None)."""
+def evaluate_multi(chk: Checker, q: dict[str, float], targets: dict[str, Target] | None = None,
+                   relax: Relax | None = None) -> Report:
+    """Worst-case report over all TCP targets (or just constraints when targets is None).
+    `relax`: the digging exemption for this call (dig_relax)."""
     chk.set_q(q)
     tilt, shift = chk.torso_state()
-    d_env, _ = chk.min_distance(chk.env_pairs(), 1.0)
-    d_self, _ = chk.min_distance(chk.self_pairs, 1.0)
-    d_hand, _ = chk.min_distance(chk.hand_pairs, 1.0)
     pos_err = app_err = 0.0
     for site, t in (targets or {}).items():
         p, a = chk.tcp(site)
@@ -446,5 +592,5 @@ def evaluate_multi(chk: Checker, q: dict[str, float], targets: dict[str, Target]
         if t.up is not None:
             tu = np.array(t.up) / np.linalg.norm(t.up)
             app_err = max(app_err, float(np.rad2deg(np.arccos(np.clip(chk.tcp_up(site) @ tu, -1, 1)))))
-    return Report(pos_err, app_err, max(0.0, chk.coupled_violation()), float(np.rad2deg(tilt)),
-                  shift, d_env, d_self, d_hand)
+    return _report(chk, relax, True, pos_err, app_err, max(0.0, chk.coupled_violation()),
+                   float(np.rad2deg(tilt)), shift)
