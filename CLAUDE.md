@@ -2,6 +2,10 @@
 
 A bimanual cup-carry-pour plan for the AgiBot G2 (crs arms, two Omnipicker grippers) on its mobile base, made and checked in MuJoCo, to be replayed on the real robot with AgiBot GDK. It has not run on the robot yet; only a read-only check has (`REPORT_2026-11-23.md`). `README.md` has the task, the results and the commands.
 
+## Design settings: read first
+
+Before any work on the scoop, cameras, workcell model, postures or planner, read `~/Github/G2_Project/DESIGN_SETTINGS.md` and the drawings it lists in `~/Github/G2_Project/design/`. It holds the task, the workcell dimensions with their basis, what is above the hopper, the design principles, the decisions and what is still to be measured. When Jason changes one of these, update that file. Both are local only (this repo is public): use these absolute paths from a worktree, and never commit, upload or quote them in a PR.
+
 ## Layout
 
 | Path | In git | What |
@@ -15,6 +19,7 @@ A bimanual cup-carry-pour plan for the AgiBot G2 (crs arms, two Omnipicker gripp
 | `G2/G2_omnipicker/`, `G2/genie_robot_description/` | no | Genie Sim robot assets, read-only |
 | `sim/official/` | no | Pinned official robot model, cloned by `g2_model.py`, read-only |
 | `.aws-geniesim/` | no | Keys and runbook for the AWS Genie Sim box; never print or copy them |
+| `DESIGN_SETTINGS.md`, `design/` | no | Design settings and source drawings, local only (see above) |
 | `*.docx`, `*.pdf`, `REPORT_*.md`, `quiz/` at the root | no | Business documents, the on-robot check report, a quiz; read-only |
 
 `.gitignore` is an allowlist: a new top-level file or folder stays ignored until it gets a `!/name` line.
@@ -55,7 +60,7 @@ All 3D modeling and 3D checking is done by Fable 5.2 agents (Jason, 2026-12-21):
 ## Rules
 
 - Never connect to or move the real robot: no `--execute` on any `sim/gdk` script (`run_poc_gdk.py` moves the robot, `chassis_probe.py` the chassis), no `--check-joints` or probe run against the robot, no SSH to the G2. Dry runs and the fake-robot tests are fine. Real-robot runs are for Jason and the on-robot agent (`docs/AGENT_HANDOFF_G2_GDK.md`).
-- The plan starts at the robot's reset pose and keeps shoulder j2 < 0 (`ik.py` enforces it). Layout numbers come from drawing G1-LAY-001; the bin height, the frame and the start pose are assumptions until measured.
+- The plan starts at the robot's reset pose and keeps shoulder j2 < 0 (`ik.py` enforces it). Layout numbers come from drawing G1-LAY-001; the bin height, the bar above the hopper and the start pose are assumptions until measured (known ranges: `DESIGN_SETTINGS.md`).
 - The AWS Genie Sim box costs money: ask Jason before starting, stopping or changing it.
 - Code, comments and commit messages are in English; notes in `docs/` are in Chinese.
 - Work on a feature branch. Never push to `main`, never force-push a branch someone else pushed. Merging a PR is allowed (Jason's standing permission, 2026-12-21) once a verifier passed; there is no CI.
