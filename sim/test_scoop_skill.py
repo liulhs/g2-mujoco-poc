@@ -43,7 +43,7 @@ def inner(rig):
 @pytest.fixture(scope="module")
 def good(rig, inner):
     """The default dig of the planner, near the top of a 30 in bin."""
-    return ss.dig(rig, DigParams(surface_h=inner - 0.10, entry_x=0.45, entry_pitch_deg=-25, depth=0.08, push=0.14,
+    return ss.dig(rig, DigParams(surface_h=inner - 0.10, entry_x=0.45, entry_pitch_deg=-28, depth=0.08, push=0.14,
                                  exit_pitch_deg=-20))
 
 

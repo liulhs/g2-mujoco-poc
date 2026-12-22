@@ -91,6 +91,7 @@ class DigParams:
     arms: str = "both"               # "both", "right" or "left"
     standoff: float | None = None    # chassis centre to the outside face of the near wall; None = try STANDOFFS
     clear_above_rim: float = 0.16    # lip above the rim at the end
+    idle: str = "above"              # one arm: the other waits "above" the bin, or stays "tucked" in the reset pose
 
     def key(self) -> str:
         return json.dumps(asdict(self), sort_keys=True)
@@ -627,6 +628,8 @@ def check_params(p: DigParams, rig: Rig) -> Refusal | None:
     bad = lambda detail, v=None, req=None: Refusal("parameters", "parameters", detail, v, req)   # noqa: E731
     if p.arms not in ("both", "right", "left"):
         return bad(f"arms must be both, right or left, not {p.arms!r}")
+    if p.idle not in ("above", "tucked"):
+        return bad(f"idle must be above or tucked, not {p.idle!r}")
     if not -45.0 <= p.entry_pitch_deg <= -10.0:
         return bad("entry pitch must be -45 to -10 deg (nose down)", p.entry_pitch_deg, -10.0)
     if not -30.0 <= p.exit_pitch_deg <= 0.0:
@@ -710,7 +713,7 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
 
     def targets(pts: dict, pitch: dict) -> dict:
         tg = {s: ArmTarget(_world(rig, base, s, pts[s], y_bin, p.arms), pitch[s]) for s in active}
-        for s in idle:      # the idle arm waits above the bin at its carry pitch
+        for s in (idle if p.idle == "above" else ()):      # the idle arm waits above the bin at its carry pitch
             lat = LAT if s == "l" else -LAT
             tg[s] = ArmTarget((wc["bin_x"][0] + 0.35, base_y + lat, rim + 0.20), carry[s], hold=True)
         return tg
@@ -742,7 +745,7 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
     for sd in (seeds or seed_names(rig)):
         seed = seed_q(sd) if isinstance(sd, str) else {**seed_q(f"lift{tag}"), **sd}
         for s in idle:
-            seed.update({n: seed_q(f"lift{tag}")[n] for n in ARMS[s]})
+            seed.update({n: (seed_q(f"lift{tag}") if p.idle == "above" else ik.RESET_POSE)[n] for n in ARMS[s]})
         q = solve(tg_push, seed, dig_ctx)
         rep = rig.report(q, tg_push, dig_ctx, "PUSH")
         if q_push is None or (rep["refusal"] is None and rep_push["refusal"] is not None):

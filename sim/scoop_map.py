@@ -164,7 +164,7 @@ def search(rig, arms: str = "both", cands: list[dict] | None = None, exit_pitche
 
 
 def chain_at(rig, below: float, arms: str = "both", cands: list[dict] | None = None, exit_pitches=EXIT_PITCHES,
-             thorough: bool = False) -> dict:
+             thorough: bool = False, entry_y: float = 0.0, idle: str = "above") -> dict:
     """One product surface (`below` the rim): the first candidate stroke with a complete loaded chain, as
     dict(found=..., refusals=[...]). Candidates are screened by their push posture first."""
     import scoop_skill as ss
@@ -176,6 +176,7 @@ def chain_at(rig, below: float, arms: str = "both", cands: list[dict] | None = N
         if c["end_u"] > length - rig.rules.wall_margin:
             continue
         mk = lambda xp: ss.DigParams(surface_h=inner - below, entry_x=c["entry_x"], arms=arms, depth=c["depth"],   # noqa: E731
+                                     entry_y=entry_y, idle=idle,
                                      entry_pitch_deg=c["entry_pitch_deg"], push=c["push"], exit_pitch_deg=xp)
         exits = exits_for(c["entry_pitch_deg"], exit_pitches)
         r = ss.dig(rig, mk(exits[0]), push_only=True)
@@ -244,6 +245,59 @@ def peel_schedule(rows: list[dict], start_sill_h: float) -> list[dict]:
         out.append(dict(sill_h=round(sill, 3), from_surface_h=covered[0]["surface_h"], to_surface_h=covered[-1]["surface_h"],
                         lowest_lip_h=min(c["lip_h"] for c in covered)))
     return out
+
+
+def zone(rig, surface_h: float, end_us, ys, arms: str = "both", entry_pitches=(-30.0, -40.0), exit_pitches=(-20.0, -30.0),
+         log=print, idle: str = "above") -> list[dict]:
+    """Where in the bin a complete loaded chain exists at one product surface: for each push end (m from the
+    near wall) the stroke is tried at each sideways offset of `ys` (m from the bin's centre line, chassis moved
+    with it), outward until one fails. One cell per try: end_u, entry_y, ok, and for a chain the strip the lip
+    swept (u0 to u1, half width across) and the lip height above the bin bottom. With one arm the offsets
+    are tried to both sides."""
+    import scoop_skill as ss
+    inner = rig.wc["bin_rim_z"] - rig.wc["bin_floor_z"]
+    half = (ss.LAT if arms == "both" else 0.0) + 0.09            # as scoop_skill.check_params counts the scoop's width
+    cells = []
+    runs = [list(ys)] + ([[-y for y in ys if y > 0]] if arms != "both" else [])    # one arm is not symmetric
+    for u, run in ((u, run) for u in end_us for run in runs):
+        for y in run:
+            res = chain_at(rig, inner - surface_h, arms, candidates(entry_pitches, [u]), exit_pitches, entry_y=y, idle=idle)
+            f = res["found"]
+            cell = dict(end_u=u, entry_y=y, ok=bool(f))
+            if f:
+                cell.update(u0=f["cand"]["entry_x"], u1=u, half=half, lip_h=f["summary"]["deepest_lip_above_floor"],
+                            entry_pitch_deg=f["cand"]["entry_pitch_deg"], exit_pitch_deg=f["exit_pitch_deg"],
+                            standoff=f["summary"]["standoff"])
+            else:
+                cell["limit"] = [limit_of(r["refusal"]) for r in res["refusals"][-2:]]
+            cells.append(cell)
+            log(f"    push end {u:.2f} m, {y:+.2f} m across: " + (f"OK lip {cell['lip_h'] * 1e3:.0f} mm" if f else
+                                                                 "no; " + "; ".join(cell["limit"])))
+            if not f:
+                break
+    return cells
+
+
+def remainder_3d(levels: list[dict], inner: float, length: float, width: float, repose_deg: float, mirror: bool = True,
+                 n: int = 120) -> dict:
+    """What stays in the bin after digging at the given levels (each dict(cells=zone() cells)): over a grid of the
+    bin's floor the product ends no higher than the lip height of a reached strip plus the angle of repose times
+    the distance to that strip, and never above the rim. With mirror the strips also count at -y (the robot is
+    symmetric). Returns the height field (u, y, z) and its share of the bin's inside volume."""
+    u = (np.arange(n) + 0.5) * length / n
+    y = (np.arange(n) + 0.5) * width / n - width / 2
+    U, Y = np.meshgrid(u, y, indexing="ij")
+    Z = np.full_like(U, inner)
+    t = np.tan(np.radians(repose_deg))
+    for lv in levels:
+        for c in lv["cells"]:
+            if not c["ok"]:
+                continue
+            for sgn in ((1.0, -1.0) if mirror else (1.0,)):
+                du = np.maximum(0.0, np.maximum(c["u0"] - U, U - c["u1"]))
+                dy = np.maximum(0.0, np.abs(Y - sgn * c["entry_y"]) - c["half"])
+                Z = np.minimum(Z, c["lip_h"] + t * np.hypot(du, dy))
+    return dict(u=u, y=y, z=Z, share=float(Z.mean() / inner))
 
 
 def limit_of(refusal: str) -> str:
@@ -389,7 +443,8 @@ def _peel(a) -> None:
     sb = g2_model.SOURCE_BIN
     size = (sb["d"], sb["w"]) if a.swap else (sb["w"], sb["d"])
     rules = replace(ss.RULES, **{k: v for k, v in dict(tilt_deg=a.tilt_deg, shift=a.shift, com_forward=a.com_forward,
-                                                       load_kg=a.load_kg).items() if v is not None})
+                                                       load_kg=a.load_kg, wrist=a.wrist, food=a.food).items()
+                                 if v is not None})
     name = "_".join(filter(None, ["peel", "far%g" % size[0], "cut%g" % a.width, a.arms, a.tag]))
     lines = []
 
@@ -420,6 +475,96 @@ def _peel(a) -> None:
     (out / f"{name}.log").write_text("\n".join(lines) + "\n")
 
 
+def _zone(a) -> None:
+    import g2_model
+    import scoop_skill as ss
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    sb = g2_model.SOURCE_BIN
+    size = (sb["d"], sb["w"]) if a.swap else (sb["w"], sb["d"])
+    rules = replace(ss.RULES, **{k: v for k, v in dict(tilt_deg=a.tilt_deg, shift=a.shift, com_forward=a.com_forward,
+                                                       load_kg=a.load_kg, wrist=a.wrist, food=a.food).items()
+                                 if v is not None})
+    name = "_".join(filter(None, ["zone", "far%g" % size[0], "cut%g" % a.width, a.arms, a.tag]))
+    lines = []
+
+    def log(s):
+        print(s, flush=True)
+        lines.append(s)
+
+    log(f"case {name}")
+    start = g2_model.BIN_CUTOUT["sill"] * g2_model.IN
+    levels = []
+    for h in [float(v) for v in a.levels.split(",")]:
+        probe_floor = (g2_model.SOURCE_BIN["wall"] if a.bin_bottom_in is None else a.bin_bottom_in) * g2_model.IN
+        sill = min(start, probe_floor + h + a.sill_above)
+        rig = ss.Rig(bin_size_in=size, cutout=dict(w=a.width, side="w", sill=sill / g2_model.IN), rules=rules,
+                     bin_bottom_in=a.bin_bottom_in)
+        if a.lean_seeds:
+            rig.extra_seeds = lean_seeds(rig, [float(v) for v in a.lean_seeds.split(",")])
+        wc = rig.wc
+        inner, length, width = wc["bin_rim_z"] - wc["bin_floor_z"], wc["bin_x"][1] - wc["bin_x"][0], wc["bin_y"][1] - wc["bin_y"][0]
+        end_us = [round(float(v), 3) for v in np.arange(a.u_first, length - rules.wall_margin + 1e-9, a.u_step)]
+        ys = [round(float(v), 3) for v in np.arange(0.0, width / 2, a.y_step)]
+        log(f"  surface {h * 1e3:.0f} mm above the bottom, sill {(sill - wc['bin_floor_z']) * 1e3:.0f} mm above the bottom")
+        levels.append(dict(surface_h=h, sill_h=sill - wc["bin_floor_z"], cells=zone(
+            rig, h, end_us, ys, a.arms, [float(v) for v in a.entry.split(",")], [float(v) for v in a.exit.split(",")], log, a.idle)))
+    res = dict(name=name, tool=g2_model.TOOL, bin_size_in=list(size), cutout_w_in=a.width, arms=a.arms, rules=asdict(rules),
+               inner_height=inner, inner_length=length, inner_width=width, levels=levels,
+               share={f"{r:g}": remainder_3d(levels, inner, length, width, r)["share"] for r in REPOSE_DEG})
+    log("  stays in the bin after these levels: " + ", ".join(f"{v:.0%} at repose {k} deg" for k, v in res["share"].items()))
+    (out / f"{name}.json").write_text(json.dumps(res, indent=1, default=float))
+    (out / f"{name}.log").write_text("\n".join(lines) + "\n")
+
+
+def plot_zone(case: dict, path: Path, repose_deg: float = REPOSE_DEG[0]) -> None:
+    """Plan view of what stays (height above the bin bottom) and the side view along the bin's centre line."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    H, L, W = case["inner_height"], case["inner_length"], case["inner_width"]
+    rem = remainder_3d(case["levels"], H, L, W, repose_deg)
+    fig, (a0, a1) = plt.subplots(1, 2, figsize=(12, 5.2))
+    im = a0.pcolormesh(rem["u"], rem["y"], rem["z"].T * 1e3, cmap="YlOrRd", vmin=0, vmax=H * 1e3, shading="auto")
+    fig.colorbar(im, ax=a0, label="product left, mm above the bin bottom")
+    for lv, col in zip(case["levels"], ("#1f4e9c", "#2a8a4a", "#111111")):
+        for c in lv["cells"]:
+            if c["ok"]:
+                for sgn in (1, -1):
+                    a0.add_patch(plt.Rectangle((c["u0"], sgn * c["entry_y"] - c["half"]), c["u1"] - c["u0"], 2 * c["half"],
+                                               fill=False, ec=col, lw=0.8))
+        a0.plot([], [], color=col, label=f"reached at surface {lv['surface_h'] * 1e3:.0f} mm")
+    half_open = case["cutout_w_in"] * 0.0254 / 2
+    a0.plot([0, 0], [-half_open, half_open], color="w", lw=5)
+    a0.plot([0, 0], [-half_open, half_open], color="k", lw=1, ls=":")
+    a0.set_title(f"{case['name']}: plan view, stays {rem['share']:.0%} of the bin (repose {repose_deg:g} deg)", fontsize=10)
+    a0.set_xlabel("from the inside of the near wall (m); robot on the left, cutout dotted")
+    a0.set_ylabel("across the bin (m)")
+    a0.set_aspect("equal")
+    a0.legend(fontsize=7, loc="upper right")
+    mid = rem["z"][:, len(rem["y"]) // 2]
+    side = rem["z"].max(axis=1)
+    a1.fill_between(rem["u"], 0, side, color="#f3c9a0", lw=0, label="left at the side walls and corners (highest across)")
+    a1.fill_between(rem["u"], 0, mid, color="#e07a5f", lw=0, label="left on the centre line")
+    a1.plot([0, 0, L, L], [H, 0, 0, H], color="k", lw=2.5)
+    for lv, col in zip(case["levels"], ("#1f4e9c", "#2a8a4a", "#111111")):
+        a1.plot([0, L], [lv["surface_h"]] * 2, color=col, lw=0.8, ls="--")
+        a1.plot([-0.012, -0.012], [0, lv["sill_h"]], color=col, lw=3, alpha=0.6)
+        ok = [c for c in lv["cells"] if c["ok"] and c["entry_y"] == 0]
+        if ok:
+            a1.plot([min(c["u0"] for c in ok), max(c["u1"] for c in ok)], [ok[0]["lip_h"]] * 2, color=col, lw=2.5)
+    a1.set_title("side view: dashed = product surface dug at, thick = lip reach, bar at the left = sill for that level", fontsize=9)
+    a1.set_xlabel("from the inside of the near wall (m)")
+    a1.set_ylabel("above the bin bottom (m)")
+    a1.set_aspect("equal")
+    a1.set_xlim(-0.15, L + 0.05)
+    a1.set_ylim(-0.03, H + 0.05)
+    a1.legend(fontsize=7, loc="upper center")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
 def _cases(folder: Path) -> list[dict]:
     return [c for c in (json.loads(p.read_text()) for p in sorted(folder.glob("*.json"))) if "screen" in c]
 
@@ -441,6 +586,41 @@ def table(cases: list[dict]) -> str:
                     f"{d['level_share']:.0%} | {min(sh):.0%} to {max(sh):.0%} | entry {d['cand']['entry_pitch_deg']:g}, exit "
                     f"{d['exit_pitch_deg']:g}, push ends {mm(d['cand']['end_u'])} from the near wall, chassis "
                     f"{mm(d['standoff'])} | " + "; ".join(common_limits(c)) + " |")
+    return "\n".join(rows) + "\n"
+
+
+def zone_table(cases: list[dict]) -> str:
+    """One row per zone case: what stays with slopes, and per level the reach (far push end, sideways offset)."""
+    rows = ["| case | far x across (in) | opening (in) | arms | limits | stays (repose " + " / ".join(f"{r:g}" for r in REPOSE_DEG)
+            + " deg) | per level: surface mm -> lip mm, push end reached m, sideways offset m |", "|" + "---|" * 7]
+    for c in cases:
+        R = c["rules"]
+        lim = f"COM {R['com_forward']:g} m, tilt {R['tilt_deg']:g}" if R.get("com_forward") is not None else \
+            f"tilt {R['tilt_deg']:g} deg, shift {R['shift'] * 1e3:.0f} mm"
+        per = []
+        for lv in c["levels"]:
+            ok = [x for x in lv["cells"] if x["ok"]]
+            per.append(f"{lv['surface_h'] * 1e3:.0f} -> " + (
+                f"{min(x['lip_h'] for x in ok) * 1e3:.0f}, {min(x['end_u'] for x in ok):.2f} to {max(x['end_u'] for x in ok):.2f}, "
+                f"{min(x['entry_y'] for x in ok):+.2f} to {max(x['entry_y'] for x in ok):+.2f}" if ok else "none"))
+        rows.append(f"| {c['name']} | {c['bin_size_in'][0]:g} x {c['bin_size_in'][1]:g} | {c['cutout_w_in']:g} | {c['arms']} | {lim} | "
+                    + " / ".join(f"{v:.0%}" for v in c["share"].values()) + " | " + "; ".join(per) + " |")
+    return "\n".join(rows) + "\n"
+
+
+def peel_table(cases: list[dict]) -> str:
+    """One row per level of each peel case: the highest sill tried that gives a chain."""
+    rows = ["| case | surface above the bottom (mm) | below the rim (mm) | highest sill with a chain (mm above the bottom) | "
+            "lip to (mm) | stroke | if none: what stops it |", "|" + "---|" * 7]
+    for c in cases:
+        for r in c["rows"]:
+            if r["sill_h"] is None:
+                why = "; ".join(dict.fromkeys(limit_of(x["refusal"]) for t in r["tried"] for x in t["refusals"][-2:]))
+                rows.append(f"| {c['name']} | {r['surface_h'] * 1e3:.0f} | {r['below_rim'] * 1e3:.0f} | none | | | {why} |")
+            else:
+                rows.append(f"| {c['name']} | {r['surface_h'] * 1e3:.0f} | {r['below_rim'] * 1e3:.0f} | {r['sill_h'] * 1e3:.0f} | "
+                            f"{r['lip_h'] * 1e3:.0f} | entry {r['cand']['entry_pitch_deg']:g}, exit {r['exit_pitch_deg']:g}, push ends "
+                            f"{r['cand']['end_u']:g} m, chassis {r['standoff'] * 1e3:.0f} mm | |")
     return "\n".join(rows) + "\n"
 
 
@@ -537,8 +717,26 @@ def main(argv=None) -> None:
     p.add_argument("--com-forward", type=float, default=None)
     p.add_argument("--load-kg", type=float, default=None)
     p.add_argument("--lean-seeds", default=None)
+    p.add_argument("--wrist", type=float, default=None, help="arm links above the product surface, m")
+    p.add_argument("--food", type=float, default=None, help="camera above the product surface, m")
     p.add_argument("--thorough", action="store_true")
     p.add_argument("--tag", default="")
+    z = sub.add_parser("zone", help="where in the bin a loaded chain exists, per level, with the sill following the product")
+    z.add_argument("--out", default="out/scoop_map")
+    z.add_argument("--width", type=float, required=True, help="cutout width, in")
+    z.add_argument("--levels", required=True, help="product surfaces above the bin bottom, m, comma separated")
+    z.add_argument("--sill-above", type=float, default=0.10, help="sill above the product surface, m")
+    z.add_argument("--u-first", type=float, default=0.36)
+    z.add_argument("--u-step", type=float, default=0.10)
+    z.add_argument("--y-step", type=float, default=0.06)
+    for arg, kw in (("--bin-bottom-in", dict(type=float)), ("--arms", dict(default="both")), ("--entry", dict(default="-30,-40")),
+                    ("--exit", dict(default="-20,-30")), ("--tilt-deg", dict(type=float)), ("--shift", dict(type=float)),
+                    ("--com-forward", dict(type=float)), ("--load-kg", dict(type=float)), ("--lean-seeds", dict()),
+                    ("--wrist", dict(type=float)), ("--food", dict(type=float)), ("--tag", dict(default=""))):
+        z.add_argument(arg, **{"default": None, **kw})
+    z.add_argument("--swap", action="store_true")
+    z.add_argument("--idle", default="above", choices=("above", "tucked"), help="one arm: where the other arm is")
+
     c = sub.add_parser("com", help="forward centre of mass of the model in a leaning posture")
     c.add_argument("--lean-deg", type=float, required=True)
     c.add_argument("--crouch", type=float, required=True, help="m the waist joint is below upright")
@@ -552,6 +750,8 @@ def main(argv=None) -> None:
         return _run(a)
     if a.cmd == "peel":
         return _peel(a)
+    if a.cmd == "zone":
+        return _zone(a)
     if a.cmd == "com":
         import scoop_skill as ss
         rig = ss.Rig()
@@ -565,9 +765,19 @@ def main(argv=None) -> None:
                   f"{r['tilt_deg']:4.1f}  {r['waist_shift']:.3f}        {r['coupled_ok']!s:5s}       {r['torso_torque']}")
         return
     folder = Path(a.folder)
+    if a.cmd == "plot":
+        for p in sorted(folder.glob("zone_*.json")):
+            plot_zone(json.loads(p.read_text()), p.with_suffix(".png"))
+            print(p.with_suffix(".png"))
+    if a.cmd == "table":
+        for pat, fn, out in (("zone_*.json", zone_table, "zone_table.md"), ("peel_*.json", peel_table, "peel_table.md")):
+            found = [json.loads(p.read_text()) for p in sorted(folder.glob(pat))]
+            if found:
+                (folder / out).write_text(fn(found))
+                print(fn(found))
     cases = [c for c in _cases(folder) if a.only is None or c["name"] in a.only.split(",")]
     if not cases:
-        sys.exit(f"no case files in {folder}")
+        return
     if a.cmd == "table":
         (folder / "table.md").write_text(table(cases))
         print(table(cases))

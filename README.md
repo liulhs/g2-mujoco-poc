@@ -137,6 +137,37 @@ G2_TOOL=revf2_ab G2_CAMERA=forearm .venv/bin/python check_tool_model.py    # one
 
 `plan_bimanual.py`, `replay.py` and the videos still assume the Omnipicker (gripper joints, cupping posture); planning with scoops is not done. The runner's scoop names are `<rev>_<size tag>`: it does not accept `revf2_a`, `revf2_b` or `revf2_ab` as `expected_end_effector` yet.
 
+## How deep a loaded dig can go (`sim/scoop_map.py`)
+
+A search over the parametric dig of `sim/scoop_skill.py` (a checked waypoint chain from above the bin through the
+push to a loaded lift clear of the rim, or a refusal that names the limit). It answers, for the workcell the
+environment describes: how low the product surface can be with a complete loaded chain, what stops the next step
+down, and how much stays in the bin. The file holds no workcell dimension; pass them as for `g2_model.py`.
+
+```sh
+cd sim
+export G2_TOOL=revf2_a G2_CAMERA=forearm BIN_HEIGHT_IN=30 BIN_CUTOUT_SILL_IN=20   # example values
+.venv/bin/python scoop_map.py run  --out out/scoop_map --cutouts 0,24,36    # fixed sill: deepest level per cutout width
+.venv/bin/python scoop_map.py peel --out out/scoop_map --width 24           # sill lowered by hand as the bin empties
+.venv/bin/python scoop_map.py zone --out out/scoop_map --width 24 --levels 0.6,0.4,0.2   # reached zone and what stays
+.venv/bin/python scoop_map.py table out/scoop_map && .venv/bin/python scoop_map.py plot out/scoop_map
+.venv/bin/python scoop_map.py com --lean-deg 40 --crouch 0.10               # centre of mass of a leaning posture
+G2_CAMERA=forearm .venv/bin/python -m pytest -q test_scoop_map.py           # and test_scoop_skill.py, each on its own
+```
+
+- `run`: screens every level and candidate stroke by the posture at the end of the push, then builds full chains
+  from the deepest level up. `--thorough` builds each chain from every seed.
+- `peel` and `zone` assume the cutout's sill follows the product (a person lowers it): `peel` gives the highest sill
+  with a chain per level, `zone` the strips of the bin floor a chain reaches (far and sideways, chassis shifted) and
+  from them what stays, with the product resting at 30 and 35 deg from the reached strips up to the walls and
+  corners. That is a geometric estimate, not a product simulation; the angle is an assumption.
+- Limits: the defaults of `scoop_skill.Rules` (torso tilt 10 deg, waist shift 0.13 m, 50 mm to the workcell). With
+  `--com-forward 0.12 --tilt-deg 45 --shift 1.0 --load-kg 1` the torso caps are replaced by a cap on the centre of
+  mass of the whole model (scoops, cameras and product) ahead of the centre of the wheel base. Where the robot's
+  controller puts its zero is not known; `com` shows what the model gives for a posture.
+- `--bin-bottom-in` raises the bin's inside bottom (a bin on a pallet) without changing the model's shapes.
+- `--arms right --idle tucked` digs with one arm while the other stays in the reset pose.
+
 ## Real robot (`sim/gdk/run_poc_gdk.py`)
 
 The runner does a dry run by default. Real motion needs `--execute` and passing the following safety gates:
