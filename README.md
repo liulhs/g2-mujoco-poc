@@ -57,8 +57,30 @@ The plan above assumes nothing overhead. `sim/g2_model.py` can add the two parts
 | `JIB_ARM_H_IN`, `JIB_ARM_W_IN` | 3, 1.5 | arm section |
 | `HOPPER_RIM_IN` | 50 | rim height; the bail and the jib follow it |
 | `FRAME_SLAB_IN=1` | off | the older stand-in: a solid slab over the whole hopper base |
+| `BIN_CUTOUT_W_IN` | 0 (off) | width of an access cutout in one wall of the source bin, a notch open to the rim. The wall is then built from boxes round the opening (`bin_wall_<side>_sill`, `_a`, `_b`); size and place are not measured |
+| `BIN_CUTOUT_SILL_IN`, `BIN_CUTOUT_SIDE`, `BIN_CUTOUT_X_IN` | 24, `w`, 0 | lower edge of the opening above the room floor; which wall (`w`, `e`, `s`, `n` = −x, +x, −y, +y; `w` faces the bin station); centre of the opening from the wall's middle (toward +y on `w` and `e`, +x on `s` and `n`; −4 puts it in front of the bin station) |
 
-With the defaults the lifting eye tops out at 63 in and the jib arm at about 71 in above the floor. A plan made with either part on records the parameters under `layout.hopper_overhead_in`. `check_workcell_model.py` measures the built parts against the parameters and shows that an arm touching the bail or the jib is refused.
+With the defaults the lifting eye tops out at 63 in and the jib arm at about 71 in above the floor. A plan made with either part on records the parameters under `layout.hopper_overhead_in`. `check_workcell_model.py` measures the built parts against the parameters and shows that an arm touching the bail or the jib is refused. A plan made with the bin cutout on records it under `layout.bin_cutout_in`; the check shows that an arm through the opening is allowed and one on the sill or on a side of it is refused. Every piece of a wall keeps `wall` in its geom name, so a digging exemption cannot name it.
+
+## Bin footprint, a carton as the destination, room size (model options)
+
+All off by default: with no variable set the model and the plan are unchanged. The numbers in the table are placeholders, not measurements.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `BIN_W_IN`, `BIN_D_IN` | 48, 48 | footprint of the source bin along x and along y. The wall facing the bin station (`w`, outside face at x = 132) and the bin's middle in y (64) stay where they are; the cutout follows the new walls |
+| `DEST=box` | `hopper` | an open rectangular carton on a plain platform stands in place of the hopper. `HOPPER_BAIL`, `HOPPER_JIB` or `FRAME_SLAB_IN` together with it is an error |
+| `DEST_BOX_W_IN`, `DEST_BOX_D_IN` | 20, 26 | outside size of the carton along x and along y; walls and bottom are 0.25 in (swap the two to turn it 90°) |
+| `DEST_BOX_RIM_IN`, `DEST_BOX_DEPTH_IN` | 50, 12 | rim above the room floor, and the carton's outside height: the platform top is at rim − depth |
+| `DEST_BOX_X_IN`, `DEST_BOX_Y_IN` | 50, 105.5 | centre of the carton (default: where the drum centre is) |
+| `DEST_PLATFORM_W_IN`, `DEST_PLATFORM_D_IN` | 40, 35 | size of the platform, a solid block from the room floor, centred under the carton |
+| `ROOM_W_IN`, `ROOM_D_IN` | 192, 160 | inside size of the room along x and along y. The room has no walls in the model: this places the floor and the map in the video, and a bin or destination that does not stand inside the room is an error |
+
+```bash
+DEST=box DEST_BOX_W_IN=23 DEST_BOX_D_IN=28 DEST_BOX_RIM_IN=46 BIN_W_IN=42 BIN_HEIGHT_IN=36 .venv/bin/python -c "import g2_model; g2_model.build_model(); print(g2_model.dest_opening())"
+```
+
+The carton is the geoms `dest_platform`, `dest_box_floor` and `dest_box_wall_w` / `_e` / `_s` / `_n`; `sim/ik.py` checks every robot part against them at the 5 cm workcell clearance, and a digging exemption cannot name them. For a planner, `g2_model.dest_opening()` describes the opening to dump into with the same keys for the hopper and the carton (inches, room frame): `kind`, `shape` (`round` or `rect`), `centre`, `size` (clear inside size along x and y), `outer`, `rim`, `depth` (rim down to the inside bottom) and `wall`. `g2_model.layout_options()` lists what is not at its default (`room_in`, `bin_footprint_in`, `destination_in`, `hopper_rim_in`), and a plan records it in its `layout` block. The Omnipicker plan's waypoints are written for the hopper and the default bin: these options are for the scoop planner. `check_workcell_model.py` measures each option on the built model by ray and shows that an arm in a carton wall, or in a bin wall that moved, is refused.
 
 ## Run
 
@@ -71,7 +93,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python record_demo.py            # 1080p60 video
 DEMO_LANG=en .venv/bin/python record_demo.py   # same video, English-only overlay
 .venv/bin/python -m pytest -q gdk          # GDK runner tests (fake robot)
-.venv/bin/python check_workcell_model.py   # hopper bail and jib options; prints WORKCELL_MODEL_OK True
+.venv/bin/python check_workcell_model.py   # workcell options (bail, jib, cutout, bin footprint, carton, room); prints WORKCELL_MODEL_OK True
 ```
 
 ## Scoop tool instead of the Omnipicker (model only, no plan yet)
@@ -82,31 +104,38 @@ DEMO_LANG=en .venv/bin/python record_demo.py   # same video, English-only overla
 |---|---|---|
 | `G2_TOOL` | `omnipicker` (default) | both Omnipickers, as before |
 | `G2_TOOL` | `reve_s100`, `reve_s125` (`<rev>_<size tag>`) | official arm-only model (`g2_<arm>_no_gripper.urdf.xacro`, fine collision) with a broccoli scoop on each arm flange: convex collision pieces, tool mass and the TCP sites `tcp_r` / `tcp_l` at the lip centre, read at build time from `G2/cad/broccoli_scoop/<rev>/out/<tag>/collision_proxy.json` |
+| `G2_TOOL` | `revf2_a`, `revf2_b`, `revf2_ab` | the Rev F2 scoop A (ramp 28.7 deg) or B (ramp 23 deg) on both flanges, or A on the right arm and B on the left; read from `G2/cad/broccoli_scoop/revf2/out/proxy/<A or B>_m10/collision_proxy.json`. Mass, centre of mass and inertia tensor are the file's (as sliced, with bolts), not those of the solid collision pieces |
 | `G2_CAMERA` | `forearm` (only with a scoop) | adds the forearm camera and bracket envelopes of `G2/cad/camera_forearm/out/bracket` to both `arm_*_link5`, with their mass |
 | `G2_CAD_DIR` | path | where `G2/cad` is, if not next to `sim/` |
 
-`sim/ik.py` treats the scoop pieces as the hands. Pairs it checks with a scoop (the Omnipicker pairs are unchanged):
+Each scoop has the sites `tcp_<side>` (lip centre) and, for Rev F2, `bowl_rear_<side>`, `bowl_centre_<side>` and `bowl_front_<side>` on the flat floor, all with x along the flat floor toward the lip and z the floor normal. `bowl_rear_<side>` is the nominal rear end of the flat floor, 135.0 mm behind `bowl_front_<side>`; the printed floor is flat for 128.8 mm, because the corner radius to the back wall starts about 6 mm in front of that point. `ik.Checker.bowl("r" or "l")` gives the pitch of the flat floor in the world (lip up positive), its roll, and these points, so a planner does not need the mounting angle. `g2_model.bowl_frame(side)` gives the same frame in the end link, with the option, ramp angle, best carry pitch and mass of the scoop on that arm.
 
-| Pair | Clearance |
+`sim/ik.py` treats the scoop pieces as the hands. Every checked pair of geoms has its own required distance (`Checker.required`). Pairs with a scoop (the Omnipicker pairs are unchanged):
+
+| Pair | Required |
 |---|---|
-| scoop to scoop | `HAND_CLEARANCE` |
-| scoop and camera to body, head, chassis and the whole other arm | `SELF_CLEARANCE` |
+| scoop to scoop | `SCOOP_CLEARANCE` (20 mm); the two Omnipickers keep `HAND_CLEARANCE` (5 mm) |
+| scoop and camera to body, head, chassis and the whole other arm | `SELF_CLEARANCE` (20 mm) |
 | scoop to its own arm's links 1 to 6 and its own camera | `SELF_CLEARANCE` |
 | camera and bracket to its own arm's links 1 to 4 | `SELF_CLEARANCE` |
 | camera and bracket to its own arm's links 6 and 7 | `CAMERA_WRIST_CLEARANCE` (10 mm) |
-| scoop and camera to the workcell | `ENV_CLEARANCE` |
+| scoop and camera to the workcell | `ENV_CLEARANCE` (50 mm) |
 
-The printed camera bracket stands 11 to 37 mm off the wrist links over the wrist's range and never touches them, so that pair is held at 10 mm (the forearm camera study's bracket clearance); at 20 mm it alone would forbid about 40 % of arm postures. The checker adds the 10 mm difference to that pair's distance, so the self clearance it reports is still compared with `SELF_CLEARANCE`. A scoop reaches 0.4 to 0.5 m past the flange and can fold back into its own upper arm, so the same-arm pairs are needed. Not checked, because the parts are rigidly fixed to each other and touch at the mount by construction: scoop to link 7 (which carries the flange), camera to link 5, and the pieces of one scoop or one camera to each other. Arm link to arm link on one arm is not checked either, as with the Omnipicker.
+`Checker.clearance(group)` takes `"env"`, `"self"`, `"hand"` or a list of pairs and returns the pair with the least margin: its true distance, its own requirement and the two geoms. `evaluate_multi()` puts these true distances in the report's `env_clear`, `self_clear` and `hand_clear`; `Report.limits()` gives the requirement each was held to, `Report.as_dict()` both with the pair's names, and `Report.ok()` compares each distance with its own limit. No distance is offset any more (the camera-to-wrist pair used to be reported 10 mm larger). `Checker.min_distance()` is the plain smallest distance of a list of pairs.
+
+The printed camera bracket stands 11 to 37 mm off the wrist links over the wrist's range and never touches them, so that pair is held at 10 mm (the forearm camera study's bracket clearance); at 20 mm it alone would forbid about 40 % of arm postures. A scoop reaches 0.4 to 0.5 m past the flange and can fold back into its own upper arm, so the same-arm pairs are needed. Not checked, because the parts are rigidly fixed to each other and touch at the mount by construction: scoop to link 7 (which carries the flange), camera to link 5, and the pieces of one scoop or one camera to each other. Arm link to arm link on one arm is not checked either, as with the Omnipicker.
+
+Digging: a call can lower or drop the requirement of named scoop-to-workcell pairs. `ik.dig_relax(floor_clearance, sides="rl")` holds the scoops of those arms to `floor_clearance` (m, stated by the caller) from `bin_floor` instead of 50 mm and does not check them against workcell geoms named `product*` (the model has none yet). Pass it as `relax=` to `Checker.clearance()`, `evaluate_multi()`, `solve_multi()` or `repair_multi()`; it holds for that call only. Bin walls, the arms, the cameras and every other pair keep their requirement. A hand-written `ik.Relax` rule is held to an allowlist: a scoop piece against `bin_floor` with a distance of 0 or more, or against `product*` with a distance of 0 or more or `None`. Anything else raises `ValueError`: a wall, the hopper or what is above it, a geom that is not a scoop piece, dropping `bin_floor`, a negative distance.
 
 `sim/gdk/run_poc_gdk.py` runs a plan whose `expected_end_effector` is a scoop with no gripper steps and no gripper commands. Executing a scoop plan always needs `--confirm-end-effector <the plan's scoop>` (for example `reve_s125`), whatever GDK reports: GDK cannot name a scoop, and what it reports for a bare flange has not been read on the robot yet. Check by eye that both arms carry that scoop size and no gripper. If GDK reports a gripper on either arm, or only one arm, the plan is refused even with the flag. The flag must name the plan's end effector: an Omnipicker plan takes only `omnipicker`, a scoop plan only its own scoop; any other name aborts, in a dry run too.
 
 ```bash
 cd sim
 .venv/bin/python check_tool_model.py --all     # every tool and camera option; must print "ALL_TOOL_MODELS_OK True"
-G2_TOOL=reve_s125 G2_CAMERA=forearm .venv/bin/python check_tool_model.py   # one option; renders in out/tool_check/
+G2_TOOL=revf2_ab G2_CAMERA=forearm .venv/bin/python check_tool_model.py    # one option; renders in out/tool_check/
 ```
 
-`plan_bimanual.py`, `replay.py` and the videos still assume the Omnipicker (gripper joints, cupping posture); planning with scoops is not done.
+`plan_bimanual.py`, `replay.py` and the videos still assume the Omnipicker (gripper joints, cupping posture); planning with scoops is not done. The runner's scoop names are `<rev>_<size tag>`: it does not accept `revf2_a`, `revf2_b` or `revf2_ab` as `expected_end_effector` yet.
 
 ## Real robot (`sim/gdk/run_poc_gdk.py`)
 
