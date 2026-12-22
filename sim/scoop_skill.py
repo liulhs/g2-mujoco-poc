@@ -369,6 +369,11 @@ class Rig:
         base = {n: q[n] for n in ik.BASE}
         return self.solve(base, {}, q, ("r", "l"), ctx, mg=mg, reg=0.05, nfev=nfev)
 
+    # (deg, m) the solver stays inside the torso tilt and waist shift caps by this much. The checks use the caps
+    # themselves. A caller that joins postures by joint moves sets it, so that a move between two postures at a
+    # cap does not pass it when the torso joints do not arrive together.
+    solve_spare: tuple[float, float] = (0.0, 0.0)
+
     def _soft_limits(self):
         """As _state_limits, but against the planning values (the check allows a little more)."""
         chk, R = self.chk, self.rules
@@ -376,7 +381,9 @@ class Rig:
         for idx, A, b in chk.coupled:
             cv = max(cv, float(np.max(A @ self.data.qpos[idx] - (b - ik.COUPLED_MARGIN))))
         tilt, shift = chk.torso_state()
-        return [("coupled", max(0.0, cv), 0.0), ("tilt", float(tilt), np.radians(R.tilt_deg)), ("shift", shift, R.shift)]
+        spare_tilt, spare_shift = self.solve_spare
+        return [("coupled", max(0.0, cv), 0.0), ("tilt", float(tilt), np.radians(R.tilt_deg - spare_tilt)),
+                ("shift", shift, R.shift - spare_shift)]
 
     # ---- check ------------------------------------------------------------------------------------------------
     def report(self, q: dict, targets: dict[str, ArmTarget] | None = None, ctx: Ctx = Ctx(), stage: str = "") -> dict:

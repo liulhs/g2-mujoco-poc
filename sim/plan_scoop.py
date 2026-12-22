@@ -45,6 +45,7 @@ IN = g2_model.IN
 # chassis poses (x in, y in, yaw deg), room frame of the layout drawing
 START = (84.0, 60.0, 90.0)
 BACKOFF = 0.55                 # m the chassis backs away from the bin station before it turns
+SOLVE_SPARE = (1.5, 0.012)     # deg, m: see plan()
 CHAIN_MARGIN = 0.015           # m, the planner's own waypoints are solved with this much to spare on every clearance
 FAR_BACKOFF = 1.25             # m, the same when the scoops must stay at the bin's height until they are clear of it
 HOP_X_SHIFT = -0.10            # m, chassis left of the drum centre line at the front dock (away from the jib post)
@@ -186,6 +187,59 @@ class Planner:
         self.rig.set(q)
         return {s: self.rig.pitch_deg(s) for s in "rl"}
 
+    def unfold(self, name: str, note: str, q_goal: dict, tg: dict | None) -> None:
+        """From the present posture (the robot's reset pose) to q_goal, which is far away in joint space (the
+        upper arm turns half a circle). Tried in a fixed order, the first sequence in which every move keeps
+        the rules is taken: torso first, in three parts; elbows to a straighter angle; then the twist joints
+        (3, 5, 6, 7) and the shoulder joints (1, 2) in either order; elbows to their goal. A straight joint move
+        with via-points if none passes."""
+        here = self.q()
+        goal = {**here, **{n: q_goal[n] for n in ik.BODY + ik.ARM_L + ik.ARM_R}}
+        both = lambda idx: [a[i - 1] for a in (ik.ARM_L, ik.ARM_R) for i in idx]      # noqa: E731
+        to_goal = lambda names: (lambda q: {**q, **{n: goal[n] for n in names}})       # noqa: E731
+        torso = [(f"torso {k}/3", lambda q, f=k / 3: {**q, **{n: here[n] + f * (goal[n] - here[n]) for n in ik.BODY}})
+                 for k in (1, 2, 3)]
+        twist, shoulder = ("twist", to_goal(both((3, 5, 6, 7)))), ("shoulder", to_goal(both((1, 2))))
+
+        def elbow(angle_r: float):
+            return (f"elbow {angle_r:+.1f}", lambda q: {**q, ik.ARM_R[3]: angle_r, ik.ARM_L[3]: float(ss.MIRROR[3] * angle_r)})
+
+        seqs = [torso + [elbow(j4)] + mid + [("elbow", to_goal(both((4,))))]
+                for j4 in (-0.6, -0.9, -0.3, 0.0, -1.2) for mid in ([twist, shoulder], [shoulder, twist])]
+        for seq in seqs:
+            steps, q, ok = [], here, True
+            for label, fn in seq:
+                nxt = fn(q)
+                ok = self.rig.move(q, nxt, Ctx(), "", n=31, line=False)["refusal"] is None
+                if not ok:
+                    break
+                steps.append((label, nxt))
+                q = nxt
+            if ok and all(self.leg(a, b, "arm", Ctx(), "")["ok"] for a, b in zip([here] + [s[1] for s in steps[:-1]],
+                                                                                 [s[1] for s in steps])):
+                for k, (label, qq) in enumerate(steps):
+                    last = k == len(steps) - 1
+                    self.add(name if last else f"UNFOLD~{k + 1}", note if last else f"out of the reset pose: {label}",
+                             "arm", qq, Ctx(), tg if last else None, False)
+                return
+        # no simple sequence: search a path for one arm at a time, the torso already in place
+        q = here
+        for k, (label, fn) in enumerate(torso):
+            q = fn(q)
+            self.add(f"UNFOLD~t{k + 1}", f"out of the reset pose: {label}", "arm", q, Ctx(), None, False)
+        for side, tag in (("r", "right"), ("l", "left")):
+            target = {**q, **{n: goal[n] for n in ss.ARMS[side]}}
+            way = arm_path(self.rig, q, target, side, check=lambda x, y: self.leg(x, y, "arm", Ctx(), "")["ok"])
+            if way is None:
+                print(f"      no path found for the {tag} arm; straight move with via-points", flush=True)
+                self.arm_to(name, note, q_goal, Ctx(), tg, False)
+                return
+            for k, qq in enumerate(way):
+                last = side == "l" and k == len(way) - 1
+                self.add(name if last else f"UNFOLD~{side}{k + 1}", note if last else f"out of the reset pose: {tag} arm",
+                         "arm", qq, Ctx(), tg if last else None, False)
+            q = target
+
     def rel_lips(self, q: dict) -> dict:
         """side -> (ahead, left, z) of the lip in the chassis frame, and the floor pitch."""
         self.rig.set(q)
@@ -304,6 +358,98 @@ class Planner:
             print(f"  FAIL leg {name}: {pc.get('failed')}", flush=True)
 
 
+def arm_path(rig: Rig, qa: dict, qb: dict, side: str, pad: float = 0.012, step: float = 0.35, tries: int = 4000,
+             seed: int = 0, check=None) -> list[dict] | None:
+    """Joint-space path for one arm from qa to qb (everything else as in qa): two trees grown toward each other
+    from a fixed random sequence (so the result is the same every time), then shortened. Every posture keeps the
+    clearances with `pad` to spare and the coupled joint limits. Returns the postures after qa, qb last."""
+    names = ss.ARMS[side]
+    lo, hi = ik.bounds(rig.model, names)
+    rng = np.random.default_rng(seed)
+    vec = lambda q: np.array([q[n] for n in names])                 # noqa: E731
+    full = lambda x: {**qa, **dict(zip(names, map(float, x)))}       # noqa: E731
+
+    def free(x) -> bool:
+        rig.set(full(x))
+        if rig.chk.coupled_violation() > 0:
+            return False
+        return all(d >= req + pad for d, req, _ in rig._margins(Ctx(), 0.12).values())
+
+    def edge(x, y) -> bool:
+        n = max(2, int(np.ceil(np.max(np.abs(y - x)) / 0.04)))
+        return all(free(x + (y - x) * t) for t in np.linspace(0, 1, n + 1)[1:])
+
+    a, b = vec(qa), vec(qb)
+    if not (free(a) and free(b)):
+        pad = 0.0                                # an end posture has less to spare than the pad: plain rules then
+    trees = [([a], [-1]), ([b], [-1])]
+
+    def extend(tree, x):
+        pts, par = tree
+        i = int(np.argmin([np.max(np.abs(p - x)) for p in pts]))
+        d = x - pts[i]
+        new = pts[i] + d * min(1.0, step / max(np.max(np.abs(d)), 1e-9))
+        if edge(pts[i], new):
+            pts.append(new)
+            par.append(i)
+            return len(pts) - 1
+        return None
+
+    def trace(tree, i):
+        out = []
+        while i >= 0:
+            out.append(tree[0][i])
+            i = tree[1][i]
+        return out
+
+    path = None
+    for k in range(tries):
+        ta, tb = trees[k % 2], trees[1 - k % 2]
+        i = extend(ta, rng.uniform(lo, hi))
+        if i is None:
+            continue
+        x = ta[0][i]
+        while True:                              # pull the other tree toward the new point
+            j = extend(tb, x)
+            if j is None:
+                break
+            if np.max(np.abs(tb[0][j] - x)) < 1e-9:
+                pa, pb = trace(ta, i), trace(tb, j)
+                path = (pa[::-1] + pb[1:]) if k % 2 == 0 else (pb[::-1] + pa[1:])
+                break
+        if path:
+            break
+    if path is None:
+        return None
+    def move_ok(x, y) -> bool:                   # the planner's own move check: in step and independent arrival
+        n = max(5, int(np.ceil(np.max(np.abs(y - x)) / 0.05)) + 1)
+        if not edge(x, y):
+            return False
+        if check is not None:
+            return bool(check(full(x), full(y)))
+        return rig.move(full(x), full(y), Ctx(), "", n=n, line=False)["refusal"] is None
+
+    i = 0                                        # shorten: from each point jump to the farthest one in direct reach
+    short = [path[0]]
+    while i < len(path) - 1:
+        j = len(path) - 1
+        while j > i + 1 and not move_ok(path[i], path[j]):
+            j -= 1
+        short.append(path[j])
+        i = j
+
+    def split(x, y, depth: int) -> list:         # a short move the two arrival profiles disagree on: halve it
+        if depth == 0 or move_ok(x, y):
+            return [y]
+        m = 0.5 * (x + y)
+        return split(x, m, depth - 1) + split(m, y, depth - 1)
+
+    out = []
+    for x, y in zip(short[:-1], short[1:]):
+        out += split(x, y, 4)
+    return [full(x) for x in out]
+
+
 def pose_budget(rig: Rig, qa: dict, qb: dict, ctx: Ctx) -> dict:
     """Least workcell margin of an arm move when the chassis stopped up to the budget off its pose."""
     worst = None
@@ -350,6 +496,10 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     # ---- postures used on the way ----------------------------------------------------------------------------------
     start = base_q(START)
     tg_carry = rel_targets(rig, start, CARRY_AHEAD, CARRY_Z)
+    # every posture the planner itself solves (not the dig chain, which has its own move checks) stays inside the
+    # torso caps by SOLVE_SPARE: the moves between them then keep the caps also when the torso joints do not
+    # arrive together
+    rig.solve_spare = SOLVE_SPARE
     q_carry = rig.solve_arms(start, tg_carry, ss.seed_q("carry"), free)
     arms_of = lambda q: {n: q[n] for n in ik.BODY + ik.ARM_L + ik.ARM_R + ik.HEAD}     # noqa: E731
     carry_arms = arms_of(q_carry)
@@ -358,11 +508,10 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     # 1. reset pose, carry posture, turn to the bin
     q_reset = {**rig.head, **start, **{n: 0.0 for n in ik.BODY}, **ik.RESET_POSE}
     P.add("RESET", "robot reset pose (both arms j2 = -1.571), as read on the robot", "arm", q_reset, free)
-    q_torso = {**q_reset, **{n: q_carry[n] for n in ik.BODY}}
-    P.arm_to("TORSO", "torso to its carry posture, arms still", q_torso, free, None, False)
-    P.arm_to("CARRY_RIGHT", "right scoop to the carry posture", {**q_torso, **{n: q_carry[n] for n in ik.ARM_R}}, free, None, False)
-    P.arm_to("CARRY", "both scoops in front of the chest at the carry pitch, empty", q_carry, free, tg_carry, False)
-    P.drive("TURN_TO_BIN", "turn in place to face the source bin", base_q((START[0], START[1], 0.0)))
+    P.drive("TURN_TO_BIN", "turn in place to face the source bin, arms still in the reset pose",
+            base_q((START[0], START[1], 0.0)))
+    P.unfold("CARRY", "both scoops in front of the chest at the carry pitch, empty", q_carry,
+             rel_targets(rig, base_q((START[0], START[1], 0.0)), CARRY_AHEAD, CARRY_Z))
 
     # 2. to the bin, scoops above it. Near way: drive up with the scoops moving (or drive, then move them).
     #    Far way (a bin taller than the carry height): raise the scoops well before the bin, then drive in.
@@ -424,13 +573,13 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     n_dump = 8
     q_end, dumps = None, []
     for seed in (ss.seed_q("dump_max"), ss.seed_q("dump_40")):
-        q_end = rig.solve_arms(dock, dump_targets(1.0), seed, plane_ctx, mg=CHAIN_MARGIN)
+        q_end = rig.solve_arms(dock, dump_targets(1.0), seed, plane_ctx)
         if rig.report(q_end, dump_targets(1.0), plane_ctx)["refusal"] is None:
             break
     qk = q_end
     for k in range(n_dump - 1, -1, -1):          # walk back from the end of the dump to level
         tg = dump_targets(k / n_dump)
-        qk = rig.solve_arms(dock, tg, qk, plane_ctx, mg=CHAIN_MARGIN)
+        qk = rig.solve_arms(dock, tg, qk, plane_ctx)
         dumps.insert(0, (k, qk, tg))
     q_pre, tg_pre = dumps[0][1], dumps[0][2]
     lower = P.to_carry(q_pre, standoff, free)                   # OVER_HOPPER -> ... -> carry, at the standoff
