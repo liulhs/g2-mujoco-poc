@@ -151,12 +151,14 @@ def body_inertia(model, body: int) -> np.ndarray:
 def check_dig_exemption(g2_model, ik, tag: str) -> None:
     """The digging exemption, on a model with a lower bin (see DIG_Q). Builds the model twice: with the
     lower bin, and again as it was, so that build/g2_workcell.xml is left as the configuration says."""
-    height = g2_model.SOURCE_BIN["h"]
+    height, overhead = g2_model.SOURCE_BIN["h"], (g2_model.BAIL["on"], g2_model.JIB["on"])
     g2_model.SOURCE_BIN["h"] = DIG_BIN_HEIGHT_IN
+    g2_model.BAIL["on"] = g2_model.JIB["on"] = True       # so that a rule can try to name them
     try:
         chk = ik.Checker(g2_model.build_model())
     finally:
         g2_model.SOURCE_BIN["h"] = height
+        g2_model.BAIL["on"], g2_model.JIB["on"] = overhead
     m = chk.model
     gname = lambda g: m.geom(g).name                      # noqa: E731
     is_tool = lambda g: gname(g).startswith(ik.TOOL_GEOM)  # noqa: E731
@@ -198,13 +200,43 @@ def check_dig_exemption(g2_model, ik, tag: str) -> None:
                                                               if (int(a), int(b)) in changed),
           f"dig: the exemption changes the {len(floor)} scoop x bin_floor pairs and no other of the {len(env)} "
           "workcell pairs (this model has no product geoms)")
-    for label, rule in (("a wall", (f"{ik.TOOL_GEOM}r_", "bin_wall", 0.0)), ("every bin part", (f"{ik.TOOL_GEOM}r_", "bin_", None)),
-                        ("an arm link", ("arm_r_link5", "bin_floor", 0.0))):
-        try:
-            chk.clearance("env", 1.0, ik.Relax((rule,)))
-            check(False, f"dig: a rule naming {label} {rule} is refused")
-        except ValueError as e:
-            check(True, f"dig: a rule naming {label} raises ({str(e)[:70]}...)")
+    T = f"{ik.TOOL_GEOM}r_"
+    present = {gname(g) for g in chk.env_geoms}
+    refused = [("a bin wall", (T, "bin_wall", 0.0)), ("every bin part", (T, "bin_", 0.0)),
+               ("an arm link", ("arm_r_link5", "bin_floor", 0.0)), ("the forearm camera", (f"{ik.CAMERA_GEOM}r_", "bin_floor", 0.0)),
+               ("the hopper base", (T, "hopper_base", 0.0)), ("the hopper floor", (T, "hopper_floor", 0.0)),
+               ("the hopper pedestal", (T, "hopper_pedestal", 0.0)), ("a hopper wall", (T, "hopper_wall_0", 0.0)),
+               ("the bail", (T, g2_model.BAIL_GEOM_PREFIX, 0.0)), ("the jib", (T, g2_model.JIB_GEOM_PREFIX, 0.0)),
+               ("the bail, not checked", (T, g2_model.BAIL_GEOM_PREFIX, None)),
+               ("everything starting with h", (T, "h", 0.0)), ("everything starting with b", (T, "b", 0.0)),
+               ("an empty workcell name", (T, "", 0.0)),
+               ("the bin floor, not checked", (T, "bin_floor", None)), ("the bin floor at -10 mm", (T, "bin_floor", -0.01)),
+               ("the bin floor at nan", (T, "bin_floor", float("nan"))), ("the bin floor at a string", (T, "bin_floor", "0.0")),
+               ("product at -10 mm", (T, "product", -0.01))]
+    check(all(any(n.startswith(wc) for n in present) for _, (_, wc, _) in refused if wc not in ("", "product")),
+          f"dig: the model for the refusals has every part they name (bail and jib on, {len(present)} workcell geoms)")
+    for label, rule in refused:
+        for group in ("env", "self"):
+            try:
+                chk.clearance(group, 1.0, ik.Relax((rule,)))
+                check(False, f"dig: a rule naming {label} {rule} is refused (asked for the {group} pairs)")
+            except ValueError as e:
+                if group == "env":
+                    check(True, f"dig: a rule naming {label} raises ({str(e)[:90]}...)")
+    try:
+        ok_rules = ik.Relax(((T, "bin_floor", 0.0), (T, "product", None), (T, "product", 0.0), (T, "product_piece", 0.01)))
+        c = chk.clearance("env", 1.0, ok_rules)       # right scoop only: the left one is still held to 50 mm
+        check(gname(c.pair[0]).startswith(f"{ik.TOOL_GEOM}l_") and gname(c.pair[1]) == "bin_floor",
+              "dig: the allowed rules are accepted (right scoop: bin_floor at 0, product not checked, product at 0 "
+              "and at 10 mm)")
+    except ValueError as e:
+        check(False, f"dig: the allowed rules pass ({e})")
+    try:
+        ik.dig_relax(0.005, floor="hopper_floor")
+        chk.clearance("env", 1.0, ik.dig_relax(0.005, floor="hopper_floor"))
+        check(False, "dig: dig_relax with another floor geom is refused")
+    except ValueError:
+        check(True, "dig: dig_relax(floor=\"hopper_floor\") raises when used")
     # the scoop pushed toward a bin wall: refused with the exemption
     qw, c_wall = dict(q), chk.clearance(walls, 1.0, relax)
     for _ in range(200):

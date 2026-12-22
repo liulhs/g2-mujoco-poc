@@ -337,7 +337,10 @@ def bowl_frame(side: str, doc: dict | None = None) -> dict:
 
     R: columns x = along the flat floor toward the lip, y = across, z = floor normal (opening side);
     lip_centre (the TCP), floor_front (end of the flat floor, start of the bend), floor_centre and
-    floor_rear (rear end of the flat floor: the file gives the centre and the front end of the flat
+    floor_rear (NOMINAL rear end of the flat floor, 135.0 mm behind floor_front on Rev F2. The
+    printed floor is flat for 128.8 mm only: the corner radius to the back wall starts about 6 mm in
+    front of this point, which still lies in the floor plane. Use it for the floor's line and pitch,
+    not as the last point product can rest on. How it is found: the file gives the centre and the front end of the flat
     floor on its centre line; the rear end is the front end mirrored about the centre). Files without
     these points (Rev E: one straight floor) give None for them. The pitch of the flat floor in the
     world is asin of the z component of the x axis, positive with the lip up; ik.Checker.bowl() does it.
