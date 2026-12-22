@@ -465,7 +465,8 @@ def main() -> int:
                     assumed=dict(bin_height_in=g2_model.SOURCE_BIN["h"], frame_top_in=g2_model.FRAME_TOP_IN,
                                  frame_beam_depth_in=g2_model.FRAME_SLAB_IN, frame_posts="not modelled"),
                     # only present when the bail or the jib is switched on (HOPPER_BAIL, HOPPER_JIB)
-                    **({"hopper_overhead_in": g2_model.overhead_parts()} if g2_model.overhead_parts() else {})),
+                    **({"hopper_overhead_in": g2_model.overhead_parts()} if g2_model.overhead_parts() else {}),
+                    **({"bin_cutout_in": g2_model.bin_cutout()} if g2_model.bin_cutout() else {})),
         clearance_required_m=dict(env=ik.ENV_CLEARANCE, self=ik.SELF_CLEARANCE, hands=ik.HAND_CLEARANCE),
         chassis_pose_budget=dict(m=POSE_BUDGET_M, deg=POSE_BUDGET_DEG,
                                  note="station arm legs keep >= env clearance with the chassis this far off; "

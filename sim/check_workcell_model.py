@@ -1,4 +1,4 @@
-"""Check the hopper bail and jib options of g2_model.py (HOPPER_BAIL, HOPPER_JIB) and how ik.py sees them.
+"""Check the workcell options of g2_model.py (HOPPER_BAIL, HOPPER_JIB, BIN_CUTOUT_W_IN) and how ik.py sees them.
 
     .venv/bin/python check_workcell_model.py
 
@@ -9,12 +9,18 @@ It builds the workcell several times in one process (the options are plain dicts
 - the bail follows BAIL["dir_deg"] and both parts follow the rim height;
 - an arm posture that touches the bail, and one that touches the jib arm, are reported by
   ik.evaluate_multi as a workcell collision; the same postures are farther from the workcell without
-  the part.
+  the part;
+- bin cutout, in each wall: the wall pieces add up to the old wall minus the opening, rays pass through
+  the opening and nowhere else, an arm reaching through it is clear (and would be inside the solid
+  wall), an arm on the sill or on a side of the opening is refused, and a digging exemption cannot
+  name a piece.
 Renders go to out/workcell_check/. Prints "WORKCELL_MODEL_OK True" when everything holds.
 """
 from __future__ import annotations
 
 import copy
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -28,11 +34,14 @@ import ik
 ROOT = Path(__file__).resolve().parent
 IN = g2_model.IN
 FAILED: list[str] = []
-DEFAULTS = {name: copy.deepcopy(getattr(g2_model, name)) for name in ("BAIL", "JIB", "HOPPER")}
+DEFAULTS = {name: copy.deepcopy(getattr(g2_model, name)) for name in ("BAIL", "JIB", "HOPPER", "BIN_CUTOUT")}
 # workcell geoms of the model the tracked plan was made with
 BASE_GEOMS = (["floor", "hopper_base", "hopper_pedestal", "hopper_floor"] + [f"hopper_wall_{i}" for i in range(36)]
               + ["bin_floor", "bin_wall_w", "bin_wall_e", "bin_wall_s", "bin_wall_n"])
 HOP_DOCK = (89 * IN, 105.5 * IN, np.pi)       # plan_bimanual.HOP_DOCK: chassis centre and yaw at the hopper
+HOP_DOCK_X = (85 * IN, 95 * IN)               # how far the contact test may slide the chassis along x there
+BIN_STATION = (112 * IN, 60 * IN, 0.0)        # plan_bimanual.BIN_STATION: chassis at the bin, facing its w wall
+BIN_STATION_X = (104 * IN, 114 * IN)
 
 
 def check(ok: bool, text: str) -> None:
@@ -41,13 +50,17 @@ def check(ok: bool, text: str) -> None:
         FAILED.append(text)
 
 
-def build(bail: dict | None = None, jib: dict | None = None, rim: float | None = None):
-    """Build with the given changes to the default BAIL / JIB dicts and rim height (inches)."""
-    for name, change in (("BAIL", bail), ("JIB", jib), ("HOPPER", None if rim is None else dict(rim=rim))):
+def build(bail: dict | None = None, jib: dict | None = None, rim: float | None = None, cutout: dict | None = None):
+    """Build with the given changes to the default BAIL / JIB dicts and rim height (inches), and with
+    the bin cutout `cutout` (keys of g2_model.BIN_CUTOUT; None = no cutout)."""
+    for name, change in (("BAIL", bail), ("JIB", jib), ("HOPPER", None if rim is None else dict(rim=rim)),
+                         ("BIN_CUTOUT", cutout)):
         d = getattr(g2_model, name)
         d.clear()
         d.update(copy.deepcopy(DEFAULTS[name]))
-        if name != "HOPPER":
+        if name == "BIN_CUTOUT":
+            d["w"] = 0.0
+        elif name != "HOPPER":
             d["on"] = change is not None
         d.update(change or {})
     model = g2_model.build_model()
@@ -78,14 +91,14 @@ def ray(model, data, origin_in, direction, prefix: str) -> float:
     return best
 
 
-def render(model, data, tag: str) -> list[Path]:
+def render(model, data, tag: str, lookat_in=None, views: dict | None = None) -> list[Path]:
     import imageio.v3 as iio
 
     out = ROOT / "out" / "workcell_check"
     out.mkdir(parents=True, exist_ok=True)
     hp = g2_model.HOPPER
-    lookat = np.array([hp["cx"], hp["cy"], hp["rim"] + 4.0]) * IN
-    views = {"front": (90.0, -5.0), "side": (180.0, -5.0), "top": (90.0, -89.0), "iso": (50.0, -25.0)}
+    lookat = np.array([hp["cx"], hp["cy"], hp["rim"] + 4.0] if lookat_in is None else lookat_in) * IN
+    views = views or {"front": (90.0, -5.0), "side": (180.0, -5.0), "top": (90.0, -89.0), "iso": (50.0, -25.0)}
     paths = []
     with mujoco.Renderer(model, height=720, width=1280) as r:
         for name, (az, el) in views.items():
@@ -98,18 +111,23 @@ def render(model, data, tag: str) -> list[Path]:
     return paths
 
 
-def reach_into(chk: ik.Checker, point_m: np.ndarray, keep_off: list[int], site: str = "tcp_r") -> dict[str, float]:
-    """A posture with the right hand's TCP at a point: chassis at the hopper dock (free to slide along
-    y and a little along x), torso joints 1 to 3 and the right arm free, the rest at reset. Only the `keep_off` workcell
-    geoms (everything but the part under test) push the robot away."""
+def reach_into(chk: ik.Checker, point_m: np.ndarray, keep_off: list[int], site: str = "tcp_r",
+               dock=HOP_DOCK, dock_x=HOP_DOCK_X, rest_off: list[int] | None = None) -> dict[str, float]:
+    """A posture with the right hand's TCP at a point: chassis at `dock` (the hopper dock by default; free
+    to slide along y and, within dock_x, along x), torso joints 1 to 3 and the right arm free, the rest at
+    reset. Only the `keep_off` workcell geoms (everything but the part under test) push the robot away;
+    `rest_off` (the part under test, where the robot could otherwise stand in it) pushes away everything
+    but the right arm and hand."""
     joints = ["base_x", "base_y"] + ik.BODY[:3] + ik.ARM_R
     q = {n: 0.0 for n in chk.qadr}
     q.update(ik.RESET_POSE)
-    q.update(dict(zip(ik.BASE, HOP_DOCK)))
+    q.update(dict(zip(ik.BASE, dock)))
     lo, hi = ik.bounds(chk.model, joints[2:])
-    lo, hi = np.r_[85 * IN, HOP_DOCK[1] - 0.4, lo], np.r_[95 * IN, HOP_DOCK[1] + 0.4, hi]
+    lo, hi = np.r_[dock_x[0], dock[1] - 0.4, lo], np.r_[dock_x[1], dock[1] + 0.4, hi]
     x0 = np.clip([q[n] for n in joints], lo + 1e-4, hi - 1e-4)
     others = [(a, b) for a in chk.robot_geoms for b in keep_off]
+    right = lambda g: chk.model.body(chk.model.geom_bodyid[g]).name.startswith(("arm_r", "gripper_r"))  # noqa: E731
+    others += [(a, b) for a in chk.robot_geoms if not right(a) and chk.hand_side(a) != "R" for b in rest_off or []]
     want = ik.ENV_CLEARANCE + 0.02
 
     def residual(x: np.ndarray) -> np.ndarray:
@@ -122,11 +140,12 @@ def reach_into(chk: ik.Checker, point_m: np.ndarray, keep_off: list[int], site: 
 
 
 def contact_case(label: str, prefix: str, point_in: np.ndarray, with_part: dict, without_part: dict,
-                 hit_prefix: str | None = None) -> None:
+                 hit_prefix: str | None = None, rest_off: bool = False, **dock) -> None:
     """An arm reaching into a part must be refused by the checker, and only because the part is there."""
     model, chk = build(**with_part)
     part = part_geoms(model, prefix)
-    q = reach_into(chk, np.asarray(point_in, float) * IN, [g for g in chk.env_geoms if g not in part])
+    q = reach_into(chk, np.asarray(point_in, float) * IN, [g for g in chk.env_geoms if g not in part],
+                   rest_off=part if rest_off else None, **dock)
     hit = part_geoms(model, hit_prefix or prefix)
     rep = ik.evaluate_multi(chk, q)
     arm = [g for g in chk.robot_geoms
@@ -140,6 +159,158 @@ def contact_case(label: str, prefix: str, point_in: np.ndarray, with_part: dict,
           f"{label}: right arm reaching into it ({names}, {d_part * 1e3:.1f} mm) is reported as a workcell "
           f"collision (env clearance {rep.env_clear * 1e3:.1f} mm, ok() False); without the part the same "
           f"posture keeps {rep0.env_clear * 1e3:.1f} mm to the workcell")
+
+
+def wall_boxes(model, side: str) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    """(name, centre, half sizes) in inches of the built geoms of one bin wall."""
+    return [(model.geom(g).name, model.geom_pos[g] / IN, model.geom_size[g] / IN)
+            for g in part_geoms(model, f"{g2_model.BIN_WALL_GEOM_PREFIX}{side}")]
+
+
+def check_bin_cutout() -> None:
+    sb = g2_model.SOURCE_BIN
+    model0, chk0 = build()
+    solid = {side: wall_boxes(model0, side) for side in g2_model.BIN_WALLS}
+    mid = np.array([sb["x0"] + sb["w"] / 2, sb["y0"] + sb["d"] / 2])
+    want = {"w": ([sb["x0"] + sb["wall"] / 2, mid[1]], [sb["wall"] / 2, sb["d"] / 2]),
+            "e": ([sb["x0"] + sb["w"] - sb["wall"] / 2, mid[1]], [sb["wall"] / 2, sb["d"] / 2]),
+            "s": ([mid[0], sb["y0"] + sb["wall"] / 2], [sb["w"] / 2, sb["wall"] / 2]),
+            "n": ([mid[0], sb["y0"] + sb["d"] - sb["wall"] / 2], [sb["w"] / 2, sb["wall"] / 2])}
+    check(not g2_model.bin_cutout() and all(
+        len(solid[k]) == 1 and solid[k][0][0] == f"bin_wall_{k}"
+        and np.allclose(solid[k][0][1], [*want[k][0], sb["h"] / 2], atol=1e-9)
+        and np.allclose(solid[k][0][2], [*want[k][1], sb["h"] / 2], atol=1e-9) for k in want),
+        f"cutout off (the default): each bin wall is one box, floor to the {sb['h']:g} in rim, {sb['wall']} in thick, "
+        "where the tracked plan's model has it")
+    n_env0 = len(chk0.env_geoms)
+
+    cases = [dict(side="w", w=24.0, sill=16.0, x=0.0), dict(side="w", w=36.0, sill=24.0, x=-4.0),
+             dict(side="e", w=24.0, sill=16.0, x=6.0), dict(side="s", w=24.0, sill=0.0, x=-12.0),
+             dict(side="n", w=48.0, sill=20.0, x=0.0)]
+    for cut in cases:
+        model, chk = build(cutout=cut)
+        d, side, h = chk.data, cut["side"], sb["h"]
+        P = f"{g2_model.BIN_WALL_GEOM_PREFIX}{side}"
+        tag = f"cutout {cut['w']:g} in wide, sill {cut['sill']:g} in, wall {side}, offset {cut['x']:g} in"
+        pieces = wall_boxes(model, side)
+        names = [n for n, _, _ in pieces]
+        length = sb["d"] if side in ("w", "e") else sb["w"]
+        lo, hi = cut["x"] - cut["w"] / 2, cut["x"] + cut["w"] / 2
+        expect = [f"{P}_sill"] * (cut["sill"] > 0) + [f"{P}_a"] * (lo > -length / 2) + [f"{P}_b"] * (hi < length / 2)
+        others = [wall_boxes(model, k) for k in g2_model.BIN_WALLS if k != side]
+        same = all(len(o) == 1 and o[0][0] == solid[k][0][0] and np.allclose(o[0][1], solid[k][0][1], rtol=0, atol=1e-9)
+                   and np.allclose(o[0][2], solid[k][0][2], rtol=0, atol=1e-9)
+                   for o, k in zip(others, [k for k in g2_model.BIN_WALLS if k != side]))
+        world = world_geom_names(model)
+        check(names == expect and all("wall" in n for n in names) and same
+              and [n for n in world if n not in names] == [n for n in BASE_GEOMS if n != P]
+              and g2_model.bin_cutout() == cut,
+              f"{tag}: the wall is {', '.join(n.removeprefix(P + '_') for n in names)}, every name has \"wall\" in it; "
+              "the other walls and the rest of the workcell are as without it")
+        # the pieces add up to the old wall minus the opening
+        (_, c0, h0), = solid[side]
+        vol = sum(float(np.prod(2 * hs)) for _, _, hs in pieces)
+        opening = cut["w"] * sb["wall"] * (h - cut["sill"])
+        inside = all(np.all(c - hs >= c0 - h0 - 1e-9) and np.all(c + hs <= c0 + h0 + 1e-9) for _, c, hs in pieces)
+        apart = all(np.any(np.abs(pieces[i][1] - pieces[j][1]) >= pieces[i][2] + pieces[j][2] - 1e-9)
+                    for i in range(len(pieces)) for j in range(i + 1, len(pieces)))
+        check(abs(vol - (float(np.prod(2 * h0)) - opening)) < 1e-6 and inside and apart,
+              f"{tag}: {len(pieces)} pieces inside the old wall's box, not overlapping, volume {vol:.1f} in3 = old wall "
+              f"{float(np.prod(2 * h0)):.1f} - opening {opening:.1f}")
+        # rays across the wall, from 10 in outside toward the inside
+        along = 1 if side in ("w", "e") else 0
+        inward = np.zeros(3)
+        inward[1 - along] = 1.0 if side in ("w", "s") else -1.0
+        outer = c0[1 - along] - inward[1 - along] * sb["wall"] / 2        # outside face of the wall
+
+        def across(a: float, z: float) -> float:
+            o = np.zeros(3)
+            o[along], o[1 - along], o[2] = mid[along] + a, outer - 10 * inward[1 - along], z
+            return ray(model, d, o, inward, g2_model.BIN_WALL_GEOM_PREFIX)
+
+        span = (sb["w"] if along == 1 else sb["d"]) - sb["wall"]       # outside face to the opposite wall's inside face
+        e, zc = 0.05, (cut["sill"] + h) / 2
+        # (an edge of the opening at the wall's end is inside the next wall: no ray there)
+        free = [across(cut["x"], zc), across(cut["x"], cut["sill"] + e), across(cut["x"], h - e)] \
+            + ([across(lo + e, zc)] if lo > -length / 2 else []) + ([across(hi - e, zc)] if hi < length / 2 else [])
+        hit = ([across(cut["x"], cut["sill"] - e)] if cut["sill"] > 0 else []) \
+            + ([across(lo - e, zc)] if lo > -length / 2 else []) + ([across(hi + e, zc)] if hi < length / 2 else [])
+        top = np.zeros(3)
+        top[along], top[1 - along], top[2] = mid[along] + cut["x"], c0[1 - along], h + 10
+        down = ray(model, d, top, [0, 0, -1], P)
+        sill_seen = h + 10 - down if np.isfinite(down) else 0.0
+        check(all(abs(f - (10 + span)) < 1e-6 for f in free) and all(abs(x - 10) < 1e-6 for x in hit)
+              and abs(sill_seen - cut["sill"]) < 1e-6,
+              f"{tag}: rays through the middle and just inside each edge of the opening meet nothing until the "
+              f"opposite wall ({free[0]:.2f} in); just outside the sides and under the sill they stop at this wall "
+              f"({len(hit)} rays); from above, the sill top is at {sill_seen:.2f} in")
+        geoms = part_geoms(model, P)
+        pairs = set(chk.env_pairs())
+        check(set(geoms) <= set(chk.env_geoms) and len(chk.env_geoms) == n_env0 - 1 + len(geoms)
+              and all((a, g) in pairs and chk.required[(a, g)] == ik.ENV_CLEARANCE for a in chk.robot_geoms for g in geoms)
+              and all(model.geom_contype[g] == 2 and model.geom_conaffinity[g] == 1 for g in geoms),
+              f"{tag}: the pieces are workcell geoms of ik.Checker, paired with each robot geom at "
+              f"{ik.ENV_CLEARANCE * 1e3:.0f} mm, and collide in the physics replay")
+
+    # an arm through the opening, on the sill and on a side: w wall, opening centred on the bin station
+    cut = dict(side="w", w=24.0, sill=16.0, x=BIN_STATION[1] / IN - mid[1])
+    dock = dict(dock=BIN_STATION, dock_x=BIN_STATION_X)
+    model, chk = build(cutout=cut)
+    P = f"{g2_model.BIN_WALL_GEOM_PREFIX}w"
+    face_x, yc = sb["x0"] + sb["wall"] / 2, mid[1] + cut["x"]
+    through = np.array([face_x, yc, cut["sill"] + 9.0])
+    q = reach_into(chk, through * IN, chk.env_geoms, **dock)
+    rep = ik.evaluate_multi(chk, q)
+    right_arm = lambda c: [g for g in c.robot_geoms  # noqa: E731
+                           if c.model.body(c.model.geom_bodyid[g]).name.startswith(("arm_r", "gripper_r"))]
+    c_wall = chk.clearance([(a, b) for a in right_arm(chk) for b in part_geoms(model, P)], 1.0)
+    err = float(np.linalg.norm(chk.tcp("tcp_r")[0] - through * IN))
+    rep0 = ik.evaluate_multi(chk0, q)
+    d0 = chk0.clearance([(a, b) for a in right_arm(chk0) for b in part_geoms(model0, P)], 1.0)
+    check(err < 0.01 and c_wall.ok() and rep.env_clear >= ik.ENV_CLEARANCE and d0.distance < 0.0 and not rep0.ok(),
+          f"through the opening: right hand in the wall plane, {through[2] - cut['sill']:.0f} in above the sill (off "
+          f"{err * 1e3:.1f} mm): arm {c_wall.distance * 1e3:.1f} mm from the wall pieces ({chk.pair_names(c_wall.pair)}), "
+          f"workcell clearance {rep.env_clear * 1e3:.1f} mm, allowed; in the solid wall the same posture is "
+          f"{d0.distance * 1e3:.1f} mm, refused")
+    chk.set_q(q)
+    mujoco.mj_forward(model, chk.data)
+    look = [sb["x0"], yc, sb["h"] - 4]
+    for p in render(model, chk.data, "bin_cutout_w24_sill16", look,
+                    {"front": (0.0, -10.0), "side": (90.0, -5.0), "top": (0.0, -89.0), "iso": (-50.0, -25.0)}):
+        print(f"  render: {p}")
+    contact_case("cutout sill (without: sill 8 in lower)", P, [face_x, yc, cut["sill"] - 0.5], dict(cutout=cut),
+                 dict(cutout={**cut, "sill": cut["sill"] - 8.0}), hit_prefix=f"{P}_sill", rest_off=True, **dock)
+    contact_case("cutout side (without: opening 16 in wider)", P, [face_x, yc - cut["w"] / 2 - 0.5, cut["sill"] + 9.0],
+                 dict(cutout=cut), dict(cutout={**cut, "w": cut["w"] + 16.0}), hit_prefix=f"{P}_a", rest_off=True, **dock)
+
+    # a digging exemption cannot name a piece (needs a scoop model: its own process)
+    proxy = g2_model.cad_dir() / "broccoli_scoop" / "revf2" / "out" / "proxy" / "A_m10" / "collision_proxy.json"
+    if not proxy.exists():
+        print("  (no Rev F2 scoop files: the digging exemption is not tried against the pieces)")
+        return
+    code = (
+        "import g2_model, ik\n"
+        "chk = ik.Checker(g2_model.build_model())\n"
+        "m = chk.model\n"
+        "names = [m.geom(g).name for g in chk.env_geoms if m.geom(g).name.startswith('bin_wall_w')]\n"
+        "assert names == ['bin_wall_w_sill', 'bin_wall_w_a', 'bin_wall_w_b'], names\n"
+        "for n in names + ['bin_']:\n"
+        "    for value in (0.0, None):\n"
+        "        try:\n"
+        "            chk.clearance('env', 1.0, ik.Relax((('tool_r_', n, value),)))\n"
+        "        except ValueError:\n"
+        "            continue\n"
+        "        raise SystemExit('rule naming ' + n + ' was accepted')\n"
+        "pa, lim, _ = chk._group('env', ik.dig_relax(0.005))\n"
+        "low = {m.geom(int(b)).name for (a, b), v in zip(pa, lim) if v != ik.ENV_CLEARANCE}\n"
+        "assert low == {'bin_floor'} and len(pa) == len(chk.env_pairs()), low\n"
+        "print('CUTOUT_RELAX_OK')\n")
+    env = {**os.environ, "G2_TOOL": "revf2_a", "G2_CAMERA": "forearm", "BIN_CUTOUT_W_IN": "24", "BIN_CUTOUT_SILL_IN": "16"}
+    run = subprocess.run([sys.executable, "-c", code], env=env, cwd=ROOT, capture_output=True, text=True)
+    check("CUTOUT_RELAX_OK" in run.stdout,
+          "with Rev F2 scoops (G2_TOOL=revf2_a, cutout 24 in, sill 16 in): a Relax rule naming bin_wall_w_sill, _a, "
+          "_b or the whole bin raises, and dig_relax lowers only the scoop x bin_floor pairs"
+          + ("" if "CUTOUT_RELAX_OK" in run.stdout else f" [{(run.stderr or run.stdout).strip()[-200:]}]"))
 
 
 def main() -> int:
@@ -273,6 +444,9 @@ def main() -> int:
         contact_case(f"jib arm, post {corner.replace('_', ' ')}", g2_model.JIB_GEOM_PREFIX,
                      joint + 0.3 * (tip - joint), dict(jib=dict(corner=corner)), {},
                      hit_prefix=f"{g2_model.JIB_GEOM_PREFIX}arm")
+
+    print("  -- bin cutout")
+    check_bin_cutout()
 
     build()                                                   # leave build/g2_workcell.xml at the defaults
     ok = not FAILED
