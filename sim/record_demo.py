@@ -219,16 +219,17 @@ def tag(draw, xy, text, font, placed: list, colour=(255, 255, 255, 255), dot=(25
 
 
 # ---------- top-down mini map (layout inches) ------------------------------------
-MAP_X0, MAP_Y0, MAP_S = W - 40 - 192 * 2.0, 40, 2.0  # 2 px per inch -> 384 x 320
+ROOM_W, ROOM_D = g2_model.ROOM["w"], g2_model.ROOM["d"]
+MAP_X0, MAP_Y0, MAP_S = W - 40 - ROOM_W * 2.0, 40, 2.0  # 2 px per inch -> 384 x 320 for the default room
 
 
 def m2px(x_in: float, y_in: float) -> tuple[float, float]:
-    return MAP_X0 + x_in * MAP_S, MAP_Y0 + (160 - y_in) * MAP_S
+    return MAP_X0 + x_in * MAP_S, MAP_Y0 + (ROOM_D - y_in) * MAP_S
 
 
 def draw_minimap(draw, fonts: Fonts, base_xy_yaw, tcp_trail_in, tcp_in) -> None:
-    x0, y0 = m2px(0, 160)
-    x1, y1 = m2px(192, 0)
+    x0, y0 = m2px(0, ROOM_D)
+    x1, y1 = m2px(ROOM_W, 0)
     panel(draw, [x0 - 14, y0 - 44, x1 + 14, y1 + 40])
     draw.text((x0, y0 - 38), tr("俯视图 Top view (in)", "Top view (in)"), font=fonts.small, fill=(255, 255, 255, 230))
     draw.rectangle([x0, y0, x1, y1], outline=(200, 200, 200, 200), width=2)

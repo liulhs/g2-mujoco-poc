@@ -62,6 +62,26 @@ The plan above assumes nothing overhead. `sim/g2_model.py` can add the two parts
 
 With the defaults the lifting eye tops out at 63 in and the jib arm at about 71 in above the floor. A plan made with either part on records the parameters under `layout.hopper_overhead_in`. `check_workcell_model.py` measures the built parts against the parameters and shows that an arm touching the bail or the jib is refused. A plan made with the bin cutout on records it under `layout.bin_cutout_in`; the check shows that an arm through the opening is allowed and one on the sill or on a side of it is refused. Every piece of a wall keeps `wall` in its geom name, so a digging exemption cannot name it.
 
+## Bin footprint, a carton as the destination, room size (model options)
+
+All off by default: with no variable set the model and the plan are unchanged. The numbers in the table are placeholders, not measurements.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `BIN_W_IN`, `BIN_D_IN` | 48, 48 | footprint of the source bin along x and along y. The wall facing the bin station (`w`, outside face at x = 132) and the bin's middle in y (64) stay where they are; the cutout follows the new walls |
+| `DEST=box` | `hopper` | an open rectangular carton on a plain platform stands in place of the hopper. `HOPPER_BAIL`, `HOPPER_JIB` or `FRAME_SLAB_IN` together with it is an error |
+| `DEST_BOX_W_IN`, `DEST_BOX_D_IN` | 20, 26 | outside size of the carton along x and along y; walls and bottom are 0.25 in (swap the two to turn it 90°) |
+| `DEST_BOX_RIM_IN`, `DEST_BOX_DEPTH_IN` | 50, 12 | rim above the room floor, and the carton's outside height: the platform top is at rim − depth |
+| `DEST_BOX_X_IN`, `DEST_BOX_Y_IN` | 50, 105.5 | centre of the carton (default: where the drum centre is) |
+| `DEST_PLATFORM_W_IN`, `DEST_PLATFORM_D_IN` | 40, 35 | size of the platform, a solid block from the room floor, centred under the carton |
+| `ROOM_W_IN`, `ROOM_D_IN` | 192, 160 | inside size of the room along x and along y. The room has no walls in the model: this places the floor and the map in the video, and a bin or destination that does not stand inside the room is an error |
+
+```bash
+DEST=box DEST_BOX_W_IN=23 DEST_BOX_D_IN=28 DEST_BOX_RIM_IN=46 BIN_W_IN=42 BIN_HEIGHT_IN=36 .venv/bin/python -c "import g2_model; g2_model.build_model(); print(g2_model.dest_opening())"
+```
+
+The carton is the geoms `dest_platform`, `dest_box_floor` and `dest_box_wall_w` / `_e` / `_s` / `_n`; `sim/ik.py` checks every robot part against them at the 5 cm workcell clearance, and a digging exemption cannot name them. For a planner, `g2_model.dest_opening()` describes the opening to dump into with the same keys for the hopper and the carton (inches, room frame): `kind`, `shape` (`round` or `rect`), `centre`, `size` (clear inside size along x and y), `outer`, `rim`, `depth` (rim down to the inside bottom) and `wall`. `g2_model.layout_options()` lists what is not at its default (`room_in`, `bin_footprint_in`, `destination_in`, `hopper_rim_in`), and a plan records it in its `layout` block. The Omnipicker plan's waypoints are written for the hopper and the default bin: these options are for the scoop planner. `check_workcell_model.py` measures each option on the built model by ray and shows that an arm in a carton wall, or in a bin wall that moved, is refused.
+
 ## Run
 
 ```bash
@@ -73,7 +93,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python record_demo.py            # 1080p60 video
 DEMO_LANG=en .venv/bin/python record_demo.py   # same video, English-only overlay
 .venv/bin/python -m pytest -q gdk          # GDK runner tests (fake robot)
-.venv/bin/python check_workcell_model.py   # hopper bail and jib options; prints WORKCELL_MODEL_OK True
+.venv/bin/python check_workcell_model.py   # workcell options (bail, jib, cutout, bin footprint, carton, room); prints WORKCELL_MODEL_OK True
 ```
 
 ## Scoop tool instead of the Omnipicker (model only, no plan yet)

@@ -1,4 +1,5 @@
-"""Check the workcell options of g2_model.py (HOPPER_BAIL, HOPPER_JIB, BIN_CUTOUT_W_IN) and how ik.py sees them.
+"""Check the workcell options of g2_model.py (HOPPER_BAIL, HOPPER_JIB, BIN_CUTOUT_W_IN, BIN_W_IN / BIN_D_IN,
+DEST=box, ROOM_W_IN / ROOM_D_IN) and how ik.py sees them.
 
     .venv/bin/python check_workcell_model.py
 
@@ -13,12 +14,21 @@ It builds the workcell several times in one process (the options are plain dicts
 - bin cutout, in each wall: the wall pieces add up to the old wall minus the opening, rays pass through
   the opening and nowhere else, an arm reaching through it is clear (and would be inside the solid
   wall), an arm on the sill or on a side of the opening is refused, and a digging exemption cannot
-  name a piece.
+  name a piece;
+- bin footprint: the walls measured by ray are where bin_footprint() puts them (the wall facing the bin
+  station and the middle in y do not move), the cutout follows the new walls, and an arm in a wall that
+  moved is refused;
+- DEST=box: the carton and its platform replace the hopper, measured by ray they are the parameters and
+  what dest_opening() says, an arm in a carton wall is refused, and the bail, the jib or the slab with it
+  raise; dest_opening() for the hopper agrees with the built drum;
+- the room size moves the floor, and a bin or destination outside the room raises;
+- layout_options() is empty at the defaults and lists each of these, also when set by environment variable.
 Renders go to out/workcell_check/. Prints "WORKCELL_MODEL_OK True" when everything holds.
 """
 from __future__ import annotations
 
 import copy
+import json
 import os
 import subprocess
 import sys
@@ -34,7 +44,9 @@ import ik
 ROOT = Path(__file__).resolve().parent
 IN = g2_model.IN
 FAILED: list[str] = []
-DEFAULTS = {name: copy.deepcopy(getattr(g2_model, name)) for name in ("BAIL", "JIB", "HOPPER", "BIN_CUTOUT")}
+DEFAULTS = {name: copy.deepcopy(getattr(g2_model, name)) for name in ("BAIL", "JIB", "HOPPER", "BIN_CUTOUT", "DEST_BOX")}
+DEFAULTS["SOURCE_BIN"] = {**g2_model.SOURCE_BIN, **g2_model.bin_footprint(*g2_model.BIN_FOOTPRINT_DEFAULT)}
+DEFAULTS["ROOM"] = dict(g2_model.ROOM_DEFAULT)
 # workcell geoms of the model the tracked plan was made with
 BASE_GEOMS = (["floor", "hopper_base", "hopper_pedestal", "hopper_floor"] + [f"hopper_wall_{i}" for i in range(36)]
               + ["bin_floor", "bin_wall_w", "bin_wall_e", "bin_wall_s", "bin_wall_n"])
@@ -42,6 +54,7 @@ HOP_DOCK = (89 * IN, 105.5 * IN, np.pi)       # plan_bimanual.HOP_DOCK: chassis 
 HOP_DOCK_X = (85 * IN, 95 * IN)               # how far the contact test may slide the chassis along x there
 BIN_STATION = (112 * IN, 60 * IN, 0.0)        # plan_bimanual.BIN_STATION: chassis at the bin, facing its w wall
 BIN_STATION_X = (104 * IN, 114 * IN)
+OPENING_KEYS = sorted(["kind", "shape", "centre", "size", "outer", "rim", "depth", "wall"])   # of dest_opening()
 
 
 def check(ok: bool, text: str) -> None:
@@ -50,17 +63,20 @@ def check(ok: bool, text: str) -> None:
         FAILED.append(text)
 
 
-def build(bail: dict | None = None, jib: dict | None = None, rim: float | None = None, cutout: dict | None = None):
-    """Build with the given changes to the default BAIL / JIB dicts and rim height (inches), and with
-    the bin cutout `cutout` (keys of g2_model.BIN_CUTOUT; None = no cutout)."""
+def build(bail: dict | None = None, jib: dict | None = None, rim: float | None = None, cutout: dict | None = None,
+          bin_size: tuple[float, float] | None = None, box: dict | None = None, room: dict | None = None):
+    """Build with the given changes to the default BAIL / JIB dicts and rim height (inches), with the bin
+    cutout `cutout` (keys of g2_model.BIN_CUTOUT; None = no cutout), a bin footprint `bin_size` (x, y),
+    the carton `box` as the destination (keys of g2_model.DEST_BOX; None = the hopper) and changes to ROOM."""
     for name, change in (("BAIL", bail), ("JIB", jib), ("HOPPER", None if rim is None else dict(rim=rim)),
-                         ("BIN_CUTOUT", cutout)):
+                         ("BIN_CUTOUT", cutout), ("DEST_BOX", box), ("ROOM", room),
+                         ("SOURCE_BIN", None if bin_size is None else g2_model.bin_footprint(*bin_size))):
         d = getattr(g2_model, name)
         d.clear()
         d.update(copy.deepcopy(DEFAULTS[name]))
         if name == "BIN_CUTOUT":
             d["w"] = 0.0
-        elif name != "HOPPER":
+        elif name in ("BAIL", "JIB", "DEST_BOX"):
             d["on"] = change is not None
         d.update(change or {})
     model = g2_model.build_model()
@@ -167,28 +183,31 @@ def wall_boxes(model, side: str) -> list[tuple[str, np.ndarray, np.ndarray]]:
             for g in part_geoms(model, f"{g2_model.BIN_WALL_GEOM_PREFIX}{side}")]
 
 
-def check_bin_cutout() -> None:
+def check_bin_cutout(bin_size: tuple[float, float] | None = None) -> None:
+    """The cutout in each wall; with `bin_size` for a bin of that footprint (wall pieces and rays only)."""
     sb = g2_model.SOURCE_BIN
-    model0, chk0 = build()
+    model0, chk0 = build(bin_size=bin_size)
     solid = {side: wall_boxes(model0, side) for side in g2_model.BIN_WALLS}
     mid = np.array([sb["x0"] + sb["w"] / 2, sb["y0"] + sb["d"] / 2])
     want = {"w": ([sb["x0"] + sb["wall"] / 2, mid[1]], [sb["wall"] / 2, sb["d"] / 2]),
             "e": ([sb["x0"] + sb["w"] - sb["wall"] / 2, mid[1]], [sb["wall"] / 2, sb["d"] / 2]),
             "s": ([mid[0], sb["y0"] + sb["wall"] / 2], [sb["w"] / 2, sb["wall"] / 2]),
             "n": ([mid[0], sb["y0"] + sb["d"] - sb["wall"] / 2], [sb["w"] / 2, sb["wall"] / 2])}
-    check(not g2_model.bin_cutout() and all(
+    at_default = bin_size is not None or (sb["x0"], sb["y0"], sb["w"], sb["d"]) == (132, 40, 48, 48)
+    check(at_default and not g2_model.bin_cutout() and all(
         len(solid[k]) == 1 and solid[k][0][0] == f"bin_wall_{k}"
         and np.allclose(solid[k][0][1], [*want[k][0], sb["h"] / 2], atol=1e-9)
         and np.allclose(solid[k][0][2], [*want[k][1], sb["h"] / 2], atol=1e-9) for k in want),
         f"cutout off (the default): each bin wall is one box, floor to the {sb['h']:g} in rim, {sb['wall']} in thick, "
-        "where the tracked plan's model has it")
+        + ("where the tracked plan's model has it (bin 48 x 48 in at x 132, y 40)" if bin_size is None
+           else f"round the {sb['w']:g} x {sb['d']:g} in bin"))
     n_env0 = len(chk0.env_geoms)
 
-    cases = [dict(side="w", w=24.0, sill=16.0, x=0.0), dict(side="w", w=36.0, sill=24.0, x=-4.0),
-             dict(side="e", w=24.0, sill=16.0, x=6.0), dict(side="s", w=24.0, sill=0.0, x=-12.0),
-             dict(side="n", w=48.0, sill=20.0, x=0.0)]
+    cases = [dict(side="w", w=24.0, sill=16.0, x=0.0), dict(side="w", w=sb["d"] * 0.75, sill=24.0, x=-sb["d"] / 12),
+             dict(side="e", w=24.0, sill=16.0, x=6.0), dict(side="s", w=sb["w"] / 2, sill=0.0, x=-sb["w"] / 4),
+             dict(side="n", w=float(sb["w"]), sill=20.0, x=0.0)]      # s: up to the wall's end; n: the whole wall
     for cut in cases:
-        model, chk = build(cutout=cut)
+        model, chk = build(cutout=cut, bin_size=bin_size)
         d, side, h = chk.data, cut["side"], sb["h"]
         P = f"{g2_model.BIN_WALL_GEOM_PREFIX}{side}"
         tag = f"cutout {cut['w']:g} in wide, sill {cut['sill']:g} in, wall {side}, offset {cut['x']:g} in"
@@ -252,6 +271,12 @@ def check_bin_cutout() -> None:
               f"{tag}: the pieces are workcell geoms of ik.Checker, paired with each robot geom at "
               f"{ik.ENV_CLEARANCE * 1e3:.0f} mm, and collide in the physics replay")
 
+    too_wide = dict(side="w", w=sb["d"] + 0.5, sill=16.0, x=0.0)
+    check(raises(lambda: build(cutout=too_wide, bin_size=bin_size)),
+          f"a cutout {too_wide['w']:g} in wide in the {sb['d']:g} in w wall raises")
+    if bin_size is not None:
+        return
+
     # an arm through the opening, on the sill and on a side: w wall, opening centred on the bin station
     cut = dict(side="w", w=24.0, sill=16.0, x=BIN_STATION[1] / IN - mid[1])
     dock = dict(dock=BIN_STATION, dock_x=BIN_STATION_X)
@@ -313,6 +338,170 @@ def check_bin_cutout() -> None:
           + ("" if "CUTOUT_RELAX_OK" in run.stdout else f" [{(run.stderr or run.stdout).strip()[-200:]}]"))
 
 
+def raises(fn) -> bool:
+    try:
+        fn()
+    except ValueError:
+        return True
+    return False
+
+
+def faces(model, data, centre_in, z: float, prefix: str, reach: float = 60.0) -> tuple[list[float], list[float]]:
+    """By ray at height z (inches), along -x, +x, -y, +y from a centre: the distance to the first face
+    of the `prefix` geoms seen from the centre (inside faces), and the distance from the centre of the
+    first face seen from `reach` away looking back at it (outside faces)."""
+    c = np.array([centre_in[0], centre_in[1], z], float)
+    dirs = [np.array(v, float) for v in ([-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0])]
+    return ([ray(model, data, c, v, prefix) for v in dirs],
+            [reach - ray(model, data, c + reach * v, -v, prefix) for v in dirs])
+
+
+def check_bin_footprint() -> None:
+    fx, my = g2_model.BIN_FACE_X_IN, g2_model.BIN_MID_Y_IN
+    for w, dd in ((38.0, 44.0), (54.0, 40.0)):
+        model, chk = build(bin_size=(w, dd))
+        sb, d = g2_model.SOURCE_BIN, chk.data
+        h, t = sb["h"], sb["wall"]
+        mid = np.array([fx + w / 2, my])
+        inside, outside = faces(model, d, mid, h / 2, g2_model.BIN_WALL_GEOM_PREFIX)
+        west = 30 - ray(model, d, [fx - 30, my, h / 2], [1, 0, 0], g2_model.BIN_WALL_GEOM_PREFIX)
+        corner = [h + 5 - ray(model, d, [fx + w - sx, my + sy * (dd / 2 - 0.25), h + 5], [0, 0, -1], "bin_")
+                  for sx, sy in ((0.25, 1), (0.25, -1), (-0.25, 1), (-0.25, -1))]
+        bottom = h - ray(model, d, [mid[0], mid[1], h], [0, 0, -1], "bin_")
+        check(np.allclose(inside, [w / 2 - t, w / 2 - t, dd / 2 - t, dd / 2 - t], atol=1e-6)
+              and np.allclose(outside, [w / 2, w / 2, dd / 2, dd / 2], atol=1e-6) and abs(west) < 1e-6
+              and np.allclose(corner[:2], h, atol=1e-6) and all(np.isinf(c) or c < -1e6 for c in corner[2:])
+              and abs(bottom - t) < 1e-6 and world_geom_names(model) == BASE_GEOMS,
+              f"bin {w:g} x {dd:g} in: by ray the w wall's outside face is still at x {fx + west:g}, the e wall's at "
+              f"x {mid[0] + outside[1]:g}, the s and n walls' at y {mid[1] - outside[2]:g} and {mid[1] + outside[3]:g} "
+              f"(middle {my:g}); inside it is {inside[0] + inside[1]:g} x {inside[2] + inside[3]:g} in; the rim is "
+              f"{corner[0]:g} in high to the far corners and nothing stands beyond them; same geom names")
+        want = dict(x0=fx, y0=my - dd / 2, w=w, d=dd)
+        check(g2_model.layout_options() == {"bin_footprint_in": want},
+              f"bin {w:g} x {dd:g} in: layout_options() = {g2_model.layout_options()}")
+        print(f"  -- bin cutout in the {w:g} x {dd:g} in bin")
+        check_bin_cutout((w, dd))
+    model, chk = build(bin_size=(42.0, 46.0), cutout=dict(side="w", w=20.0, sill=18.0, x=-4.0))
+    sb = g2_model.SOURCE_BIN
+    for p in render(model, chk.data, "bin_42x46", [sb["x0"] + sb["w"] / 2, my, sb["h"] / 2],
+                    {"front": (0.0, -10.0), "top": (90.0, -89.0), "iso": (-50.0, -30.0)}):
+        print(f"  render: {p}")
+    # the s wall of a bin 30 in along y stands where the inside of the default bin is
+    dd = 30.0
+    contact_case(f"s wall of a bin {dd:g} in along y (without: the default bin)", f"{g2_model.BIN_WALL_GEOM_PREFIX}s",
+                 [fx + 9.0, my - dd / 2 + 0.25, DEFAULTS["SOURCE_BIN"]["h"] - 0.5], dict(bin_size=(48.0, dd)), {},
+                 rest_off=True, dock=BIN_STATION, dock_x=BIN_STATION_X)
+    check(raises(lambda: build(bin_size=(70.0, 48.0))) and raises(lambda: g2_model.bin_footprint(0.0, 48.0)),
+          "a bin 70 in along x (past the room's +x wall) and a bin of no size raise")
+
+
+def check_dest_box() -> None:
+    hp = DEFAULTS["HOPPER"]
+    D, W = g2_model.DEST_GEOM_PREFIX, g2_model.DEST_BOX_WALL_GEOM_PREFIX
+    moved = dict(w=16.0, d=30.0, rim=47.0, depth=10.0, x=54.0, y=101.0, plat_w=30.0, plat_d=32.0)
+    for label, box in (("carton, default place", dict(w=23.0, d=28.0, rim=50.0, depth=12.0, x=None, y=None,
+                                                      plat_w=40.0, plat_d=35.0)),
+                       ("carton, moved and resized", moved)):
+        model, chk = build(box=box)
+        d, b, op = chk.data, g2_model.dest_box(), g2_model.dest_opening()
+        names = world_geom_names(model)
+        walls = [f"{W}{k}" for k in "wesn"]
+        check(names == ["floor", f"{D}platform", f"{D}box_floor"] + walls + BASE_GEOMS[-5:]
+              and all("wall" in n for n in walls) and not any(n.startswith("hopper") for n in names),
+              f"{label}: the workcell is the floor, {D}platform, {D}box_floor, {', '.join(walls)} and the bin; no hopper")
+        c = np.array([hp["cx"] if box["x"] is None else box["x"], hp["cy"] if box["y"] is None else box["y"]], float)
+        t, rim, z0 = b["wall"], box["rim"], box["rim"] - box["depth"]
+        inside, outside = faces(model, d, c, rim - 1.0, D)
+        tops = [rim + 5 - ray(model, d, [c[0] + sx * (box["w"] - t) / 2, c[1] + sy * (box["d"] - t) / 2, rim + 5],
+                              [0, 0, -1], D) for sx, sy in ((-1, 0), (1, 0), (0, -1), (0, 1), (1, 1), (-1, -1))]
+        bottom = rim - ray(model, d, [c[0], c[1], rim], [0, 0, -1], D)
+        _, plat = faces(model, d, c, z0 / 2, D)
+        plat_top = [rim + 5 - ray(model, d, [c[0] + sx * (box["plat_w"] / 2 - 0.1), c[1] + sy * (box["plat_d"] / 2 - 0.1),
+                                             rim + 5], [0, 0, -1], D) for sx, sy in ((1, 1), (-1, -1))]
+        under = ray(model, d, [c[0], c[1], 0.0], [0, 0, 1], D)
+        check(np.allclose(inside, [box["w"] / 2 - t, box["w"] / 2 - t, box["d"] / 2 - t, box["d"] / 2 - t], atol=1e-6)
+              and np.allclose(outside, [box["w"] / 2, box["w"] / 2, box["d"] / 2, box["d"] / 2], atol=1e-6)
+              and np.allclose(tops, rim, atol=1e-6) and abs(bottom - (z0 + t)) < 1e-6 and t == 0.25
+              and np.allclose(plat, [box["plat_w"] / 2, box["plat_w"] / 2, box["plat_d"] / 2, box["plat_d"] / 2], atol=1e-6)
+              and np.allclose(plat_top, z0, atol=1e-6) and abs(under) < 1e-6,
+              f"{label}: by ray the carton is {outside[0] + outside[1]:g} x {outside[2] + outside[3]:g} in outside and "
+              f"{inside[0] + inside[1]:g} x {inside[2] + inside[3]:g} in inside round ({c[0]:g}, {c[1]:g}), walls "
+              f"{outside[0] - inside[0]:g} in, rim at {tops[0]:g} in on every wall and corner, inside bottom at "
+              f"{bottom:g} in; the platform is {plat[0] + plat[1]:g} x {plat[2] + plat[3]:g} in, from the room floor "
+              f"to {plat_top[0]:g} in")
+        check({k: op[k] for k in ("kind", "shape", "centre", "outer", "rim", "wall")}
+              == dict(kind="box", shape="rect", centre=(c[0], c[1]), outer=(box["w"], box["d"]), rim=rim, wall=t)
+              and np.allclose(op["size"], [inside[0] + inside[1], inside[2] + inside[3]], atol=1e-6)
+              and abs(op["depth"] - (rim - bottom)) < 1e-6 and sorted(op) == OPENING_KEYS,
+              f"{label}: dest_opening() says the same: {op}")
+        built = [(model.geom(g).name, model.geom_pos[g] / IN, model.geom_size[g] / IN) for g in part_geoms(model, D)]
+        apart = all(np.any(np.abs(built[i][1] - built[j][1]) >= built[i][2] + built[j][2] - 1e-9)
+                    for i in range(len(built)) for j in range(i + 1, len(built)))
+        vol = sum(float(np.prod(2 * hs)) for n, _, hs in built if n != f"{D}platform")
+        shell = box["w"] * box["d"] * box["depth"] - (box["w"] - 2 * t) * (box["d"] - 2 * t) * (box["depth"] - t)
+        check(apart and abs(vol - shell) < 1e-6 and len(built) == 6,
+              f"{label}: platform, bottom and four walls do not overlap; the carton's volume {vol:.1f} in3 is the "
+              f"outside block minus the inside one")
+        geoms, pairs = part_geoms(model, D), set(chk.env_pairs())
+        reloaded = mujoco.MjModel.from_xml_string((g2_model.BUILD / "g2_workcell.xml").read_text())
+        check(set(geoms) <= set(chk.env_geoms) and len(chk.env_geoms) == len(geoms) + 5
+              and all((a, g) in pairs and chk.required[(a, g)] == ik.ENV_CLEARANCE for a in chk.robot_geoms for g in geoms)
+              and all(model.geom_contype[g] == 2 and model.geom_conaffinity[g] == 1 for g in geoms)
+              and reloaded.ngeom == model.ngeom,
+              f"{label}: the 6 pieces are workcell geoms of ik.Checker, paired with each robot geom at "
+              f"{ik.ENV_CLEARANCE * 1e3:.0f} mm, collide in the physics replay and are in build/g2_workcell.xml")
+        opts = g2_model.layout_options()
+        check(opts == {"destination_in": {**op, "platform": dict(w=box["plat_w"], d=box["plat_d"], h=z0)}}
+              and json.loads(json.dumps(opts))["destination_in"]["kind"] == "box",
+              f"{label}: layout_options() has the opening and the platform under destination_in")
+        if box["x"] is None:
+            for p in render(model, d, "dest_box", [c[0], c[1], rim - 6.0]):
+                print(f"  render: {p}")
+
+    first = dict(w=23.0, d=28.0, rim=50.0, depth=12.0, x=None, y=None, plat_w=40.0, plat_d=35.0)
+    wall_pt = [hp["cx"] + (first["w"] - 0.25) / 2, hp["cy"], first["rim"] - 0.5]
+    contact_case("carton wall e (without: the carton and platform 8 in lower)", D, wall_pt, dict(box=first),
+                 dict(box={**first, "rim": first["rim"] - 8.0}), hit_prefix=f"{W}e", rest_off=True)
+
+    def with_slab() -> None:
+        g2_model.FRAME_SLAB_IN = 1.0
+        try:
+            build(box=first)
+        finally:
+            g2_model.FRAME_SLAB_IN = 0.0
+
+    slab0 = g2_model.FRAME_SLAB_IN
+    check(raises(lambda: build(box=first, bail={})) and raises(lambda: build(box=first, jib={}))
+          and (slab0 > 0 or raises(with_slab)),
+          "the carton with the bail, with the jib or with the slab raises")
+    g2_model.FRAME_SLAB_IN = slab0
+    check(raises(lambda: build(box={**first, "rim": 10.0})) and raises(lambda: build(box={**first, "plat_w": 12.0}))
+          and raises(lambda: build(box={**first, "w": 0.4})) and raises(lambda: build(box={**first, "x": 10.0})),
+          "a carton with its rim below its own height, on a platform smaller than itself, with no room inside its "
+          "walls, or with its platform through the room wall raises")
+
+    # the same options by environment variable (a fresh process; nothing is built)
+    env_set = {"DEST": "box", "DEST_BOX_W_IN": "16", "DEST_BOX_D_IN": "30", "DEST_BOX_RIM_IN": "47",
+               "DEST_BOX_DEPTH_IN": "10", "DEST_BOX_X_IN": "54", "DEST_BOX_Y_IN": "101", "DEST_PLATFORM_W_IN": "30",
+               "DEST_PLATFORM_D_IN": "32", "BIN_W_IN": "38", "BIN_D_IN": "44", "ROOM_W_IN": "200", "ROOM_D_IN": "170"}
+    clean = {k: v for k, v in os.environ.items()
+             if k not in ("HOPPER_BAIL", "HOPPER_JIB", "FRAME_SLAB_IN", "HOPPER_RIM_IN", *env_set)}
+    code = "import json, g2_model; print('OPTIONS', json.dumps(g2_model.layout_options()))"
+    run = subprocess.run([sys.executable, "-c", code], env={**clean, **env_set}, cwd=ROOT, capture_output=True, text=True)
+    build(box=moved, bin_size=(38.0, 44.0), room=dict(w=200.0, d=170.0))
+    here = json.loads(json.dumps(g2_model.layout_options()))
+    line = next((ln for ln in run.stdout.splitlines() if ln.startswith("OPTIONS ")), "OPTIONS null")
+    check(json.loads(line.removeprefix("OPTIONS ")) == here and sorted(here) == ["bin_footprint_in", "destination_in", "room_in"],
+          "set by environment variable (DEST=box, DEST_BOX_*, DEST_PLATFORM_*, BIN_W_IN, BIN_D_IN, ROOM_*): "
+          f"layout_options() is what the same values give here, with {', '.join(sorted(here))}"
+          + ("" if run.returncode == 0 else f" [{run.stderr.strip()[-200:]}]"))
+    bad = [subprocess.run([sys.executable, "-c", "import g2_model"], env={**clean, **extra}, cwd=ROOT,
+                          capture_output=True, text=True)
+           for extra in (dict(DEST="box", HOPPER_BAIL="1"), dict(DEST="box", HOPPER_JIB="1"), dict(DEST="carton"))]
+    check(all(r.returncode != 0 and "ValueError" in r.stderr for r in bad),
+          "DEST=box with HOPPER_BAIL=1 or HOPPER_JIB=1, and an unknown DEST, fail at import with a ValueError")
+
+
 def main() -> int:
     hp, hb = g2_model.HOPPER, g2_model.HOPPER_BASE
     print(f"== G2_TOOL={g2_model.TOOL} G2_ARM={g2_model.ARM}")
@@ -322,6 +511,20 @@ def main() -> int:
     check(names == BASE_GEOMS, f"defaults: the workcell is the {len(BASE_GEOMS)} geoms the tracked plan was made "
                                f"with, nothing above the hopper")
     n_env0 = len(chk.env_geoms)
+    check(g2_model.layout_options() == {} and np.allclose(model.geom("floor").pos, [192 * IN / 2, 160 * IN / 2, 0], atol=0),
+          "defaults: layout_options() is empty; the floor is centred in the 192 x 160 in room")
+    op = g2_model.dest_opening()
+    c0 = np.array([hp["cx"], hp["cy"]], float)
+    inside, outside = faces(model, chk.data, c0, hp["rim"] - 1.0, "hopper_wall_")
+    bottom = hp["rim"] - ray(model, chk.data, [*c0, hp["rim"]], [0, 0, -1], "hopper_")
+    top = hp["rim"] + 5 - ray(model, chk.data, [c0[0] + hp["inner_r"] + hp["wall"] / 2, c0[1], hp["rim"] + 5], [0, 0, -1], "hopper_wall_")
+    check(op == dict(kind="hopper", shape="round", centre=(50.0, 105.5), size=(38.0, 38.0), outer=(39.0, 39.0),
+                     rim=hp["rim"], depth=12.5, wall=0.5) and sorted(op) == OPENING_KEYS
+          and np.allclose(inside, 19.0, atol=1e-6) and np.allclose(outside, 19.5, atol=1e-6)
+          and abs(hp["rim"] - bottom - 12.5) < 1e-6 and abs(top - hp["rim"]) < 1e-6,
+          f"defaults: dest_opening() is the drum (round, centre (50, 105.5), 38 in inside, rim {hp['rim']:g}, "
+          f"12.5 in deep inside), and by ray the built drum is {inside[0] + inside[1]:g} in inside, "
+          f"{outside[0] + outside[1]:g} outside, rim at {top:g} in, bottom plate top at {bottom:g} in")
 
     for corner, sign in g2_model.JIB_POST_CORNERS.items():
         print(f"  -- bail and jib on, post at the {corner.replace('_', ' ')} corner")
@@ -447,6 +650,23 @@ def main() -> int:
 
     print("  -- bin cutout")
     check_bin_cutout()
+
+    print("  -- bin footprint")
+    check_bin_footprint()
+
+    print("  -- carton as the destination")
+    check_dest_box()
+
+    print("  -- room")
+    model, chk = build(room=dict(w=200.0, d=170.0))
+    check(np.allclose(model.geom("floor").pos, [100 * IN, 85 * IN, 0]) and world_geom_names(model) == BASE_GEOMS
+          and g2_model.layout_options() == {"room_in": dict(w=200.0, d=170.0)}
+          and raises(lambda: build(room=dict(w=170.0))) and raises(lambda: build(room=dict(d=120.0))),
+          "room 200 x 170 in: the floor is centred in it, nothing else changes, layout_options() has room_in; a room "
+          "170 in along x (bin outside) or 120 in along y (hopper base outside) raises")
+    model, chk = build(rim=54.0)
+    check(g2_model.layout_options() == {"hopper_rim_in": 54.0} and g2_model.dest_opening()["rim"] == 54.0,
+          "hopper rim 54 in: layout_options() has hopper_rim_in and dest_opening() the new rim")
 
     build()                                                   # leave build/g2_workcell.xml at the defaults
     ok = not FAILED
