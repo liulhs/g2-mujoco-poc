@@ -175,6 +175,8 @@ class Rig:
             raise ValueError("scoop_skill needs a scoop tool: set G2_TOOL (and G2_CAMERA=forearm)")
         if bin_height_in is not None:
             g2_model.SOURCE_BIN["h"] = float(bin_height_in)
+        if g2_model.DEST_BOX["on"]:              # the carton has nothing overhead
+            bail = jib = False
         g2_model.BAIL["on"], g2_model.JIB["on"], g2_model.JIB["corner"] = bool(bail), bool(jib), jib_corner
         self.rules = rules
         self.bin_height_in = float(g2_model.SOURCE_BIN["h"])
@@ -204,17 +206,17 @@ class Rig:
 
     # ---- numbers read back from the model ---------------------------------------------------------------------
     def _workcell(self) -> dict:
-        m = self.model
-        box = lambda n: (m.geom(n).pos.copy(), m.geom(n).size.copy())      # noqa: E731
-        w, e, s, n = (box(f"bin_wall_{k}") for k in "wesn")
-        fl, hf, hw = box("bin_floor"), m.geom("hopper_floor"), m.geom("hopper_wall_0")
-        cx, cy = float(hf.pos[0]), float(hf.pos[1])
-        r_mid = float(np.hypot(hw.pos[0] - cx, hw.pos[1] - cy))
-        return dict(bin_x=(float(w[0][0] + w[1][0]), float(e[0][0] - e[1][0])),      # inside faces
-                    bin_y=(float(s[0][1] + s[1][1]), float(n[0][1] - n[1][1])),
-                    bin_x_out=float(w[0][0] - w[1][0]),                              # outside face of the near wall
-                    bin_floor_z=float(fl[0][2] + fl[1][2]), bin_rim_z=float(w[0][2] + w[1][2]),
-                    hop_c=(cx, cy), hop_r=float(r_mid - hw.size[0]), hop_rim_z=float(hw.pos[2] + hw.size[2]))
+        """Bin and destination in metres, from the model's own parameters (so a wall with a cutout, another
+        footprint or the carton in place of the hopper need nothing special here). hop_c, hop_r and hop_rim_z
+        describe the destination opening whatever it is: centre, half its clear size along y, rim height."""
+        sb, op = g2_model.SOURCE_BIN, g2_model.dest_opening()
+        fl = self.model.geom("bin_floor")
+        x0, y0, t = sb["x0"] * IN, sb["y0"] * IN, sb["wall"] * IN
+        return dict(bin_x=(x0 + t, x0 + sb["w"] * IN - t), bin_y=(y0 + t, y0 + sb["d"] * IN - t),    # inside faces
+                    bin_x_out=x0,                                                    # outside face of the near wall
+                    bin_floor_z=float(fl.pos[2] + fl.size[2]), bin_rim_z=sb["h"] * IN,
+                    hop_c=(op["centre"][0] * IN, op["centre"][1] * IN), hop_r=op["size"][1] / 2 * IN,
+                    hop_rim_z=op["rim"] * IN, dest_kind=op["kind"], dest_half_x=op["size"][0] / 2 * IN)
 
     def _tool_info(self) -> dict:
         """Per side: scoop option, best carry pitch, the rear end of the flat floor in the lip frame (along the

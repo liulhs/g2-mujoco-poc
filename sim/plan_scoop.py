@@ -49,10 +49,14 @@ SOLVE_SPARE = (1.5, 0.012)     # deg, m: see plan()
 CHAIN_MARGIN = 0.015           # m, the planner's own waypoints are solved with this much to spare on every clearance
 FAR_BACKOFF = 1.25             # m, the same when the scoops must stay at the bin's height until they are clear of it
 HOP_X_SHIFT = -0.10            # m, chassis left of the drum centre line at the front dock (away from the jib post)
-HOP_STANDOFF_Y = 50.0          # in, where the robot arrives in front of the hopper before it docks
-HOP_DOCK_Y = float(os.environ.get("HOP_DOCK_Y", "70.6"))     # in, the front dock (the reach study's dump station)
 CARRY_AHEAD, CARRY_Z = 0.70, 1.10          # m, lip ahead of the chassis centre and above the floor when carrying
-DUMP_PITCH = -67.0             # deg, flat floor at the end of the dump (the wrist allows 69 nose down)
+DUMP_PITCHES = (-67.0, -66.0, -65.3)   # deg, tried in this order
+DUMP_ENDS = ((0.22, 0.06), (0.22, 0.03), (0.22, 0.0), (0.28, 0.0), (0.28, 0.08), (0.16, 0.06))   # m: (past the near rim, above the rim)
+POUR = os.environ.get("POUR", "auto")       # auto, together, one
+POUR_MARGIN = 0.02             # m, between a scoop's side and the inside of the opening when pouring
+DOCK_GAP = 17.4 * IN           # m, chassis centre from the front of what stands on the floor at the destination
+DOCK_APPROACH = 20.6 * IN      # m, the standoff is this far behind the dock
+NAMES = {"r": "right", "l": "left"}
 DUMP_MIN_PITCH = -65.0         # the task's requirement
 DUMP_INSET = (0.36, 0.22)      # m, lip inside the near rim: level, and at the end of the dump
 DUMP_DZ = (0.16, 0.06)         # m, lip above the rim: level, and at the end of the dump
@@ -299,7 +303,7 @@ class Planner:
         a = self.wps[-1]
         probe = dict(_ctx=ctx, loaded=loaded, _pitch_free=pitch_free, floor_pitch_deg=self._pitch(q))
         mc = self.move_ctx(a, probe)
-        if depth < 2 and not self.leg(a["joints"], q, "arm", mc, name)["ok"]:
+        if depth < 3 and not self.leg(a["joints"], q, "arm", mc, name)["ok"]:
             rig = self.rig
             ends = []
             for qq in (a["joints"], q):
@@ -450,6 +454,20 @@ def arm_path(rig: Rig, qa: dict, qb: dict, side: str, pad: float = 0.012, step: 
     return [full(x) for x in out]
 
 
+def tool_half_width(rig: Rig, q: dict, side: str) -> float:
+    """Half the width of a scoop across the robot, from the boxes around its collision geoms at posture q."""
+    rig.set(q)
+    m, d = rig.model, rig.data
+    left = np.array([-np.sin(q["base_yaw"]), np.cos(q["base_yaw"]), 0.0])
+    lip, ext = rig.bowl(side)[0], 0.0
+    for g in rig.tool[side]:
+        c, h = m.geom_aabb[g][:3], m.geom_aabb[g][3:]
+        R, p = d.geom_xmat[g].reshape(3, 3), d.geom_xpos[g]
+        for sign in np.array(np.meshgrid(*[(-1, 1)] * 3)).T.reshape(-1, 3):
+            ext = max(ext, abs(float((p + R @ (c + h * sign) - lip) @ left)))
+    return ext
+
+
 def pose_budget(rig: Rig, qa: dict, qb: dict, ctx: Ctx) -> dict:
     """Least workcell margin of an arm move when the chassis stopped up to the budget off its pose."""
     worst = None
@@ -471,7 +489,7 @@ def pose_budget(rig: Rig, qa: dict, qb: dict, ctx: Ctx) -> dict:
 
 def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     rig = Rig(bin_height_in=bin_in, jib_corner="front_right")
-    other = Rig(bin_height_in=bin_in, jib_corner="rear_right")
+    other = Rig(bin_height_in=bin_in, jib_corner="rear_right") if rig.jib_corner else None    # the carton has no jib
     wc = rig.wc
     active = {"both": ("r", "l"), "right": ("r",), "left": ("l",)}[params.arms]
     P = Planner(rig, other, active)
@@ -552,57 +570,113 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         back = far
         P.drive("BACK_OFF", "back away from the bin, scoops still", back, clear["ctx"], loaded=True)
         P.path("CARRY_LOADED", "scoops back to the carry posture", to_carry, back, free, True)
-    hx = wc["hop_c"][0] + HOP_X_SHIFT
-    standoff0 = {"base_x": hx, "base_y": HOP_STANDOFF_Y * IN, "base_yaw": 0.0}
+    # the destination: the hopper (front dock, near half, nothing past the bail plane) or an open carton
+    box = wc["dest_kind"] == "box"
+    cx, near_rim_y = wc["hop_c"][0], wc["hop_c"][1] - wc["hop_r"]
+    dock_y = g2_model.dest_footprint()[1] * IN - DOCK_GAP
+    standoff_y = dock_y - DOCK_APPROACH
+    plane_ctx = Ctx(plane=rig.bail_plane())
+    # both scoops pour at once when they fit the opening side by side, else one after the other, each centred
+    half = max(tool_half_width(rig, q_carry, s) for s in "rl")
+    span, clear_x = 2 * (ss.LAT + half) + 2 * POUR_MARGIN, 2 * wc["dest_half_x"]
+    together = (not box) or span <= clear_x
+    if POUR in ("together", "one"):
+        together = POUR == "together"
+    print(f"      destination {wc['dest_kind']}: opening {clear_x * 1e3:.0f} mm across, two scoops side by side need "
+          f"{span * 1e3:.0f} mm (scoop {2 * half * 1e3:.0f} mm wide, lips {2 * ss.LAT * 1e3:.0f} mm apart, "
+          f"{POUR_MARGIN * 1e3:.0f} mm each side): pour {'together' if together else 'one after the other'}", flush=True)
+    pours = ([("", ("r", "l"), cx + (0.0 if box else HOP_X_SHIFT))] if together
+             else [("_R", ("r",), cx - ss.LAT), ("_L", ("l",), cx + ss.LAT)])
+    docks = [{"base_x": x, "base_y": dock_y, "base_yaw": np.pi / 2} for _, _, x in pours]
+    standoff0 = {"base_x": docks[0]["base_x"], "base_y": standoff_y, "base_yaw": 0.0}
     standoff = {**standoff0, "base_yaw": np.pi / 2}
-    P.drive("SLIDE_TO_HOPPER", "slide across to the front of the hopper, well short of it", standoff0, free, loaded=True)
-    P.drive("TURN_TO_HOPPER", "turn in place to face the hopper", standoff, free, loaded=True)
+    P.drive("SLIDE_TO_HOPPER", "slide across to the front of the destination, well short of it", standoff0, free, loaded=True)
+    P.drive("TURN_TO_HOPPER", "turn in place to face the destination", standoff, free, loaded=True)
 
     # 5. raise the scoops, dock, dump
-    dock = {"base_x": hx, "base_y": HOP_DOCK_Y * IN, "base_yaw": np.pi / 2}
-    near_rim_y = wc["hop_c"][1] - wc["hop_r"]
-    plane_ctx = Ctx(plane=rig.bail_plane())
-
-    def dump_targets(f: float) -> dict:
-        """f = 0: level over the hopper; f = 1: the end of the dump."""
-        y = near_rim_y + DUMP_INSET[0] + f * (DUMP_INSET[1] - DUMP_INSET[0])
-        z = wc["hop_rim_z"] + DUMP_DZ[0] + f * (DUMP_DZ[1] - DUMP_DZ[0])
-        return {s: ArmTarget((hx + (ss.LAT if s == "r" else -ss.LAT), y, z), carry[s] + f * (DUMP_PITCH - carry[s]))
-                for s in "rl"}
-
     n_dump = 8
-    q_end, dumps = None, []
-    for seed in (ss.seed_q("dump_max"), ss.seed_q("dump_40")):
-        q_end = rig.solve_arms(dock, dump_targets(1.0), seed, plane_ctx)
-        if rig.report(q_end, dump_targets(1.0), plane_ctx)["refusal"] is None:
-            break
-    qk = q_end
-    for k in range(n_dump - 1, -1, -1):          # walk back from the end of the dump to level
-        tg = dump_targets(k / n_dump)
-        qk = rig.solve_arms(dock, tg, qk, plane_ctx)
-        dumps.insert(0, (k, qk, tg))
-    q_pre, tg_pre = dumps[0][1], dumps[0][2]
-    lower = P.to_carry(q_pre, standoff, free)                   # OVER_HOPPER -> ... -> carry, at the standoff
-    P.path("OVER_HOPPER", "raise the scoops to the height of the hopper rim, level", list(reversed(lower))[1:] + [q_pre],
-           standoff, free, True)
-    P.drive("DOCK", "move up to the hopper, scoops over the near half of the drum", dock, plane_ctx, loaded=True)
-    for k, qd, tg in dumps[1:] + [(n_dump, q_end, dump_targets(1.0))]:
-        last = k == n_dump
-        P.goto("DUMP" if last else f"DUMP~{k}", "tip the scoops nose down: dump" if last else "tipping", qd,
-               plane_ctx, tg, loaded=not last, pitch_free=True)
-    for k, qd, tg in reversed(dumps):                           # the same way back, empty
-        P.goto("LEVEL" if k == 0 else f"LEVEL~{n_dump - k}", "level the empty scoops" if k == 0 else "levelling",
-               qd, plane_ctx, tg, False)
+
+    def dump_chain(dock: dict, sides: tuple) -> tuple:
+        """Targets and postures of one pour at `dock`: the scoops in `sides` tip, the other stays level. The end
+        of the dump is the steepest of DUMP_PITCHES that a lip position of DUMP_ENDS reaches (the wrist limit sits
+        a few degrees lower for a scoop with a higher carry pitch), in that fixed order."""
+        end = dict(inset=DUMP_INSET[1], dz=DUMP_DZ[1], pitch=DUMP_PITCHES[0])
+
+        def targets(f: float) -> dict:
+            out = {}
+            for s in "rl":
+                g = f if s in sides else 0.0                    # 0: level over the opening; 1: the end of the dump
+                y = near_rim_y + DUMP_INSET[0] + g * (end["inset"] - DUMP_INSET[0])
+                z = wc["hop_rim_z"] + DUMP_DZ[0] + g * (end["dz"] - DUMP_DZ[0])
+                out[s] = ArmTarget((dock["base_x"] + (ss.LAT if s == "r" else -ss.LAT), y, z),
+                                   carry[s] + g * (end["pitch"] - carry[s]))
+            return out
+
+        kw = {} if len(sides) == 2 else dict(lead=sides[0], mirror=False)
+        q_end, found = None, False
+        for pitch in DUMP_PITCHES:
+            for inset, dz in DUMP_ENDS:
+                end.update(inset=inset, dz=dz, pitch=pitch)
+                for seed in (ss.seed_q("dump_max"), ss.seed_q("dump_40")):
+                    q_end = rig.solve_arms(dock, targets(1.0), seed, plane_ctx, mg=0.012, **kw)
+                    found = rig.report(q_end, targets(1.0), plane_ctx)["refusal"] is None
+                    rig.set(q_end)               # the pitch really reached counts, not the target within its tolerance
+                    found &= max(rig.pitch_deg(s) for s in sides) <= DUMP_MIN_PITCH - 0.3
+                    if found:
+                        break
+                if found:
+                    break
+            if found:
+                break
+        print(f"      dump end {'+'.join(sides)}: pitch {end['pitch']}, lip {end['inset'] * 1e3:.0f} mm past the near rim, "
+              f"{end['dz'] * 1e3:.0f} mm above it{'' if found else ' (NOT reached)'}", flush=True)
+        steps, qk = [], q_end
+        for k in range(n_dump - 1, -1, -1):      # walk back from the end of the dump to level
+            tg = targets(k / n_dump)
+            qk = rig.solve_arms(dock, tg, qk, plane_ctx, mg=CHAIN_MARGIN, **kw)
+            steps.insert(0, (k, qk, tg))
+        return steps + [(n_dump, q_end, targets(1.0))], dict(end)
+
+    dump_names, dump_ends = {}, {}
+    q_pre = None
+    for i, ((tag, sides, _), dock) in enumerate(zip(pours, docks)):
+        steps, dump_ends[tag or "both"] = dump_chain(dock, sides)
+        last_pour = i == len(pours) - 1
+        if i == 0:
+            q_pre = steps[0][1]
+            lower = P.to_carry(q_pre, standoff, free)           # level over the opening -> ... -> carry, at the standoff
+            P.path("OVER_HOPPER", "raise the scoops above the rim of the destination, level",
+                   list(reversed(lower))[1:] + [q_pre], standoff, free, True)
+            P.drive("DOCK", "move up to the destination, scoops over the opening", dock, plane_ctx, loaded=True)
+        else:
+            P.drive(f"SHIFT{tag}", "slide across: the other scoop over the opening, scoops still", dock, plane_ctx, loaded=True)
+            P.goto(f"DUMP{tag}~0", "tipping", {**steps[0][1], **dock}, plane_ctx, steps[0][2], True, pitch_free=True)
+        for k, qd, tg in steps[1:]:
+            last = k == n_dump
+            P.goto(f"DUMP{tag}" if last else f"DUMP{tag}~{k}",
+                   f"tip the {'scoops' if len(sides) == 2 else NAMES[sides[0]] + ' scoop'} nose down: dump" if last else "tipping",
+                   qd, plane_ctx, tg, loaded=not (last and last_pour), pitch_free=True)
+        for s in sides:
+            dump_names[s] = f"DUMP{tag}"
+        for k, qd, tg in reversed(steps[:-1]):                  # the same way back
+            P.goto(f"LEVEL{tag}" if k == 0 else f"LEVEL{tag}~{n_dump - k}", "level again" if k == 0 else "levelling",
+                   qd, plane_ctx, tg, not last_pour, pitch_free=not last_pour)
+        if not last_pour:
+            P.goto(f"HOLD{tag}", "both scoops level, one still loaded", {**q_pre, **dock}, plane_ctx, None, True, pitch_free=True)
+    dock = docks[-1]
 
     # 6. back to the start
-    P.drive("UNDOCK", "back off from the hopper, scoops still", standoff, plane_ctx)
-    P.path("CARRY_EMPTY", "lower the empty scoops to the carry posture", lower, standoff, free, False)
+    standoff_back = {**standoff, "base_x": dock["base_x"]}
+    P.drive("UNDOCK", "back off from the destination, scoops still", standoff_back, plane_ctx)
+    P.path("CARRY_EMPTY", "lower the empty scoops to the carry posture", P.to_carry(P.q(), standoff_back, free),
+           standoff_back, free, False)
     P.drive("RETURN", "slide back to the start", start)
 
     # ---- prune the dump chain, then every segment ------------------------------------------------------------------
-    wps = _prune_named(P, ("ABOVE", "CARRY_LOADED", "OVER_HOPPER", "DUMP", "LEVEL", "CARRY_EMPTY"))
+    wps = _prune_named(P, ("ABOVE", "CARRY_LOADED", "OVER_HOPPER", "CARRY_EMPTY")
+                       + tuple(f"{k}{tag}" for k in ("DUMP", "LEVEL") for tag, _, _ in pours))
     segments, all_ok = [], P.ok
-    stations = {"bin": station, "hopper": dock}
+    stations = {"bin": station, **{f"hopper{tag}": d for (tag, _, _), d in zip(pours, docks)}}
 
     def at_station(q: dict) -> str | None:
         for k, sq in stations.items():
@@ -630,12 +704,23 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     if off_branch:
         all_ok = False
         print(f"  FAIL shoulder branch differs from the robot's (j2 >= 0) at {off_branch}", flush=True)
-    dump_w = next(w for w in wps if w["name"] == "DUMP")
-    dump_pitch = max(dump_w["floor_pitch_deg"][s] for s in active)
-    lips_ok = all(near_rim_y + 0.05 < dump_w[f"tcp_{s}_world_m"][1] < wc["hop_c"][1] for s in "rl")
+    dump_w = {s: next(w for w in wps if w["name"] == dump_names[s]) for s in "rl"}
+    dump_pitch = max(dump_w[s]["floor_pitch_deg"][s] for s in active)
+    far_y = wc["hop_c"][1] + (wc["hop_r"] - 0.05 if box else 0.0)       # hopper: the near half only (the bail)
+    lips_ok = all(near_rim_y + 0.05 < dump_w[s][f"tcp_{s}_world_m"][1] < far_y
+                  and abs(dump_w[s][f"tcp_{s}_world_m"][0] - cx) + half <= wc["dest_half_x"] for s in "rl")
     if dump_pitch > DUMP_MIN_PITCH or not lips_ok:
         all_ok = False
-        print(f"  FAIL dump: pitch {dump_pitch:.1f} deg (needs {DUMP_MIN_PITCH} or steeper), lips over the near half: {lips_ok}")
+        print(f"  FAIL dump: pitch {dump_pitch:.1f} deg (needs {DUMP_MIN_PITCH} or steeper), lips over the opening: {lips_ok}")
+    # a scoop that waits loaded while the other pours stays at its carry pitch
+    wait_dev = 0.0
+    if not together:
+        i0, i1 = (next(k for k, w in enumerate(wps) if w["name"] == n) for n in ("DOCK", f"HOLD{pours[0][0]}"))
+        waiting = pours[1][1][0]
+        wait_dev = max(abs(v - carry[waiting]) for sg in segments[i0:i1] for v in sg["pitch_range_deg"][waiting])
+        if wait_dev > rig.rules.carry_band_deg:
+            all_ok = False
+            print(f"  FAIL the waiting {NAMES[waiting]} scoop leaves its carry pitch by {wait_dev:.1f} deg", flush=True)
     loaded_carry = [s for s in segments if s["kind"] == "drive" and next(w for w in wps if w["name"] == s["to"])["loaded"]]
     carry_dev = max((max(abs(v - carry[s]) for v in sg["pitch_range_deg"][s]) for sg in loaded_carry for s in active), default=0.0)
 
@@ -653,11 +738,12 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
                           xacro=f"robots/genie/g2/g2_{g2_model.ARM}_no_gripper.urdf.xacro", collision_type="fine"),
         units=dict(joints="rad", base_x_y="m (world, room origin)", base_yaw="rad",
                    floor_pitch_deg="flat floor of the bowl, lip up positive"),
-        workcell=dict(bin_height_in=rig.bin_height_in, bail=True, jib=True, jib_corner="front_right",
-                      also_checked_with_jib_corner="rear_right"),
+        workcell=dict(bin_height_in=rig.bin_height_in, bail=bool(rig.bail_geoms), jib=rig.jib_corner is not None,
+                      jib_corner=rig.jib_corner, also_checked_with_jib_corner=other.jib_corner if other else None,
+                      model={n: dict(getattr(g2_model, n)) for n in ("SOURCE_BIN", "BIN_CUTOUT", "DEST_BOX")}),
         layout=dict(measured=os.environ.get("LAYOUT_MEASURED", "0") == "1",
                     stations_in_deg=dict(start=START, bin=pose_in(station), bin_backoff=pose_in(back), hopper_standoff=pose_in(standoff),
-                                         hopper_dock=pose_in(dock)),
+                                         **{f"hopper_dock{tag}": pose_in(d) for (tag, _, _), d in zip(pours, docks)}),
                     assumed=dict(bin_height_in=rig.bin_height_in, product_surface_below_rim_m=round(
                         wc["bin_rim_z"] - wc["bin_floor_z"] - params.surface_h, 3)),
                     hopper_overhead_in=rig.overhead),
@@ -665,8 +751,11 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
                                   camera_above_product=R.food, arm_above_product=R.wrist),
         dig=dict(params=vars(params), floor_clearance_m=R.floor, standoff_m=res.summary["standoff"],
                  summary=res.summary, tried=res.tried),
-        dump=dict(floor_pitch_deg={s: dump_w["floor_pitch_deg"][s] for s in "rl"}, required_deg=DUMP_MIN_PITCH,
-                  lip_inside_near_rim_m=DUMP_INSET[1], lips_over_near_half=bool(lips_ok)),
+        dump=dict(destination=wc["dest_kind"], pour="together" if together else "one after the other",
+                  opening_across_m=round(clear_x, 4), two_scoops_side_by_side_need_m=round(span, 4),
+                  floor_pitch_deg={s: dump_w[s]["floor_pitch_deg"][s] for s in "rl"}, required_deg=DUMP_MIN_PITCH,
+                  end=dump_ends, lips_over_the_opening=bool(lips_ok),
+                  waiting_scoop_pitch_deviation_deg=round(wait_dev, 2)),
         carry=dict(pitch_deg=carry, largest_deviation_on_loaded_chassis_legs_deg=round(carry_dev, 2),
                    allowed_deg=R.carry_band_deg),
         chassis_pose_budget=dict(m=POSE_BUDGET_M, deg=POSE_BUDGET_DEG,

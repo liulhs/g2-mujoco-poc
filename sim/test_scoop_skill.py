@@ -43,7 +43,7 @@ def inner(rig):
 @pytest.fixture(scope="module")
 def good(rig, inner):
     """The default dig of the planner, near the top of a 30 in bin."""
-    return ss.dig(rig, DigParams(surface_h=inner - 0.10, entry_x=0.45, entry_pitch_deg=-25, depth=0.08, push=0.14,
+    return ss.dig(rig, DigParams(surface_h=inner - 0.10, entry_x=0.45, entry_pitch_deg=-28, depth=0.08, push=0.14,
                                  exit_pitch_deg=-20))
 
 
@@ -61,7 +61,7 @@ def good(rig, inner):
     (dict(entry_y=0.40), "side wall"),
 ])
 def test_bad_parameters_are_refused_before_any_solve(rig, inner, change, word):
-    p = DigParams(**{**dict(surface_h=inner - 0.10, entry_x=0.45, entry_pitch_deg=-25, depth=0.08, push=0.14,
+    p = DigParams(**{**dict(surface_h=inner - 0.10, entry_x=0.45, entry_pitch_deg=-28, depth=0.08, push=0.14,
                             exit_pitch_deg=-20), **change})
     res = ss.dig(rig, p)
     assert not res.ok and res.refusal.limit == "parameters" and res.waypoints == []
@@ -69,7 +69,7 @@ def test_bad_parameters_are_refused_before_any_solve(rig, inner, change, word):
 
 
 def test_a_dig_out_of_reach_names_its_limit(rig, inner):
-    res = ss.dig(rig, DigParams(surface_h=inner - 0.55, entry_x=0.45, entry_pitch_deg=-25, depth=0.08, push=0.14,
+    res = ss.dig(rig, DigParams(surface_h=inner - 0.55, entry_x=0.45, entry_pitch_deg=-28, depth=0.08, push=0.14,
                                 exit_pitch_deg=-20))
     assert not res.ok
     assert res.refusal.limit in LIMITS - {"parameters"}
@@ -90,7 +90,8 @@ def test_accepted_chain_order_and_station(rig, good):
     for w in good.waypoints:                                    # the chassis does not move during the dig
         assert all(w["q"][n] == good.station[n] for n in ik.BASE)
     loaded = [w["loaded"] for w in good.waypoints]
-    assert loaded.index(True) == names.index("PUSH") and all(loaded[names.index("PUSH"):])
+    push_end = len(names) - 1 - names[::-1].index("PUSH")           # the load is on board from the end of the push
+    assert loaded.index(True) == push_end and all(loaded[push_end:])
 
 
 def test_accepted_chain_keeps_every_limit_by_the_model_checker(rig, good):
@@ -155,13 +156,13 @@ def test_same_parameters_same_chain(rig, good):
 
 
 def test_refusal_is_deterministic_too(rig, inner):
-    p = DigParams(surface_h=inner - 0.55, entry_x=0.45, entry_pitch_deg=-25, depth=0.08, push=0.14, exit_pitch_deg=-20,
+    p = DigParams(surface_h=inner - 0.55, entry_x=0.45, entry_pitch_deg=-28, depth=0.08, push=0.14, exit_pitch_deg=-20,
                   standoff=0.445)
     assert str(ss.dig(rig, p).refusal) == str(ss.dig(rig, p).refusal)
 
 
 def test_one_arm_stands_off_centre(rig, inner):
-    res = ss.dig(rig, DigParams(surface_h=inner - 0.10, entry_x=0.45, entry_pitch_deg=-25, depth=0.08, push=0.14,
+    res = ss.dig(rig, DigParams(surface_h=inner - 0.10, entry_x=0.45, entry_pitch_deg=-28, depth=0.08, push=0.14,
                                 exit_pitch_deg=-20, arms="right"))
     yc = 0.5 * (rig.wc["bin_y"][0] + rig.wc["bin_y"][1])
     assert res.station["base_y"] == pytest.approx(yc + ss.LAT)
