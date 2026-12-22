@@ -1,15 +1,19 @@
 """Check the end-effector option of g2_model.py (G2_TOOL, G2_CAMERA) and how ik.py sees it.
 
-    .venv/bin/python check_tool_model.py --all                      # Omnipicker, then every scoop size, with and without the camera
-    G2_TOOL=reve_s125 G2_CAMERA=forearm .venv/bin/python check_tool_model.py   # one configuration
+    .venv/bin/python check_tool_model.py --all                      # Omnipicker, then every scoop, with and without the camera
+    G2_TOOL=revf2_ab G2_CAMERA=forearm .venv/bin/python check_tool_model.py    # one configuration
 
 For a scoop it checks, against the CAD outputs the model was built from: the pieces are on both
 flanges and in the checker's robot geoms and hand pairs, each scoop (and camera) is paired with the
 other parts of its own arm and a posture that folds the scoop into its own upper arm is reported as
 a collision, the TCP sites sit where the proxy file
-says, the tool mass and centre of mass are the file's, the left side is the mirror image of the
-right, and in a level carry posture the bowl floor is on the low side with the lip forward on
-both arms. Renders go to out/tool_check/. Prints "TOOL_MODEL_OK True" when everything holds.
+says, the tool mass, centre of mass and inertia are the file's, the left side is the mirror image of the
+right (for revf2_ab: each side against its own file), and in a level carry posture the bowl floor is
+on the low side with the lip forward on both arms. It also checks the clearance limits of ik.py:
+each pair's own requirement, true distances in the reports, two scoops closer than SCOOP_CLEARANCE
+refused, and (Rev F2) the digging exemption: the scoop near the bin floor is refused without it and
+allowed with it, a scoop near a bin wall is refused with it, and a rule that names a wall raises.
+Renders go to out/tool_check/. Prints "TOOL_MODEL_OK True" when everything holds.
 """
 from __future__ import annotations
 
@@ -33,6 +37,26 @@ SELF_FOLD_R_DEG = (0.0, -16.5, 15.5, -140.2, -107.9, 19.3, -74.9)
 # SELF_CLEARANCE to its own link 2 (s125 overlaps it; with the forearm camera, that meets the upper arm
 # too) while every pair that is not within one arm is clear, so only the same-arm pairs can refuse it.
 SELF_ONLY_R_DEG = (-89.1, -82.7, 154.0, -136.0, -75.8, -16.2, -81.7)
+# Mirrored arm joint 3 is turned from the carry posture in steps of this size until the two scoops are
+# closer than SCOOP_CLEARANCE (about 0.28 rad for Rev F2), with every other pair still clear.
+SCOOP_CLOSE_STEP = 0.01
+# A two-arm dig in a 24 in bin (chassis in the room frame, m and rad): both scoops about 68 deg nose
+# down with the lip about 30 mm above the bin floor, everything else clear of the walls. Solved from
+# the reach study's deepest dig with ik.solve_multi(relax=ik.dig_relax(0.005)). The 30 in bin does not
+# let the scoop within 50 mm of its floor (72 mm at best), so the test builds the lower bin.
+DIG_BIN_HEIGHT_IN = 24
+DIG_FLOOR_CLEARANCE = 0.005
+DIG_Q = {
+    "base_x": 2.9041, "base_y": 1.5245,
+    "idx01_body_joint1": -0.8748, "idx02_body_joint2": 2.3518, "idx03_body_joint3": -1.3088,
+    "idx04_body_joint4": -0.0191, "idx05_body_joint5": -0.004,
+    "idx21_arm_l_joint1": 0.2047, "idx22_arm_l_joint2": -1.6959, "idx23_arm_l_joint3": 1.523,
+    "idx24_arm_l_joint4": -1.0484, "idx25_arm_l_joint5": -1.6511, "idx26_arm_l_joint6": 0.1194,
+    "idx27_arm_l_joint7": 0.0669,
+    "idx61_arm_r_joint1": -0.2584, "idx62_arm_r_joint2": -1.6772, "idx63_arm_r_joint3": -1.4967,
+    "idx64_arm_r_joint4": -0.9737, "idx65_arm_r_joint5": 1.6175, "idx66_arm_r_joint6": 0.0979,
+    "idx67_arm_r_joint7": -0.0456,
+}
 FAILED: list[str] = []
 
 
@@ -101,6 +125,108 @@ def same_hull(model_v: np.ndarray, file_v: np.ndarray, tol: float = 1e-5) -> boo
     return bool(near < tol and abs(va - vb) < 1e-4 * vb)
 
 
+def hull_corners(verts: np.ndarray) -> np.ndarray:
+    """The corner points of the convex hull of verts (what MuJoCo keeps of a mesh)."""
+    from scipy.spatial import ConvexHull
+
+    return verts[ConvexHull(verts).vertices]
+
+
+def hull_gap(point: np.ndarray, verts: np.ndarray) -> float:
+    """How far a point is outside the convex hull of verts (negative: inside)."""
+    from scipy.spatial import ConvexHull
+
+    eq = ConvexHull(verts).equations
+    return float((eq[:, :3] @ point + eq[:, 3]).max())
+
+
+def body_inertia(model, body: int) -> np.ndarray:
+    """A body's inertia tensor about its centre of mass, axes parallel to the body frame."""
+    R = np.zeros(9)
+    mujoco.mju_quat2Mat(R, model.body_iquat[body])
+    R = R.reshape(3, 3)
+    return R @ np.diag(model.body_inertia[body]) @ R.T
+
+
+def check_dig_exemption(g2_model, ik, tag: str) -> None:
+    """The digging exemption, on a model with a lower bin (see DIG_Q). Builds the model twice: with the
+    lower bin, and again as it was, so that build/g2_workcell.xml is left as the configuration says."""
+    height = g2_model.SOURCE_BIN["h"]
+    g2_model.SOURCE_BIN["h"] = DIG_BIN_HEIGHT_IN
+    try:
+        chk = ik.Checker(g2_model.build_model())
+    finally:
+        g2_model.SOURCE_BIN["h"] = height
+    m = chk.model
+    gname = lambda g: m.geom(g).name                      # noqa: E731
+    is_tool = lambda g: gname(g).startswith(ik.TOOL_GEOM)  # noqa: E731
+    env = chk.env_pairs()
+    floor = [p for p in env if is_tool(p[0]) and gname(p[1]) == "bin_floor"]
+    walls = [p for p in env if is_tool(p[0]) and gname(p[1]).startswith("bin_wall")]
+    others = [p for p in env if p not in set(floor)]
+    relax = ik.dig_relax(DIG_FLOOR_CLEARANCE)
+    q = {**{n: 0.0 for n in chk.qadr}, **DIG_Q}
+    plain, dig = ik.evaluate_multi(chk, q), ik.evaluate_multi(chk, q, relax=relax)
+    d_floor = chk.min_distance(floor, 1.0)[0]
+    c_other = chk.clearance(others, 1.0)
+    pitch = [chk.bowl(s)["pitch_deg"] for s in "rl"]
+    print(f"  dig: {DIG_BIN_HEIGHT_IN} in bin, floors {pitch[0]:.1f} / {pitch[1]:.1f} deg, scoop to bin floor "
+          f"{d_floor * 1e3:.1f} mm, every other workcell pair {c_other.distance * 1e3:.1f} mm or more "
+          f"({chk.pair_names(c_other.pair)})")
+    check(DIG_FLOOR_CLEARANCE <= d_floor < ik.ENV_CLEARANCE and c_other.ok()
+          and not plain.ok() and abs(plain.env_clear - d_floor) < 1e-9 and plain.limits()["env"] == ik.ENV_CLEARANCE,
+          f"dig: without the exemption the posture is refused: scoop {d_floor * 1e3:.1f} mm from the bin floor "
+          f"(reported {plain.env_clear * 1e3:.1f} mm against {plain.limits()['env'] * 1e3:.0f} mm, {plain.closest['env']})")
+    check(dig.ok() and abs(dig.env_clear - c_other.distance) < 1e-9 and dig.limits()["env"] == c_other.required
+          and (dig.self_clear, dig.hand_clear) == (plain.self_clear, plain.hand_clear),
+          f"dig: with dig_relax({DIG_FLOOR_CLEARANCE}) it is allowed; the report then holds the next pair, "
+          f"{dig.closest['env']} {dig.env_clear * 1e3:.1f} mm against {dig.limits()['env'] * 1e3:.0f} mm; self and "
+          "scoop-to-scoop clearances are unchanged")
+    tight = ik.dig_relax(d_floor + 0.005)
+    rep = ik.evaluate_multi(chk, q, relax=tight)
+    check(not rep.ok() and abs(rep.env_clear - d_floor) < 1e-9 and abs(rep.limits()["env"] - d_floor - 0.005) < 1e-12,
+          f"dig: a stated floor clearance 5 mm above the distance refuses it ({rep.env_clear * 1e3:.1f} mm against "
+          f"{rep.limits()['env'] * 1e3:.1f} mm)")
+    one = ik.evaluate_multi(chk, q, relax=ik.dig_relax(DIG_FLOOR_CLEARANCE, sides="r"))
+    check(not one.ok() and gname(chk.clearance("env", 1.0, ik.dig_relax(DIG_FLOOR_CLEARANCE, sides="r")).pair[0])
+          .startswith(f"{ik.TOOL_GEOM}l_"),
+          f"dig: exempting the right scoop only still refuses the left one ({one.closest['env']} "
+          f"{one.env_clear * 1e3:.1f} mm against {one.limits()['env'] * 1e3:.0f} mm)")
+    pa, lim, _ = chk._group("env", relax)
+    changed = {(int(a), int(b)) for (a, b), v in zip(pa, lim) if v != ik.ENV_CLEARANCE}
+    check(changed == set(floor) and len(pa) == len(env) and all(v == DIG_FLOOR_CLEARANCE for (a, b), v in zip(pa, lim)
+                                                              if (int(a), int(b)) in changed),
+          f"dig: the exemption changes the {len(floor)} scoop x bin_floor pairs and no other of the {len(env)} "
+          "workcell pairs (this model has no product geoms)")
+    for label, rule in (("a wall", (f"{ik.TOOL_GEOM}r_", "bin_wall", 0.0)), ("every bin part", (f"{ik.TOOL_GEOM}r_", "bin_", None)),
+                        ("an arm link", ("arm_r_link5", "bin_floor", 0.0))):
+        try:
+            chk.clearance("env", 1.0, ik.Relax((rule,)))
+            check(False, f"dig: a rule naming {label} {rule} is refused")
+        except ValueError as e:
+            check(True, f"dig: a rule naming {label} raises ({str(e)[:70]}...)")
+    # the scoop pushed toward a bin wall: refused with the exemption
+    qw, c_wall = dict(q), chk.clearance(walls, 1.0, relax)
+    for _ in range(200):
+        if c_wall.distance < ik.ENV_CLEARANCE - 0.01:
+            break
+        qw["base_y"] -= 0.005
+        chk.set_q(qw)
+        c_wall = chk.clearance(walls, 1.0, relax)
+    rep = ik.evaluate_multi(chk, qw, relax=relax)
+    check(0.0 < c_wall.distance < ik.ENV_CLEARANCE and c_wall.required == ik.ENV_CLEARANCE and not rep.ok()
+          and rep.env_clear < rep.limits()["env"] == ik.ENV_CLEARANCE,
+          f"dig: chassis moved {(q['base_y'] - qw['base_y']) * 1e3:.0f} mm toward a wall: {chk.pair_names(c_wall.pair)} "
+          f"{c_wall.distance * 1e3:.1f} mm is refused with the exemption (reported {rep.closest['env']} "
+          f"{rep.env_clear * 1e3:.1f} mm against {rep.limits()['env'] * 1e3:.0f} mm)")
+    chk.set_q(q)
+    mujoco.mj_forward(m, chk.data)
+    lookat = (chk.data.site_xpos[m.site("tcp_r").id] + chk.data.site_xpos[m.site("tcp_l").id]) / 2
+    for path in render(m, chk.data, f"{tag}_dig", lookat + [0, 0, 0.3]):
+        print(f"  render: {path}")
+    g2_model.build_model()      # leave build/g2_workcell.xml as this configuration's own model
+
+
 def render(model, data, tag: str, lookat: np.ndarray) -> list[Path]:
     import imageio.v3 as iio
 
@@ -152,15 +278,22 @@ def run_one() -> bool:
               "tcp_r / tcp_l are on the gripper base links")
         return not FAILED
 
-    doc = g2_model.load_tool_proxy()
-    S = {"r": np.eye(3), "l": g2_model.tool_left_map(doc)}
-    print(f"  proxy: {g2_model.tool_proxy_path()}")
-    print(f"  left arm, from the file: (x, y, z) -> {np.diag(S['l']).astype(int).tolist()} in arm_l_end_link")
+    docs = {s: g2_model.load_tool_proxy(s) for s in "rl"}
+    S = {s: g2_model.tool_side_map(docs[s], s) for s in "rl"}
+    for s in "rl":
+        print(f"  proxy {s}: {g2_model.tool_proxy_path(s)}")
+    print(f"  left arm, from its file: (x, y, z) -> {np.diag(S['l']).astype(int).tolist()} in arm_l_end_link")
+    if g2_model.TOOL in g2_model.REVF2_TOOLS:
+        want_opt = dict(zip("rl", g2_model.REVF2_TOOLS[g2_model.TOOL]))
+        check(all(docs[s].get("option") == want_opt[s] and docs[s].get("m_deg") == 10.0 for s in "rl"),
+              f"Rev F2 options by arm: right {docs['r'].get('option')}, left {docs['l'].get('option')}, both mounted "
+              f"{docs['r'].get('m_deg')} deg (wanted {want_opt['r']} / {want_opt['l']})")
     check(not any(m.body(b).name.startswith("gripper") for b in range(m.nbody)) and ik.GRIP_R not in chk.qadr,
           "no gripper bodies or gripper joints in the model")
     wc = [g for g in chk.env_geoms]
     body_geoms = [g for g in chk.robot_geoms if ik._side(bname(g)) == "B"]
     for s in "rl":
+        doc = docs[s]
         o = "l" if s == "r" else "r"
         end = m.body(f"arm_{s}_end_link").id
         names = [f"{ik.TOOL_GEOM}{s}_{p['name']}" for p in doc["pieces"]]
@@ -212,13 +345,59 @@ def run_one() -> bool:
               f"{s}: tool mass {tb.mass[0]:.4f} kg (file {pay['tool_mass_kg']}), centre of mass "
               f"{np.round(tb.ipos, 5).tolist()} (file {np.round(com, 5).tolist()}), principal inertia "
               f"{np.round(tb.inertia, 5).tolist()} kg m2")
+        if "inertia" in pay:
+            t = pay["inertia"]["about_com_kg_m2"]
+            If = np.array([[t["ixx"], t["ixy"], t["ixz"]], [t["ixy"], t["iyy"], t["iyz"]], [t["ixz"], t["iyz"], t["izz"]]])
+            If = S[s] @ If @ S[s].T
+            Im = body_inertia(m, tb.id)
+            solid = pay["tool_mass_kg"] * g2_model._solid_inertia(
+                [np.array(p["vertices_m"]) @ S[s].T for p in doc["pieces"]])[1]
+            check(np.abs(Im - If).max() < 1e-9
+                  and np.allclose(np.sort(tb.inertia), np.sort(pay["inertia"]["principal_kg_m2"]), atol=2e-6),
+                  f"{s}: inertia tensor about the centre of mass is the file's (ixx, iyy, izz, iyz = "
+                  f"{Im[0, 0]:.6f}, {Im[1, 1]:.6f}, {Im[2, 2]:.6f}, {Im[1, 2]:+.6f} kg m2; file iyz "
+                  f"{If[1, 2]:+.6f}); the solid pieces would give {np.round(np.diag(solid), 6).tolist()}")
+        # bowl frame: the flat floor
+        bowl = g2_model.bowl_frame(s, doc)
+        if bowl["floor_rear"] is not None:
+            tcpd = doc["tcp"]
+            centre, front = (S[s] @ np.array(tcpd[k]["xyz_m"]) for k in ("bowl_centre", "ramp_start_centre"))
+            pts = {k: np.array(m.site(f"{n}{s}").pos) for k, n in g2_model.BOWL_SITES.items()}
+            rear = pts["floor_rear"]
+            flat = np.linalg.norm(front - rear)
+            mount = float(np.rad2deg(np.arcsin(abs(fwd[1]))))
+            ramp = S[s] @ np.array(axes["ramp_forward"])
+            ramp_deg = float(np.rad2deg(np.arccos(np.clip(ramp @ fwd, -1, 1))))
+            floor_piece = np.array(next(p for p in doc["pieces"] if p["name"] == "floor_flat")["vertices_m"]) @ S[s].T
+            gaps = [hull_gap(pts[k], floor_piece) for k in pts]
+            check(np.allclose(pts["floor_centre"], centre, atol=1e-6) and np.allclose(pts["floor_front"], front, atol=1e-6)
+                  and np.allclose(rear, centre - (front - centre), atol=1e-6)
+                  and np.allclose((front - rear) / flat, fwd, atol=5e-4) and abs((rear - centre) @ nrm) < 5e-5
+                  and max(gaps) < 0.004 and all(m.site(f"{n}{s}").bodyid[0] == end for n in g2_model.BOWL_SITES.values())
+                  and abs(mount - doc["m_deg"]) < 0.01 and abs(ramp_deg - doc["ramp_deg"]) < 0.01,
+                  f"{s}: bowl sites: flat floor from rear {np.round(rear, 4).tolist()} to front "
+                  f"{np.round(front, 4).tolist()} ({flat * 1e3:.1f} mm, along the floor axis, at most "
+                  f"{max(gaps) * 1e3:.1f} mm off the floor_flat piece); floor {mount:.2f} deg to the tool axis "
+                  f"(file m {doc['m_deg']}), ramp {ramp_deg:.2f} deg steeper (file {doc['ramp_deg']})")
         check(abs(sum(m.body_mass[b] for b in sub) - m.body_mass[end] - pay["tool_mass_kg"]) < 1e-9,
               f"{s}: everything past the flange weighs the tool mass (end link itself {m.body_mass[end]:.4f} kg)")
-    n = len(doc["pieces"])
-    check(hand == {frozenset((a, b)) for a in tool["r"] for b in tool["l"]},
-          f"hand pairs are exactly scoop x scoop ({n} x {n} = {len(hand)}) at HAND_CLEARANCE")
-    check({(a, b) for a in tool["r"] + tool["l"] for b in wc} <= set(chk.env_pairs()),
-          f"every scoop piece is paired with every workcell geom ({len(wc)}) at ENV_CLEARANCE")
+    check(hand == {frozenset((a, b)) for a in tool["r"] for b in tool["l"]}
+          and all(chk.required[p] == ik.SCOOP_CLEARANCE for p in chk.hand_pairs)
+          and ik.SCOOP_CLEARANCE == 0.02 and ik.HAND_CLEARANCE == 0.005,
+          f"hand pairs are exactly scoop x scoop ({len(tool['r'])} x {len(tool['l'])} = {len(hand)}), each required "
+          f"{ik.SCOOP_CLEARANCE * 1e3:.0f} mm (SCOOP_CLEARANCE; the Omnipicker's HAND_CLEARANCE stays "
+          f"{ik.HAND_CLEARANCE * 1e3:.0f} mm)")
+    check({(a, b) for a in tool["r"] + tool["l"] for b in wc} <= set(chk.env_pairs())
+          and all(chk.required[p] == ik.ENV_CLEARANCE for p in chk.env_pairs()),
+          f"every scoop piece is paired with every workcell geom ({len(wc)}); all {len(chk.env_pairs())} workcell "
+          f"pairs are required {ik.ENV_CLEARANCE * 1e3:.0f} mm")
+    wrist_all = {p for p in chk.self_pairs if chk.camera_wrist_pair(*p)}
+    check(set(chk.required) == set(chk.env_pairs()) | set(chk.self_pairs) | set(chk.hand_pairs)
+          and all(chk.required[p] == (ik.CAMERA_WRIST_CLEARANCE if p in wrist_all else ik.SELF_CLEARANCE)
+                  for p in chk.self_pairs),
+          f"every checked pair has a requirement: {len(chk.self_pairs) - len(wrist_all)} self pairs "
+          f"{ik.SELF_CLEARANCE * 1e3:.0f} mm, {len(wrist_all)} camera x own wrist pairs "
+          f"{ik.CAMERA_WRIST_CLEARANCE * 1e3:.0f} mm")
     check(all(m.geom_contype[g] == 1 and m.geom_conaffinity[g] == 2 for s in "rl" for g in tool[s] + cam[s]),
           "scoop and camera pieces collide with the workcell in the physics replay (contype 1, conaffinity 2)")
 
@@ -249,14 +428,14 @@ def run_one() -> bool:
                   f"({len(others) - len(body_geoms)}), their own links 1 to 4, 6 and 7 ({len(own_links)}) and "
                   f"their own scoop ({len(tool[s])})")
             wrist = {frozenset((a, b)) for a in cam[s] for b in link[6] + link[7]}
-            mine = {frozenset(p): v for p, v in chk.pair_credit.items() if set(p) & set(cam[s]) and
-                    bname(next(g for g in p if g not in cam[s])).startswith(f"arm_{s}_")}
-            credit = ik.SELF_CLEARANCE - ik.CAMERA_WRIST_CLEARANCE
-            check(set(mine) == wrist and all(abs(v - credit) < 1e-12 for v in mine.values())
+            mine = {frozenset(p) for p in chk.self_pairs if set(p) & set(cam[s])
+                    and chk.required[p] != ik.SELF_CLEARANCE}
+            check(mine == wrist and all(chk.required[p] == ik.CAMERA_WRIST_CLEARANCE for p in chk.self_pairs
+                                        if frozenset(p) in wrist)
                   and 0 < ik.CAMERA_WRIST_CLEARANCE < ik.SELF_CLEARANCE,
                   f"{s}: the {len(wrist)} camera x own link 6 / 7 pairs, and no other pair of this camera, are "
-                  f"held at CAMERA_WRIST_CLEARANCE ({ik.CAMERA_WRIST_CLEARANCE * 1e3:.0f} mm)")
-            # a wrist posture with the bracket between the two clearances: allowed, and counted as said
+                  f"required CAMERA_WRIST_CLEARANCE ({ik.CAMERA_WRIST_CLEARANCE * 1e3:.0f} mm)")
+            # a wrist posture with the bracket between the two clearances: allowed, reported as it is
             arm = ik.ARM_R if s == "r" else ik.ARM_L
             q0 = {n: 0.0 for n in arm}
             qw = {**q0, arm[5]: float(np.deg2rad(-53.5)), arm[6]: float(np.deg2rad(43.1))}
@@ -264,11 +443,29 @@ def run_one() -> bool:
             wl = [p for p in chk.self_pairs if frozenset(p) in wrist]
             fromto = np.zeros(6)
             true = min(mujoco.mj_geomDistance(m, d, a, b, 1.0, fromto) for a, b in wl)
-            counted = chk.min_distance(wl, 1.0)[0]
-            check(ik.CAMERA_WRIST_CLEARANCE <= true < ik.SELF_CLEARANCE and abs(counted - true - credit) < 1e-12
-                  and counted >= ik.SELF_CLEARANCE,
+            c = chk.clearance(wl, 1.0)
+            check(ik.CAMERA_WRIST_CLEARANCE <= true < ik.SELF_CLEARANCE and abs(c.distance - true) < 1e-12
+                  and abs(chk.min_distance(wl, 1.0)[0] - true) < 1e-12
+                  and c.required == ik.CAMERA_WRIST_CLEARANCE and c.ok(),
                   f"{s}: wrist at j6 -53.5, j7 43.1 deg: bracket {true * 1e3:.1f} mm from its own wrist links is "
-                  f"allowed (counted as {counted * 1e3:.1f} mm against SELF_CLEARANCE)")
+                  f"allowed and reported as {c.distance * 1e3:.1f} mm against {c.required * 1e3:.0f} mm (no offset)")
+            # the wrist's whole range: how close the bracket gets to links 6 and 7
+            lo6, hi6 = m.jnt_range[m.joint(arm[5]).id]
+            lo7, hi7 = m.jnt_range[m.joint(arm[6]).id]
+            low = (1.0, 0.0, 0.0)
+            for a6 in np.linspace(lo6, hi6, 25):
+                for a7 in np.linspace(lo7, hi7, 25):
+                    chk.set_q({**q0, arm[5]: float(a6), arm[6]: float(a7)})
+                    low = min(low, (chk.min_distance(wl, 1.0)[0], a6, a7))
+            print(f"  {s}: bracket to its own wrist links over the whole j6 x j7 range (25 x 25): at least "
+                  f"{low[0] * 1e3:.1f} mm (j6 {np.rad2deg(low[1]):.0f}, j7 {np.rad2deg(low[2]):.0f} deg): "
+                  + ("this pair alone never refuses a posture" if low[0] >= ik.CAMERA_WRIST_CLEARANCE else
+                     "under the 10 mm limit there"))
+            if low[0] < ik.CAMERA_WRIST_CLEARANCE:
+                chk.set_q({**q0, arm[5]: float(low[1]), arm[6]: float(low[2])})
+                c = chk.clearance(wl, 1.0)
+                check(not c.ok() and c.required == ik.CAMERA_WRIST_CLEARANCE,
+                      f"{s}: bracket {c.distance * 1e3:.1f} mm from its own wrist links is refused")
             chk.set_q(q0)
             check(not any(frozenset((a, b)) in pairs for a in cam[s] for b in link[5] + cam[s]),
                   f"{s}: camera pieces are not paired with link 5 or each other: rigidly fixed to link 5")
@@ -284,20 +481,35 @@ def run_one() -> bool:
     base = m.body("base_link").id
     Rb, pb = d.xmat[base].reshape(3, 3), d.xpos[base]
     to_base = lambda P: (P - pb) @ Rb                      # noqa: E731
-    for label, gr, gl in [("scoop", tool["r"], tool["l"])] + ([("camera", cam["r"], cam["l"])] if cam["r"] else []):
+    # the left tool against its own file, carried by the right arm's flange and mirrored (for the same
+    # scoop on both arms that is: the left scoop is the mirror image of the right one)
+    end_r = m.body("arm_r_end_link").id
+    via_right = lambda P: to_base(P @ d.xmat[end_r].reshape(3, 3).T + d.xpos[end_r]) @ MIRROR   # noqa: E731
+    worst = max(float(np.abs(np.sort(via_right(hull_corners(np.array(p["vertices_m"]))), axis=0)
+                             - np.sort(to_base(world_vertices(m, d, g)), axis=0)).max())
+                for p, g in zip(docs["l"]["pieces"], tool["l"]))
+    same = g2_model.tool_proxy_path("r") == g2_model.tool_proxy_path("l")
+    check(worst < 1e-3, "left scoop pieces are the mirror image, across the robot's mid-plane, of "
+                        + ("the right ones" if same else "the left file's scoop on the right flange")
+                        + f" (worst {worst * 1e3:.3f} mm)")
+    if cam["r"]:
         worst = max(float(np.abs(np.sort(to_base(world_vertices(m, d, a)) @ MIRROR, axis=0)
-                                 - np.sort(to_base(world_vertices(m, d, b)), axis=0)).max()) for a, b in zip(gr, gl))
-        check(worst < 1e-3, f"left {label} pieces are the mirror image of the right ones across the robot's "
+                                 - np.sort(to_base(world_vertices(m, d, b)), axis=0)).max())
+                    for a, b in zip(cam["r"], cam["l"]))
+        check(worst < 1e-3, f"left camera pieces are the mirror image of the right ones across the robot's "
                             f"mid-plane (worst {worst * 1e3:.3f} mm)")
     tr, tl = to_base(d.site_xpos[m.site("tcp_r").id]), to_base(d.site_xpos[m.site("tcp_l").id])
-    check(np.linalg.norm(tr @ MIRROR - tl) < 1e-3, f"tcp_l is the mirror of tcp_r: R {np.round(tr, 4).tolist()}, "
-                                                   f"L {np.round(tl, 4).tolist()} m in the base frame")
+    tl_want = via_right(np.array(docs["l"]["tcp"]["lip_centre"]["xyz_m"])[None])[0]
+    check(np.linalg.norm(tl_want - tl) < 1e-3 and (not same or np.linalg.norm(tr @ MIRROR - tl) < 1e-3),
+          f"tcp_l is the mirror of {'tcp_r' if same else 'the left file lip centre on the right flange'}: "
+          f"R {np.round(tr, 4).tolist()}, L {np.round(tl, 4).tolist()} m in the base frame")
     for s in "rl":
         site = m.site(f"tcp_{s}").id
         Rw = Rb.T @ d.site_xmat[site].reshape(3, 3)
         up, fwd = Rw[2, 2], Rw[0, 0]
         z = {gname(g): to_base(world_vertices(m, d, g))[:, 2] for g in tool[s]}
-        floors = [v for k, v in z.items() if "floor" in k]
+        # a floor with a ramp (Rev F): only its flat part lies under the walls, the ramp rises to the lip
+        floors = [v for k, v in z.items() if k.endswith("floor_flat")] or [v for k, v in z.items() if "floor" in k]
         walls = [v for k, v in z.items() if "wall" in k or "back" in k]
         if not floors or not walls:
             check(False, f"{s}: carry: the proxy has no piece named *floor* or *wall*/*back* ({sorted(z)})")
@@ -313,12 +525,46 @@ def run_one() -> bool:
     rep = ik.evaluate_multi(chk, q)
     print(f"  clearances in this posture: scoop to scoop {rep.hand_clear * 1e3:.1f} mm, other self pairs "
           f"{rep.self_clear * 1e3:.1f} mm (no workcell nearby: chassis at the origin)")
+    check(abs(rep.hand_clear - chk.min_distance(chk.hand_pairs, 1.0)[0]) < 1e-12
+          and rep.limits() == dict(env=ik.ENV_CLEARANCE, self=chk.clearance("self").required, hand=ik.SCOOP_CLEARANCE)
+          and set(rep.as_dict()["clearance"]) == {"env", "self", "hand"}
+          and list(rep.__dataclass_fields__) == ["pos_err", "approach_err_deg", "coupled", "tilt_deg", "shift",
+                                                 "env_clear", "self_clear", "hand_clear"],
+          f"report: true distances with their limits (self {rep.self_clear * 1e3:.1f} of {rep.limits()['self'] * 1e3:.0f} mm, "
+          f"{rep.closest['self']}; scoops {rep.hand_clear * 1e3:.1f} of {rep.limits()['hand'] * 1e3:.0f} mm); "
+          "the dataclass fields are unchanged")
     for s in "rl":
-        dist = {k: chk.min_distance(v, 1.0)[0] for k, v in own_arm_groups(chk, ik, s).items()}
-        worst = min(dist, key=dist.get)
-        check(dist[worst] >= ik.SELF_CLEARANCE,
-              f"{s}: carry: scoop and camera keep their clearance to their own arm (closest: {worst}, "
-              f"{dist[worst] * 1e3:.1f} mm counted against SELF_CLEARANCE)")
+        b = chk.bowl(s)
+        if b["floor_rear"] is None:
+            continue
+        run = b["floor_front"] - b["floor_rear"]
+        direct = float(np.rad2deg(np.arcsin(run[2] / np.linalg.norm(run))))
+        check(abs(b["pitch_deg"] - direct) < 0.02 and abs(b["roll_deg"]) < 1.0,
+              f"{s}: carry: Checker.bowl pitch of the flat floor {b['pitch_deg']:+.2f} deg (lip up positive) equals "
+              f"the slope of the line rear -> front of the flat floor ({direct:+.2f} deg); roll {b['roll_deg']:+.2f} deg")
+    for s in "rl":
+        cl = {k: chk.clearance(v, 1.0) for k, v in own_arm_groups(chk, ik, s).items()}
+        worst = min(cl, key=lambda k: cl[k].margin)
+        check(cl[worst].ok(),
+              f"{s}: carry: scoop and camera keep their clearance to their own arm (least margin: {worst}, "
+              f"{cl[worst].distance * 1e3:.1f} mm against {cl[worst].required * 1e3:.0f} mm)")
+
+    # the two scoops closer than SCOOP_CLEARANCE, nothing else wrong: refused, and by that pair only
+    qs, n_step = dict(q), 0
+    while chk.clearance("hand", 1.0).distance >= ik.SCOOP_CLEARANCE - 0.002 and n_step < 80:
+        n_step += 1
+        qs[ik.ARM_R[2]] = q[ik.ARM_R[2]] + n_step * SCOOP_CLOSE_STEP
+        qs[ik.ARM_L[2]] = q[ik.ARM_L[2]] + MIRROR_SIGNS[2] * n_step * SCOOP_CLOSE_STEP
+        chk.set_q(qs)
+    rep_s = ik.evaluate_multi(chk, qs)
+    check(ik.HAND_CLEARANCE <= rep_s.hand_clear < ik.SCOOP_CLEARANCE and rep_s.limits()["hand"] == ik.SCOOP_CLEARANCE
+          and rep_s.self_clear >= rep_s.limits()["self"] and rep_s.env_clear >= rep_s.limits()["env"]
+          and rep_s.coupled == 0.0 and not rep_s.ok(),
+          f"scoops {rep_s.hand_clear * 1e3:.1f} mm apart ({rep_s.closest['hand']}; both arms' joint 3 turned "
+          f"{n_step * SCOOP_CLOSE_STEP:.2f} rad from carry): refused at {ik.SCOOP_CLEARANCE * 1e3:.0f} mm, though it "
+          f"is over the Omnipicker's {ik.HAND_CLEARANCE * 1e3:.0f} mm and every other pair is clear (self "
+          f"{rep_s.self_clear * 1e3:.1f} of {rep_s.limits()['self'] * 1e3:.0f} mm)")
+    chk.set_q(q)
 
     # the scoop folded into its own upper arm must be refused: where it overlaps the arm (and the torso
     # too), and where its own arm is the only thing it is too close to
@@ -336,7 +582,8 @@ def run_one() -> bool:
             rep = ik.evaluate_multi(chk, qf)
             inside = bool(np.all(x >= lo) and np.all(x <= hi) and rep.coupled == 0.0)
             d_upper, (ga, gb) = chk.min_distance(upper, 1.0)
-            d_own, d_rest = chk.min_distance(own, 1.0)[0], chk.min_distance(rest, 1.0)[0]
+            c_own, c_rest = chk.clearance(own, 1.0), chk.clearance(rest, 1.0)
+            d_own, d_rest = c_own.distance, c_rest.distance
             names = sorted((gname(ga), gname(gb)), key=lambda n: not n.startswith(ik.TOOL_GEOM))
             at = ", ".join(f"{v:.0f}" for v in np.rad2deg(x))
             if label == "overlap":
@@ -345,12 +592,14 @@ def run_one() -> bool:
                       f"limits): {names[0]} x {names[1]} {d_upper * 1e3:.1f} mm, reported as a collision (self "
                       f"clearance {rep.self_clear * 1e3:.1f} mm; the scoop is in the torso too)")
             else:
-                check(inside and d_upper < ik.SELF_CLEARANCE <= d_rest and abs(rep.self_clear - d_own) < 1e-9
-                      and d_own <= d_upper and rep.hand_clear >= ik.HAND_CLEARANCE and not rep.ok(),
+                check(inside and d_upper < ik.SELF_CLEARANCE and c_rest.ok() and not c_own.ok()
+                      and abs(rep.self_clear - d_own) < 1e-9 and rep.limits()["self"] == c_own.required
+                      and rep.hand_clear >= rep.limits()["hand"] and not rep.ok(),
                       f"{s}: only the same-arm pairs refuse this one (arm at {at} deg, inside the limits): "
-                      f"{names[0]} x {names[1]} {d_upper * 1e3:.1f} mm, closest same-arm pair {d_own * 1e3:.1f} mm "
-                      f"= the reported self clearance; every pair not within this arm {d_rest * 1e3:.1f} mm or "
-                      f"more, scoop to scoop {rep.hand_clear * 1e3:.1f} mm")
+                      f"{names[0]} x {names[1]} {d_upper * 1e3:.1f} mm, same-arm pair with the least margin "
+                      f"{d_own * 1e3:.1f} mm against {c_own.required * 1e3:.0f} mm = the reported self clearance; "
+                      f"the pairs not within this arm are clear ({d_rest * 1e3:.1f} mm against "
+                      f"{c_rest.required * 1e3:.0f} mm), scoop to scoop {rep.hand_clear * 1e3:.1f} mm")
     chk.set_q(q)
     mujoco.mj_forward(m, d)
     for s in "rl":      # static check of the mass and its lever: what the wrist joints hold in this posture
@@ -365,6 +614,8 @@ def run_one() -> bool:
     lookat = (d.site_xpos[m.site("tcp_r").id] + d.site_xpos[m.site("tcp_l").id]) / 2 - Rb[:, 0] * 0.35
     for p in render(m, d, tag, lookat):
         print(f"  render: {p}")
+    if g2_model.TOOL in g2_model.REVF2_TOOLS:
+        check_dig_exemption(g2_model, ik, tag)
     return not FAILED
 
 
@@ -375,6 +626,9 @@ def scoop_tools() -> list[str]:
     for proxy in sorted((g2_model.cad_dir() / "broccoli_scoop").glob("rev*/out/s*/collision_proxy.json")):
         if proxy.parents[2].name == "reve":      # the flange-mounted revision; earlier ones were held by the gripper
             out.append(f"{proxy.parents[2].name}_{proxy.parent.name}")
+    proxy = g2_model.cad_dir() / "broccoli_scoop" / "revf2" / "out" / "proxy"
+    if all((proxy / f"{o}_{g2_model.REVF2_MOUNT_TAG}" / "collision_proxy.json").exists() for o in "AB"):
+        out += list(g2_model.REVF2_TOOLS)
     return out
 
 
