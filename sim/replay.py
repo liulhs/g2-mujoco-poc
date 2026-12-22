@@ -7,6 +7,7 @@ tracking error, and records a video.
 """
 from __future__ import annotations
 
+import csv
 import json
 import os
 import sys
@@ -32,6 +33,7 @@ MIN_MOVE_TIME = 0.5     # s, shortest move
 GRIPPER_TIME = 1.0      # s per open/close
 SETTLE_TIME = 0.15      # s hold at each waypoint
 KP, KV = 30000.0, 2500.0  # waist/leg servo gains (stiff high-ratio actuators)
+MOTION_OUT = os.environ.get("MOTION_OUT", "")
 VIDEO_FPS = 30
 # kg of product in each scoop of a scoop plan, held from the start to the end (the worst case: the real load
 # is there only between the dig and the dump). It sits at the centroid of a struck-full bowl and, unlike the
@@ -144,6 +146,7 @@ def schedule(wps: list[dict], joints: list[str]) -> list[tuple]:
             dur = GRIPPER_TIME
         else:
             dur = max(MIN_MOVE_TIME, 1.5 * busy)   # 1.5: smoothstep peak-speed factor
+        dur /= min(float(w.get("speed_scale", 1.0)) for w in wps[i:j])   # a plan may slow a move (scoop dig)
         if len(qs) == 1:
             t += dur
             keys.append((t, qs[0], wps[i]["name"]))
@@ -160,6 +163,29 @@ def schedule(wps: list[dict], joints: list[str]) -> list[tuple]:
         q_prev = qs[-1]
         i = j
     return keys
+
+
+def scoop_views(model, wps: list[dict], cam) -> tuple[dict, dict, list, float]:
+    """Camera views of a scoop plan's video and which one each waypoint is filmed with: a close view into the
+    bin for the dig, the robot's front at the destination, the overview elsewhere. A view is (lookat, distance,
+    azimuth, elevation)."""
+    IN = 0.0254
+    sb, op = g2_model.SOURCE_BIN, g2_model.dest_opening()
+    bin_near = (sb["x0"] * IN + 0.35, (sb["y0"] + sb["d"] / 2) * IN, sb["h"] * IN - 0.15)
+    dest = (op["centre"][0] * IN, op["centre"][1] * IN - 0.55, op["rim"] * IN)       # seen from the robot's front-side
+    views = dict(overview=(tuple(cam.lookat), cam.distance, cam.azimuth, cam.elevation),
+                 dig=(bin_near, 3.0, 150.0, -40.0), dest=(dest, 3.3, -150.0, -22.0))
+    names = [w["name"] for w in wps]
+    view_of = {}
+
+    def mark(first: str, last: str, view: str) -> None:
+        if first in names and last in names:
+            for n in names[names.index(first) + 1: names.index(last) + 1]:
+                view_of[n] = view
+
+    mark("DRIVE_TO_BIN", "BACK_OFF", "dig")
+    mark("TURN_TO_HOPPER", "UNDOCK", "dest")
+    return views, view_of, [], 0.0
 
 
 def target_at(keys: list, t: float) -> tuple[np.ndarray, str]:
@@ -197,7 +223,8 @@ def main() -> int:
     # the plan says (ik.dig_relax); everything else keeps its own requirement
     dig_names = {w["name"] for w in wps if w.get("dig")}
     relax = ik.dig_relax(float(doc["dig"]["floor_clearance_m"])) if dig_names else None
-    groups = ("env", "self") + (() if g2_model.HAS_GRIPPER else ("hand",))
+    scoop = not g2_model.HAS_GRIPPER
+    groups = ("env", "self") + (("hand",) if scoop else ())
     low = {g: dict(margin=1.0, distance=1.0, required=0.0, at="") for g in groups}
     data = mujoco.MjData(model)
     qadr = [model.jnt_qposadr[model.joint(n).id] for n in joints]
@@ -220,10 +247,20 @@ def main() -> int:
     cam = render.make_camera("overview")
     cam.lookat[:] = (2.4, 2.2, 0.8)
     cam.distance, cam.azimuth, cam.elevation = 5.2, -70.0, -35.0
+    views, view_of, path_rows, next_path = scoop_views(model, wps, cam) if scoop else ({}, {}, [], 0.0)
+    # MOTION_OUT=<file.npz>: the replayed motion for other simulations: t, qpos and the world pose of every moving
+    # body at each physics step, the body names, the joint names of qpos and the phases (name, t_start, t_end)
+    motion = dict(t=[], qpos=[], pos=[], quat=[]) if MOTION_OUT else None
+    moving = np.arange(1, model.nbody)
     while data.time < t_end:
         q_ref, seg = target_at(keys, data.time)
         data.ctrl[:] = q_ref
         mujoco.mj_step(model, data)
+        if motion is not None:                                    # every physics step: 500 Hz
+            motion["t"].append(data.time)
+            motion["qpos"].append(data.qpos.astype(np.float32))
+            motion["pos"].append(data.xpos[moving].astype(np.float32))
+            motion["quat"].append(data.xquat[moving].astype(np.float32))
         err = float(np.max(np.abs(data.qpos[qadr][arm_idx] - q_ref[arm_idx])))
         max_base_err = max(max_base_err, float(np.max(np.abs(data.qpos[qadr][base_idx] - q_ref[base_idx]))))
         if err > max_err:
@@ -249,12 +286,43 @@ def main() -> int:
                                   at=f"{model.body(model.geom_bodyid[a]).name}<->{other} {seg}@{data.time:.1f}s")
                     if g != "env" and c.distance < 0:
                         contacts_self.setdefault(low[g]["at"], "penetration")
+        if scoop and data.time >= next_path:                      # the planned bowl path against time, every 0.1 s
+            chk.data.qpos[:] = data.qpos
+            chk.data.qpos[qadr] = q_ref
+            mujoco.mj_kinematics(model, chk.data)
+            row = dict(t_s=round(data.time, 2), heading_to=seg)
+            for side in "rl":
+                b = chk.bowl(side)
+                row.update({f"{side}_lip_{a}_m": round(float(v), 4) for a, v in zip("xyz", b["lip"])})
+                row[f"{side}_floor_pitch_deg"] = round(float(b["pitch_deg"]), 2)
+            path_rows.append(row)
+            next_path += 0.1
         if data.time >= next_frame:
+            if scoop:
+                lookat, cam.distance, cam.azimuth, cam.elevation = views[view_of.get(seg, "overview")]
+                cam.lookat[:] = lookat
             renderer.update_scene(data, camera=cam)
             frames.append(renderer.render().copy())
             next_frame += 1.0 / VIDEO_FPS
     renderer.close()
 
+    if motion is not None:
+        out = Path(MOTION_OUT)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        jn = [""] * model.nq
+        for j in range(model.njnt):
+            jn[model.jnt_qposadr[j]] = model.joint(j).name
+        np.savez_compressed(
+            out, t=np.array(motion["t"]), qpos=np.array(motion["qpos"]), body_pos=np.array(motion["pos"]),
+            body_quat=np.array(motion["quat"]), body_names=np.array([model.body(int(b)).name for b in moving]),
+            qpos_names=np.array(jn), phase_names=np.array([k[2] for k in keys[1:]]),
+            phase_t_start=np.array([k[0] for k in keys[:-1]]), phase_t_end=np.array([k[0] for k in keys[1:]]),
+            timestep=model.opt.timestep, plan=plan.name)
+        try:
+            mujoco.mj_saveLastXML(str(out.with_suffix(".xml")), model)
+        except Exception as e:                                    # the build command rebuilds it as well
+            print("model xml not saved:", e)
+        print("motion ->", out)
     video = OUT / f"poc_replay_{tag}.mp4"
     imageio.mimsave(video, frames, fps=VIDEO_FPS, macro_block_size=8)
     result = dict(duration_s=round(keys[-1][0], 1), max_joint_speed_rad_s=MAX_JOINT_SPEED, body_joint_speed_rad_s=BODY_JOINT_SPEED,
@@ -267,8 +335,18 @@ def main() -> int:
                   min_env_clearance_m=round(low["env"]["distance"], 4), min_env_at=low["env"]["at"],
                   min_self_clearance_m=round(low["self"]["distance"], 4), min_self_at=low["self"]["at"],
                   video=str(video.relative_to(ROOT)))
-    if not g2_model.HAS_GRIPPER:      # a scoop plan: each pair has its own requirement, so say which one was nearest
-        result.update(tool=g2_model.TOOL, payload_kg_per_scoop=PAYLOAD_KG,
+    if scoop:      # a scoop plan: each pair has its own requirement, so say which one was nearest
+        path_file = OUT / f"{plan.stem}_bowl_path_time.csv"
+        with path_file.open("w", newline="") as f:
+            wr = csv.DictWriter(f, fieldnames=list(path_rows[0]))
+            wr.writeheader()
+            wr.writerows(path_rows)
+        # the first arrival at the carry posture ends the one-time setup (out of the reset pose); the rest repeats
+        t_of = {k[2]: k[0] for k in keys}
+        setup = t_of.get("CARRY", 0.0)
+        result.update(setup_s=round(setup, 1), repeating_cycle_s=round(keys[-1][0] - setup, 1),
+                      bowl_path=str(path_file.relative_to(ROOT)),
+                      tool=g2_model.TOOL, payload_kg_per_scoop=PAYLOAD_KG,
                       least_margin={g: dict(distance_m=round(v["distance"], 4), required_m=round(v["required"], 4),
                                             at=v["at"]) for g, v in low.items()})
     (OUT / f"replay_report_{tag}.json").write_text(json.dumps(result, indent=2))

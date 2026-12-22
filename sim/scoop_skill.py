@@ -50,7 +50,7 @@ ARMS = {"r": ik.ARM_R, "l": ik.ARM_L}
 MIRROR = np.array([-1, 1, -1, 1, -1, 1, -1.0])     # q_left = MIRROR * q_right is the mirror posture
 LAT = 0.17                               # m, lip centre from the robot's mid-plane
 SEEDS = json.loads((ROOT / "scoop_seeds.json").read_text())["seeds"]
-_DEFAULTS = {n: copy.deepcopy(getattr(g2_model, n)) for n in ("BAIL", "JIB", "HOPPER", "SOURCE_BIN")}
+_DEFAULTS = {n: copy.deepcopy(getattr(g2_model, n)) for n in ("BAIL", "JIB", "HOPPER", "SOURCE_BIN", "BIN_CUTOUT")}
 
 
 @dataclass(frozen=True)
@@ -72,6 +72,8 @@ class Rules:
     line_tol: float = 0.030              # lip stays this close to the straight line between two waypoints
     max_joint_step: float = 0.9          # rad between neighbouring waypoints (a larger step is an IK branch jump)
     wall_margin: float = 0.12            # lip centre to a bin wall, by the parameters alone
+    com_forward: float | None = None     # cap on the centre of mass ahead of the wheel-base centre (None: not checked)
+    load_kg: float = 0.0                 # product in each scoop, counted in the centre of mass
 
 
 RULES = Rules()
@@ -167,7 +169,14 @@ class Rig:
     """The robot with its scoops in one workcell variant, the solver and the rule checks."""
 
     def __init__(self, bin_height_in: float | None = None, bail: bool = True, jib: bool = True,
-                 jib_corner: str = "front_right", rules: Rules = RULES):
+                 jib_corner: str = "front_right", rules: Rules = RULES, bin_size_in: tuple | None = None,
+                 cutout: dict | None = None, bin_bottom_in: float | None = None):
+        """bin_size_in: (along x, along y) footprint; cutout: entries of g2_model.BIN_CUTOUT to change (w=0 is
+        no cutout). What is not given stays as the environment set it.
+        bin_bottom_in: the inside bottom of the bin above the room floor when the bin stands on something (a
+        pallet). The model's bin is not changed (its walls reach the room floor); product heights are then
+        measured from this bottom and no part of a scoop may come within Rules.floor of it."""
+        self.bin_bottom = None if bin_bottom_in is None else float(bin_bottom_in) * IN
         for n, d in _DEFAULTS.items():
             getattr(g2_model, n).clear()
             getattr(g2_model, n).update(copy.deepcopy(d))
@@ -175,6 +184,10 @@ class Rig:
             raise ValueError("scoop_skill needs a scoop tool: set G2_TOOL (and G2_CAMERA=forearm)")
         if bin_height_in is not None:
             g2_model.SOURCE_BIN["h"] = float(bin_height_in)
+        if bin_size_in is not None:
+            g2_model.SOURCE_BIN.update(g2_model.bin_footprint(*bin_size_in))
+        if cutout is not None:
+            g2_model.BIN_CUTOUT.update(cutout)
         if g2_model.DEST_BOX["on"]:              # the carton has nothing overhead
             bail = jib = False
         g2_model.BAIL["on"], g2_model.JIB["on"], g2_model.JIB["corner"] = bool(bail), bool(jib), jib_corner
@@ -203,20 +216,35 @@ class Rig:
         self.tools = self._tool_info()
         self.same_tools = self.tools["r"]["option"] == self.tools["l"]["option"]
         self.head = {n: 0.0 for n in ik.HEAD}
+        self.extra_seeds: list[dict] = []        # more starting postures for dig(), see seed_names()
+        self.base_body = m.body("base_link").id
+        self.wheel_bodies = [b for b in range(m.nbody) if "wheel" in m.body(b).name]
+        self.tool_body = {s: int(m.geom_bodyid[self.tool[s][0]]) for s in "rl"}
 
     # ---- numbers read back from the model ---------------------------------------------------------------------
     def _workcell(self) -> dict:
         """Bin and destination in metres, from the model's own parameters (so a wall with a cutout, another
         footprint or the carton in place of the hopper need nothing special here). hop_c, hop_r and hop_rim_z
-        describe the destination opening whatever it is: centre, half its clear size along y, rim height."""
-        sb, op = g2_model.SOURCE_BIN, g2_model.dest_opening()
+        describe the destination opening whatever it is: centre, half its clear size along y, rim height.
+        cutout: None, or the opening's wall, its sill (world z) and its two ends along the wall (world)."""
+        sb, op, cut = g2_model.SOURCE_BIN, g2_model.dest_opening(), g2_model.bin_cutout()
         fl = self.model.geom("bin_floor")
         x0, y0, t = sb["x0"] * IN, sb["y0"] * IN, sb["wall"] * IN
-        return dict(bin_x=(x0 + t, x0 + sb["w"] * IN - t), bin_y=(y0 + t, y0 + sb["d"] * IN - t),    # inside faces
-                    bin_x_out=x0,                                                    # outside face of the near wall
-                    bin_floor_z=float(fl.pos[2] + fl.size[2]), bin_rim_z=sb["h"] * IN,
-                    hop_c=(op["centre"][0] * IN, op["centre"][1] * IN), hop_r=op["size"][1] / 2 * IN,
-                    hop_rim_z=op["rim"] * IN, dest_kind=op["kind"], dest_half_x=op["size"][0] / 2 * IN)
+        x1, y1 = x0 + sb["w"] * IN, y0 + sb["d"] * IN
+        out = dict(bin_x=(x0 + t, x1 - t), bin_y=(y0 + t, y1 - t),                      # inside faces
+                   bin_x_out=x0,                                                        # outside face of the near wall
+                   bin_floor_z=float(fl.pos[2] + fl.size[2]), bin_rim_z=sb["h"] * IN, cutout=None,
+                   hop_c=(op["centre"][0] * IN, op["centre"][1] * IN), hop_r=op["size"][1] / 2 * IN,
+                   hop_rim_z=op["rim"] * IN, dest_kind=op["kind"], dest_half_x=op["size"][0] / 2 * IN)
+        if cut:
+            mid = 0.5 * (y0 + y1) if cut["side"] in ("w", "e") else 0.5 * (x0 + x1)
+            out["cutout"] = dict(side=cut["side"], sill_z=cut["sill"] * IN,
+                                 span=(mid + (cut["x"] - cut["w"] / 2) * IN, mid + (cut["x"] + cut["w"] / 2) * IN))
+        if self.bin_bottom is not None:
+            if not out["bin_floor_z"] <= self.bin_bottom < out["bin_rim_z"]:
+                raise ValueError("bin_bottom_in must be between the model's bin floor and the rim")
+            out["bin_floor_z"] = self.bin_bottom
+        return out
 
     def _tool_info(self) -> dict:
         """Per side: scoop option, best carry pitch, the rear end of the flat floor in the lip frame (along the
@@ -281,6 +309,39 @@ class Rig:
             return None
         return ((0.0, 1.0, 0.0), self.wc["hop_c"][1] - g2_model.BAIL["thick"] / 2 * IN)
 
+    def com(self, load_kg: float | None = None) -> dict:
+        """Centre of mass of the whole robot (scoops, cameras and `load_kg` of product in each scoop, default
+        Rules.load_kg) at the posture last set, in the chassis frame and measured from the centre of the wheel
+        base (the mean of the wheel bodies): forward (chassis +x), left, height above the floor, and the mass."""
+        m, d = self.model, self.data
+        load = self.rules.load_kg if load_kg is None else load_kg
+        mass = float(m.body_subtreemass[self.base_body])
+        c = d.subtree_com[self.base_body] * mass
+        for s in "rl":
+            b = self.tool_body[s]
+            c = c + load * (d.xpos[b] + d.xmat[b].reshape(3, 3) @ np.array(self.tools[s]["struck_centroid"]))
+        mass += 2 * load
+        centre = np.mean([d.xpos[b] for b in self.wheel_bodies], axis=0)
+        R = d.xmat[self.base_body].reshape(3, 3)
+        v = R.T @ (c / mass - centre)
+        return dict(forward=float(v[0]), left=float(v[1]), height=float(c[2] / mass), mass=mass)
+
+    def gravity_torque(self, load_kg: float | None = None) -> dict:
+        """Static joint torque (N m) that holds the posture last set against gravity, with `load_kg` of product
+        in each scoop: joint name -> torque, for the torso and arm joints."""
+        m, d = self.model, self.data
+        load = self.rules.load_kg if load_kg is None else load_kg
+        d.qvel[:] = 0.0
+        mujoco.mj_forward(m, d)
+        tau = d.qfrc_bias.copy()
+        jacp = np.zeros((3, m.nv))
+        for s in "rl":
+            b = self.tool_body[s]
+            p = d.xpos[b] + d.xmat[b].reshape(3, 3) @ np.array(self.tools[s]["struck_centroid"])
+            mujoco.mj_jac(m, d, jacp, None, p, b)
+            tau -= jacp.T @ (load * m.opt.gravity)
+        return {n: float(tau[m.jnt_dofadr[m.joint(n).id]]) for n in ik.BODY + ik.ARM_R + ik.ARM_L}
+
     # ---- rule numbers of the current state ----------------------------------------------------------------------
     def _margins(self, ctx: Ctx, cutoff: float) -> dict:
         """name -> (true distance or value, its requirement, pair). Smaller than the requirement = broken.
@@ -298,6 +359,9 @@ class Rig:
                            "camera or bracket above the product surface")
             out["wrist"] = (min(cutoff, self.low_point(self.link_geoms, box) - ctx.surface_z), R.wrist,
                             "arm link above the product surface")
+        if self.bin_bottom is not None:
+            out["floor"] = (min(cutoff, self.low_point(self.tool["r"] + self.tool["l"]) - self.bin_bottom), R.floor,
+                            "scoop above the raised bin bottom")
         if ctx.plane is not None:
             out["plane"] = (min(cutoff, -self.beyond_plane(ctx.plane)), R.env, "robot to the bail plane")
         return out
@@ -305,9 +369,12 @@ class Rig:
     def _state_limits(self) -> list[tuple[str, float, float]]:
         chk, R = self.chk, self.rules
         tilt, shift = chk.torso_state()
-        return [("coupled", max(0.0, chk.coupled_violation()), 1e-3),
-                ("tilt", float(np.degrees(tilt)), R.tilt_deg + 0.5),
-                ("shift", shift, R.shift + 0.01)]
+        out = [("coupled", max(0.0, chk.coupled_violation()), 1e-3),
+               ("tilt", float(np.degrees(tilt)), R.tilt_deg + 0.5),
+               ("shift", shift, R.shift + 0.01)]
+        if R.com_forward is not None:
+            out.append(("com", self.com()["forward"], R.com_forward))
+        return out
 
     # ---- solve ------------------------------------------------------------------------------------------------
     def solve(self, base: dict, targets: dict[str, ArmTarget], seed: dict, free: tuple[str, ...], ctx: Ctx,
@@ -384,8 +451,11 @@ class Rig:
             cv = max(cv, float(np.max(A @ self.data.qpos[idx] - (b - ik.COUPLED_MARGIN))))
         tilt, shift = chk.torso_state()
         spare_tilt, spare_shift = self.solve_spare
-        return [("coupled", max(0.0, cv), 0.0), ("tilt", float(tilt), np.radians(R.tilt_deg - spare_tilt)),
-                ("shift", shift, R.shift - spare_shift)]
+        out = [("coupled", max(0.0, cv), 0.0), ("tilt", float(tilt), np.radians(R.tilt_deg - spare_tilt)),
+               ("shift", shift, R.shift - spare_shift)]
+        if R.com_forward is not None:
+            out.append(("com", self.com()["forward"], R.com_forward))
+        return out
 
     # ---- check ------------------------------------------------------------------------------------------------
     def report(self, q: dict, targets: dict[str, ArmTarget] | None = None, ctx: Ctx = Ctx(), stage: str = "") -> dict:
@@ -426,7 +496,8 @@ class Rig:
         for k, v, lim in self._state_limits():
             rep[k] = round(v, 5)
             if v > lim:
-                refuse(k, {"coupled": "coupled joint limit", "tilt": "torso tilt, deg", "shift": "waist shift, m"}[k], v, lim)
+                refuse(k, {"coupled": "coupled joint limit", "tilt": "torso tilt, deg", "shift": "waist shift, m",
+                           "com": "centre of mass ahead of the wheel-base centre, m"}[k], v, lim)
         if not ik.on_robot_branch(q):
             refuse("joint", "shoulder j2 >= 0")
         for k, (d, req, pair) in self._margins(ctx, 1.0).items():
@@ -450,6 +521,8 @@ class Rig:
             out.append(f"waist shift {shift * 1e3:.0f} mm")
         if self.chk.coupled_violation() > -2e-3:
             out.append("coupled joint limit")
+        if R.com_forward is not None and self.com()["forward"] > R.com_forward - 0.005:
+            out.append(f"com {self.com()['forward']:.3f} m")
         for k, (d, req, pair) in self._margins(ctx, 0.3).items():
             if d < req + 0.012:
                 out.append(f"{k} {d * 1e3:.0f} mm ({pair})")
@@ -588,26 +661,39 @@ def _world(rig: Rig, base: dict, side: str, uz: np.ndarray, y_centre: float, arm
     return (rig.wc["bin_x"][0] + float(uz[0]), y_centre + lat, float(uz[1]))
 
 
-def dig(rig: Rig, p: DigParams, moves_n: int = 13) -> DigResult:
-    """The checked chain for one dig, or the refusal. See the module text."""
+def seed_names(rig: Rig) -> list:
+    """Starting postures for the end of the push, in the order tried: the stored ones that suit the bin height,
+    then rig.extra_seeds (full posture dicts a caller adds, e.g. other torso heights)."""
+    tag = "48" if rig.bin_height_in > 40 else "30"
+    return [f"dig{tag}_p-20", f"dig{tag}_p-30", f"dig{tag}_p-10", f"dig{tag}_ramp", f"lift{tag}"] + list(rig.extra_seeds)
+
+
+def dig(rig: Rig, p: DigParams, moves_n: int = 13, push_only: bool = False, thorough: bool = False) -> DigResult:
+    """The checked chain for one dig, or the refusal. See the module text. With push_only the answer is about
+    the posture at the end of the push alone (a quick screen: ok means that posture exists, not the chain).
+    Normally the chain is built from the first seed that gives a push posture; with thorough=True it is built
+    from every seed in turn, at every standoff, until one chain passes (slower; for saying "out of reach")."""
     bad = check_params(p, rig)
     if bad:
         return DigResult(False, p, refusal=bad)
     tried, best = [], None
     for standoff in ((p.standoff,) if p.standoff is not None else STANDOFFS):
-        res = _dig_at(rig, p, float(standoff), moves_n)
-        tried.append(dict(standoff=standoff, ok=res.ok, reached=len(res.waypoints),
-                          refusal=None if res.ok else str(res.refusal)))
-        if res.ok:
-            res.tried = tried
-            return res
-        if best is None or len(res.waypoints) > len(best.waypoints):
-            best = res
+        for seeds in ([(s,) for s in seed_names(rig)] if thorough else [tuple(seed_names(rig))]):
+            res = _dig_at(rig, p, float(standoff), moves_n, push_only, seeds)
+            tried.append(dict(standoff=standoff, ok=res.ok, reached=len(res.waypoints),
+                              refusal=None if res.ok else str(res.refusal),
+                              **({"seed": seeds[0] if isinstance(seeds[0], str) else "extra"} if thorough else {})))
+            if res.ok:
+                res.tried = tried
+                return res
+            if best is None or len(res.waypoints) > len(best.waypoints):
+                best = res
     best.tried = tried
     return best
 
 
-def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int) -> DigResult:
+def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bool = False,
+            seeds: tuple | None = None) -> DigResult:
     wc, R = rig.wc, rig.rules
     rim = wc["bin_rim_z"]
     y_bin = 0.5 * (wc["bin_y"][0] + wc["bin_y"][1]) + p.entry_y
@@ -653,8 +739,8 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int) -> DigResult:
     tag = "48" if rig.bin_height_in > 40 else "30"
     tg_push = targets({s: keys[s]["push"] for s in active}, ep)
     q_push = rep_push = None
-    for sd in (f"dig{tag}_p-20", f"dig{tag}_p-30", f"dig{tag}_p-10", f"dig{tag}_ramp", f"lift{tag}"):
-        seed = seed_q(sd)
+    for sd in (seeds or seed_names(rig)):
+        seed = seed_q(sd) if isinstance(sd, str) else {**seed_q(f"lift{tag}"), **sd}
         for s in idle:
             seed.update({n: seed_q(f"lift{tag}")[n] for n in ARMS[s]})
         q = solve(tg_push, seed, dig_ctx)
@@ -665,6 +751,9 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int) -> DigResult:
             break
     if rep_push["refusal"] is not None:
         return fail(rep_push["refusal"])
+    if push_only:
+        return DigResult(True, p, station=base, waypoints=[waypoint("PUSH", q_push, tg_push, dig_ctx, rep_push, True)],
+                         summary=dict(standoff=standoff, push_only=True))
 
     def chain(q_from: dict, legs: list[tuple], reverse: bool = False) -> tuple[list[dict], Refusal | None]:
         """Walk the legs from q_from, each waypoint warm-started from the last. legs: (name, {side: [(uz, pitch),
