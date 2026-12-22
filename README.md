@@ -96,7 +96,7 @@ DEMO_LANG=en .venv/bin/python record_demo.py   # same video, English-only overla
 .venv/bin/python check_workcell_model.py   # workcell options (bail, jib, cutout, bin footprint, carton, room); prints WORKCELL_MODEL_OK True
 ```
 
-## Scoop tool instead of the Omnipicker (model only, no plan yet)
+## Scoop tool instead of the Omnipicker (model)
 
 `sim/g2_model.py` builds the robot with another end effector when asked by environment variable. The default is the Omnipicker and is unchanged.
 
@@ -136,6 +136,51 @@ G2_TOOL=revf2_ab G2_CAMERA=forearm .venv/bin/python check_tool_model.py    # one
 ```
 
 `plan_bimanual.py`, `replay.py` and the videos still assume the Omnipicker (gripper joints, cupping posture); planning with scoops is not done. The runner's scoop names are `<rev>_<size tag>`: it does not accept `revf2_a`, `revf2_b` or `revf2_ab` as `expected_end_effector` yet.
+
+## Scoop cycle with the Rev F2 scoops (`sim/plan_scoop.py`)
+
+One full cycle with a scoop bolted to each flange: out of the reset pose, to the bin, dig, loaded lift, drive, dump, back. It has its own output files and never touches the Omnipicker plan. It has not run on the robot, and `gdk/run_poc_gdk.py` does not accept these tool names yet.
+
+| File | What |
+|---|---|
+| `sim/scoop_skill.py` | The parametric dig: `dig(rig, DigParams(...))` gives a checked waypoint chain (above the bin, plunge, level push, turn to the exit pitch, lift, turn up to the carry pitch, clear of the rim) or a `Refusal` that names the limit (pair and distance, joint, or IK). Deterministic. |
+| `sim/plan_scoop.py` | The cycle around it. Writes `out/scoop_plan_<tool>_bin<height>.json` and `<name>_bowl_path.csv` |
+| `sim/replay.py` | Replays a scoop plan too: `PAYLOAD_KG` adds a load in each scoop; reports setup and repeating cycle time; writes `<name>_bowl_path_time.csv` (lip position and floor pitch every 0.1 s); `MOTION_OUT=<file.npz>` saves the replayed motion (joint positions and the world pose of every body at each physics step, with the phases) for other simulations |
+| `sim/test_scoop_skill.py` | Tests of the dig: refusals, limits measured again, determinism |
+
+```sh
+cd sim
+export G2_CAD_DIR=<folder with broccoli_scoop/> G2_CAMERA=forearm G2_TOOL=revf2_a      # or revf2_b, revf2_ab
+.venv/bin/python plan_scoop.py --bin 30 --below-rim 0.10                               # must print "ALL_OK True"
+PLAN_FILE=scoop_plan_revf2_a_bin30.json .venv/bin/python replay.py                     # must print "REPLAY_OK True"
+PAYLOAD_KG=1 PLAN_FILE=scoop_plan_revf2_a_bin30.json .venv/bin/python replay.py        # the same with 1 kg in each scoop
+.venv/bin/python -m pytest -q test_scoop_skill.py
+```
+
+The workcell is the model's: bin height, footprint, cutout and destination come from the environment variables of the sections above. The product level (`--below-rim`) and the dig (`--entry-x`, `--entry-pitch-deg`, `--depth`, `--push`, `--exit-pitch-deg`) are inputs of a cycle.
+
+Rules, on top of those of `plan_bimanual.py` (pure chassis legs, 50 mm to the workcell, coupled limits, both arrival profiles of every arm move, every chassis and arm progress pair of a combined leg): each self pair at its own requirement, scoop to scoop 20 mm, the scoops may come within 10 mm of the bin floor while digging but never nearer than 50 mm to a bin wall, camera and bracket 50 mm and arm links 10 mm above the product, flat floor within 5 deg of the carry pitch with a load except in the dig exit and the dump, dump to at least 65 deg nose down with the lips over the opening. With the hopper the bail and the jib are on, nothing crosses the bail's plane, and the plan is checked with the jib post at both right-hand corners.
+
+How the cycle goes:
+
+- **Setup, once.** The arms unfold out of the reset pose one at a time on a searched path, after the chassis turned away from the hopper. No path was found that keeps the scoops below 1.9 m: the highest scoop point is 2.21 m (2.37 m for B). The cycle repeats from the carry posture.
+- **Dig.** Default: lip enters 0.45 m from the near wall at -28 deg, 80 mm deep, level push 140 mm, exit at -20 deg. -28 deg is the flattest entry tried that keeps the arm links 10 mm above the product in both arrival profiles.
+- **Dump.** The lip position and pitch at the end are searched per tool. Where two scoops do not fit the opening side by side (the carton), they pour one after the other and the chassis slides across in between (`POUR=auto|together|one`).
+
+Results (MuJoCo, plan and physics replay; no contact in any of them):
+
+| Case | Tool | Plan | Replay | Repeating cycle | Setup | Worst tracking | Least clearance to the workcell |
+|---|---|---|---|---|---|---|---|
+| Bin 30 in, hopper, surface 100 mm below the rim | `revf2_a` | `ALL_OK True` | `REPLAY_OK True`, also with 1 kg per scoop | 66.6 s | 34.3 s | 0.040 rad | 50.2 mm (reset pose to the jib post) |
+| same | `revf2_b` | `ALL_OK True` | `REPLAY_OK True` | 71.3 s | 41.9 s | 0.041 rad | 57.6 mm |
+| same | `revf2_ab` | `ALL_OK True` | `REPLAY_OK True` | 69.4 s | 32.8 s | 0.040 rad | 57.4 mm |
+| Bin 48 in with a front cutout, carton, surface 0.10 m below the rim | `revf2_a` | `ALL_OK True` | `REPLAY_OK True` | 81.6 s | 34.3 s | 0.040 rad | 57.6 mm |
+| same, 0.60 m below the rim | `revf2_a` | `ALL_OK True` | `REPLAY_OK True` | 99.2 s | 34.3 s | 0.037 rad | 57.6 mm |
+| same, 1.00 m below the rim | `revf2_a` | `ALL_OK True` | `REPLAY_OK True` | 100.4 s | 34.3 s | 0.040 rad | 57.6 mm |
+
+The 48 in cases use a cutout matched to the product level of each case (set by environment), a dig of -30 deg entry, 60 mm deep, 60 mm push, -20 deg exit, and a carton on a platform no larger than the carton (an assumption: the platform is not measured; with a platform as large as the hopper base the dump is out of reach). The carton is narrower than two scoops side by side, so they pour one after the other. The 48 in bin WITHOUT a cutout, with the hopper and `revf2_a` at the default level: the plan passes (`ALL_OK True`), the replay has no contact but the first torso joint lags 0.054 rad in the plunge (limit 0.05), so `REPLAY_OK False` at full speed; `--dig-speed 0.5` slows the dig moves (it brought a like case from 0.072 to 0.040 rad) but this case was not rerun with it. Further down in that bin the forearm meets the near wall before the lip is deep enough: it needs the cutout.
+
+Open: the start pose, the bin and carton positions and the platform are assumptions; the load is a mass, not material (spill is not simulated here); the plans are not pruned for time.
 
 ## How deep a loaded dig can go (`sim/scoop_map.py`)
 
