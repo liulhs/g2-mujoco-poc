@@ -102,14 +102,23 @@ class Clearance:
 @dataclass(frozen=True)
 class Relax:
     """Pairs whose requirement one call changes, for digging. Each rule is (tool geom name prefix,
-    workcell geom name prefix, required distance in m, or None for "not checked"). Only pairs of a
-    flange-mounted tool piece and a workcell geom can be named, and never a wall (a geom with "wall" in
-    its name): Checker refuses such a rule. Every pair no rule names keeps its requirement."""
+    workcell geom name prefix, required distance in m, or None for "not checked"). Checker allows
+    only this, and raises ValueError for any other rule:
+    - the first name is a flange-mounted tool piece prefix (tool_<side>_...);
+    - every workcell geom the second name matches is the bin floor (DIG_FLOOR_GEOM, with a distance of
+      0 or more, never None) or product (a geom named PRODUCT_GEOM..., with a distance of 0 or more, or
+      None).
+    So walls, the hopper and what is above it can never be named, the bin floor can never be dropped,
+    and no requirement can be negative. Every pair no rule names keeps its requirement."""
     rules: tuple[tuple[str, str, float | None], ...]
 
 
-def dig_relax(floor_clearance: float, sides: str = "rl", floor: str = "bin_floor",
-              product: str = "product") -> Relax:
+DIG_FLOOR_GEOM = "bin_floor"      # the only workcell geom whose requirement a Relax rule may lower
+PRODUCT_GEOM = "product"          # name prefix of product geoms: may be lowered or not checked
+
+
+def dig_relax(floor_clearance: float, sides: str = "rl", floor: str = DIG_FLOOR_GEOM,
+              product: str = PRODUCT_GEOM) -> Relax:
     """The digging exemption for the scoops of `sides`: scoop to the bin floor at `floor_clearance`
     (m) instead of ENV_CLEARANCE, scoop to product (workcell geoms named product*, if the model has
     any) not checked. Bin walls, the arm, the camera and everything else stay as they are."""
@@ -312,15 +321,26 @@ class Checker:
         lim: dict[tuple[int, int], float | None] = {p: self.required[p] for p in plist}
         env = set(self.env_geoms)
         gname = lambda g: self.model.geom(g).name  # noqa: E731
-        for tool, wc, value in (relax.rules if relax else ()):
-            if not tool.startswith(TOOL_GEOM) or not wc:
-                raise ValueError(f"Relax rule ({tool!r}, {wc!r}): only tool pieces ({TOOL_GEOM}<side>_...) against "
-                                 "a named workcell geom can be relaxed")
+        for rule in (relax.rules if relax else ()):
+            tool, wc, value = rule
+            if not isinstance(tool, str) or not tool.startswith(TOOL_GEOM) or not isinstance(wc, str) or not wc:
+                raise ValueError(f"Relax rule {rule!r}: only tool pieces ({TOOL_GEOM}<side>_...) against a named "
+                                 "workcell geom can be relaxed")
+            if value is not None and not (isinstance(value, (int, float)) and not isinstance(value, bool)
+                                          and np.isfinite(value) and value >= 0):
+                raise ValueError(f"Relax rule {rule!r}: the required distance must be a number of 0 or more")
+            for g in self.env_geoms:          # whatever group is asked for: the rule itself must be allowed
+                n = gname(g)
+                if not n.startswith(wc):
+                    continue
+                if n == DIG_FLOOR_GEOM:
+                    if value is None:
+                        raise ValueError(f"Relax rule {rule!r}: {n} cannot be dropped, state a distance")
+                elif not n.startswith(PRODUCT_GEOM):
+                    raise ValueError(f"Relax rule {rule!r} names {n!r}: only {DIG_FLOOR_GEOM} and {PRODUCT_GEOM}* "
+                                     "can be relaxed")
             for a, b in plist:
                 if b in env and gname(a).startswith(tool) and gname(b).startswith(wc):
-                    if "wall" in gname(b):
-                        raise ValueError(f"Relax rule ({tool!r}, {wc!r}) names the wall {gname(b)!r}: walls are "
-                                         "always checked")
                     lim[(a, b)] = value
         kept = [p for p in plist if lim[p] is not None]
         out = (np.array(kept, int).reshape(-1, 2), np.array([lim[p] for p in kept], float),
@@ -365,7 +385,8 @@ class Checker:
         """Where the scoop bowl of arm `side` ("r" / "l") is in the world, at the posture last set:
         pitch_deg of the flat floor (lip up positive, whatever the mounting angle), roll_deg (the
         across axis against the horizontal), the lip centre, the front and rear end of the flat floor
-        (None for a scoop file without them), and the floor's forward and normal axes."""
+        (None for a scoop file without them), and the floor's forward and normal axes. floor_rear is
+        the nominal end: on Rev F2 about 6 mm behind where the flat ends (see g2_model.bowl_frame)."""
         m, d = self.model, self.data
         tcp = m.site(f"tcp_{side}").id
         R = d.site_xmat[tcp].reshape(3, 3)
