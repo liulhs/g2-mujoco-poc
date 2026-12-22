@@ -32,8 +32,20 @@ Workcell options, by environment variable (defaults: today's workcell, nothing a
                               (0 = off, the default); BIN_CUTOUT_SILL_IN its lower edge above the floor,
                               BIN_CUTOUT_SIDE the wall (w, e, s, n; w faces the bin station),
                               BIN_CUTOUT_X_IN its offset from the wall's middle (BIN_CUTOUT)
-BAIL, JIB, HOPPER, SOURCE_BIN and BIN_CUTOUT are plain dicts read by build_model(), so a script can also change
-a value and build again.
+    BIN_W_IN=48, BIN_D_IN=48  footprint of the source bin along x and along y. The wall that faces the bin
+                              station (w) and the bin's middle in y stay where they are (bin_footprint())
+    DEST=hopper | box         what the robot dumps into: the hopper (default), or an open rectangular carton
+                              on a plain platform in its place (no hopper; the bail, the jib and the slab
+                              cannot be on with it)
+    DEST_BOX_W_IN, DEST_BOX_D_IN       outside size of the carton along x and along y (walls 0.25 in)
+    DEST_BOX_RIM_IN, DEST_BOX_DEPTH_IN its rim above the room floor and its outside height; the platform
+                              top is at rim - depth
+    DEST_BOX_X_IN, DEST_BOX_Y_IN       its centre (default: where the drum centre is)
+    DEST_PLATFORM_W_IN, DEST_PLATFORM_D_IN   size of the platform, centred under the carton (DEST_BOX)
+    ROOM_W_IN=192, ROOM_D_IN=160       inside size of the room along x and along y (ROOM)
+BAIL, JIB, HOPPER, SOURCE_BIN, BIN_CUTOUT, DEST_BOX and ROOM are plain dicts read by build_model(), so a script
+can also change a value and build again. dest_opening() describes the opening to dump into, the same way for
+the hopper and the carton; layout_options() lists what is not at its default, for a plan's layout block.
 """
 from __future__ import annotations
 
@@ -96,6 +108,8 @@ def _env_flag(name: str) -> bool:
     return value == "1"
 
 # ---- layout (inches) --------------------------------------------------------
+ROOM_DEFAULT = dict(w=192.0, d=160.0)
+ROOM = dict(w=_env_float("ROOM_W_IN", ROOM_DEFAULT["w"]), d=_env_float("ROOM_D_IN", ROOM_DEFAULT["d"]))  # inside size
 ROBOT_BASE_IN = tuple(float(v) for v in __import__("os").environ.get("G2_BASE_IN", "101.5,84").split(","))  # chassis centre
 ROBOT_YAW_DEG = float(__import__("os").environ.get("G2_YAW_DEG", "90"))  # 0: chassis +x faces the bin; 90: faces +y
 
@@ -145,7 +159,22 @@ if JIB["corner"] not in JIB_POST_CORNERS:
 BAIL_GEOM_PREFIX = "hopper_bail_"
 JIB_GEOM_PREFIX = "hopper_jib_"
 BIN_HEIGHT_IN = float(__import__("os").environ.get("BIN_HEIGHT_IN", "30"))
-SOURCE_BIN = dict(x0=132, y0=40, w=48, d=48, h=BIN_HEIGHT_IN, wall=0.5)  # height TBD
+BIN_FACE_X_IN = 132.0      # outside face of the wall that faces the bin station (the w wall)
+BIN_MID_Y_IN = 64.0        # middle of the bin along y
+BIN_FOOTPRINT_DEFAULT = (48.0, 48.0)
+
+
+def bin_footprint(w: float, d: float) -> dict:
+    """x0, y0, w, d of a source bin `w` along x and `d` along y (inches): the w wall's outside face and
+    the bin's middle in y do not move with the size. For SOURCE_BIN.update() in a script."""
+    if not (w > 0 and d > 0):
+        raise ValueError(f"the bin footprint must be positive, got {w} x {d} in")
+    return dict(x0=BIN_FACE_X_IN, y0=BIN_MID_Y_IN - d / 2, w=float(w), d=float(d))
+
+
+SOURCE_BIN = dict(**bin_footprint(_env_float("BIN_W_IN", BIN_FOOTPRINT_DEFAULT[0]),
+                                  _env_float("BIN_D_IN", BIN_FOOTPRINT_DEFAULT[1])),
+                  h=BIN_HEIGHT_IN, wall=0.5)  # height TBD
 # Access cutout in one wall of the source bin: a notch open to the rim. Size and place are not
 # measured. With w = 0 (the default) the wall is one box, as before.
 BIN_WALLS = ("w", "e", "s", "n")      # -x, +x, -y, +y; the bin station faces the w wall
@@ -203,6 +232,136 @@ def bin_wall_boxes(side: str) -> list[tuple[str, np.ndarray, np.ndarray]]:
     parts = [(f"{name}_sill", -length / 2, length / 2, 0.0, sill),
              (f"{name}_a", -length / 2, lo, sill, sb["h"]), (f"{name}_b", hi, length / 2, sill, sb["h"])]
     return [box(*p) for p in parts if p[2] - p[1] > 1e-9 and p[4] - p[3] > 1e-9]
+
+
+# ---- destination: the hopper, or an open carton on a platform in its place -------------------
+DEST = os.environ.get("DEST", "hopper")
+if DEST not in ("hopper", "box"):
+    raise ValueError(f"DEST must be hopper or box, got {DEST!r}")
+
+
+def _env_opt(name: str) -> float | None:
+    return float(os.environ[name]) if name in os.environ else None
+
+
+# An open rectangular carton standing on a plain platform (a solid block on the room floor). Sizes are
+# placeholders until the real ones are set by environment variable.
+DEST_BOX = dict(
+    on=DEST == "box",
+    w=_env_float("DEST_BOX_W_IN", 20.0),             # outside size along x
+    d=_env_float("DEST_BOX_D_IN", 26.0),             # outside size along y
+    rim=_env_float("DEST_BOX_RIM_IN", 50.0),         # rim above the room floor
+    depth=_env_float("DEST_BOX_DEPTH_IN", 12.0),     # outside height; the platform top is at rim - depth
+    wall=0.25,                                       # walls and bottom
+    x=_env_opt("DEST_BOX_X_IN"),                     # centre; None = the drum centre (HOPPER cx, cy)
+    y=_env_opt("DEST_BOX_Y_IN"),
+    plat_w=_env_float("DEST_PLATFORM_W_IN", float(HOPPER_BASE["w"])),   # platform, centred under the carton
+    plat_d=_env_float("DEST_PLATFORM_D_IN", float(HOPPER_BASE["d"])),
+)
+DEST_GEOM_PREFIX = "dest_"
+DEST_BOX_WALL_GEOM_PREFIX = "dest_box_wall_"
+
+
+def dest_box() -> dict:
+    """The carton's parameters (inches) with its centre filled in, checked; {} when the hopper is the
+    destination."""
+    b = DEST_BOX
+    if not b["on"]:
+        return {}
+    on = [name for name, flag in (("HOPPER_BAIL", BAIL["on"]), ("HOPPER_JIB", JIB["on"]),
+                                  ("FRAME_SLAB_IN", FRAME_SLAB_IN > 0)) if flag]
+    if on:
+        raise ValueError(f"DEST=box has no hopper: {' and '.join(on)} cannot be on with it")
+    out = {k: v for k, v in b.items() if k != "on"}
+    out["x"] = float(HOPPER["cx"] if b["x"] is None else b["x"])
+    out["y"] = float(HOPPER["cy"] if b["y"] is None else b["y"])
+    if min(b["w"], b["d"]) <= 2 * b["wall"] or b["depth"] <= b["wall"]:
+        raise ValueError(f"the carton {b['w']} x {b['d']} x {b['depth']} in leaves no room inside {b['wall']} in walls")
+    if b["rim"] - b["depth"] <= 0:
+        raise ValueError(f"DEST_BOX_RIM_IN {b['rim']} must be above DEST_BOX_DEPTH_IN {b['depth']}: the carton "
+                         "stands on a platform")
+    if b["plat_w"] < b["w"] or b["plat_d"] < b["d"]:
+        raise ValueError(f"the platform {b['plat_w']} x {b['plat_d']} in is smaller than the carton {b['w']} x {b['d']} in")
+    return out
+
+
+def dest_box_boxes() -> list[tuple[str, np.ndarray, np.ndarray]]:
+    """The boxes of the carton and its platform, as (geom name, centre, half sizes) in the room frame,
+    inches: dest_platform (room floor to the carton's underside), dest_box_floor, and the four walls
+    dest_box_wall_w / _e / _s / _n (-x, +x, -y, +y) from the bottom's top face to the rim. None overlap."""
+    b = dest_box()
+    c, t = np.array([b["x"], b["y"]]), b["wall"]
+    z0 = b["rim"] - b["depth"]                       # platform top = underside of the carton
+    zw = (z0 + t + b["rim"]) / 2, (b["rim"] - z0 - t) / 2
+    P = DEST_BOX_WALL_GEOM_PREFIX
+    parts = [(f"{DEST_GEOM_PREFIX}platform", [0, 0, z0 / 2], [b["plat_w"] / 2, b["plat_d"] / 2, z0 / 2]),
+             (f"{DEST_GEOM_PREFIX}box_floor", [0, 0, z0 + t / 2], [b["w"] / 2, b["d"] / 2, t / 2]),
+             (f"{P}w", [-(b["w"] - t) / 2, 0, zw[0]], [t / 2, b["d"] / 2, zw[1]]),
+             (f"{P}e", [(b["w"] - t) / 2, 0, zw[0]], [t / 2, b["d"] / 2, zw[1]]),
+             (f"{P}s", [0, -(b["d"] - t) / 2, zw[0]], [b["w"] / 2 - t, t / 2, zw[1]]),
+             (f"{P}n", [0, (b["d"] - t) / 2, zw[0]], [b["w"] / 2 - t, t / 2, zw[1]])]
+    return [(name, np.array([c[0] + p[0], c[1] + p[1], p[2]], float), np.array(h, float)) for name, p, h in parts]
+
+
+def dest_opening() -> dict:
+    """The opening the robot dumps into, the same keys for the hopper and the carton (inches, room frame):
+    kind ("hopper" or "box"), shape ("round" or "rect"), centre (x, y), size (clear inside size along x
+    and along y; for the round drum both are its inside diameter), outer (outside size), rim (height of
+    the rim above the room floor), depth (rim down to the inside bottom) and wall (thickness)."""
+    b = dest_box()
+    if b:
+        return dict(kind="box", shape="rect", centre=(b["x"], b["y"]),
+                    size=(b["w"] - 2 * b["wall"], b["d"] - 2 * b["wall"]), outer=(b["w"], b["d"]),
+                    rim=float(b["rim"]), depth=b["depth"] - b["wall"], wall=b["wall"])
+    hp = HOPPER
+    inner, outer = 2.0 * hp["inner_r"], 2.0 * (hp["inner_r"] + hp["wall"])
+    return dict(kind="hopper", shape="round", centre=(float(hp["cx"]), float(hp["cy"])), size=(inner, inner),
+                outer=(outer, outer), rim=float(hp["rim"]), depth=hp["depth"] - HOPPER_FLOOR_IN, wall=hp["wall"])
+
+
+HOPPER_FLOOR_IN = 0.5          # thickness of the drum's bottom plate, inside the drum depth
+HOPPER_RIM_DEFAULT = 50.0
+
+
+def dest_footprint() -> tuple[float, float, float, float]:
+    """x0, y0, x1, y1 of what stands on the room floor at the destination (hopper base or platform)."""
+    b = dest_box()
+    if b:
+        return (b["x"] - b["plat_w"] / 2, b["y"] - b["plat_d"] / 2, b["x"] + b["plat_w"] / 2, b["y"] + b["plat_d"] / 2)
+    hb = HOPPER_BASE
+    return (hb["x0"], hb["y0"], hb["x0"] + hb["w"], hb["y0"] + hb["d"])
+
+
+def check_layout() -> None:
+    """Raise when the source bin or the destination does not stand inside the room."""
+    sb = SOURCE_BIN
+    for name, (x0, y0, x1, y1) in (("source bin", (sb["x0"], sb["y0"], sb["x0"] + sb["w"], sb["y0"] + sb["d"])),
+                                   ("destination", dest_footprint())):
+        if x0 < 0 or y0 < 0 or x1 > ROOM["w"] or y1 > ROOM["d"]:
+            raise ValueError(f"the {name} (x {x0:g} to {x1:g}, y {y0:g} to {y1:g} in) is not inside the "
+                             f"{ROOM['w']:g} x {ROOM['d']:g} in room")
+
+
+def layout_options() -> dict:
+    """What is not at its default in the room, the bin footprint and the destination (inches), for a
+    plan's layout block; {} with the defaults. Bin height, cutout and what is above the hopper have
+    their own entries there."""
+    out, sb = {}, SOURCE_BIN
+    if ROOM != ROOM_DEFAULT:
+        out["room_in"] = dict(ROOM)
+    foot = dict(x0=sb["x0"], y0=sb["y0"], w=sb["w"], d=sb["d"])
+    if foot != bin_footprint(*BIN_FOOTPRINT_DEFAULT):
+        out["bin_footprint_in"] = foot
+    if dest_box():
+        b = dest_box()
+        out["destination_in"] = dict(dest_opening(), platform=dict(w=b["plat_w"], d=b["plat_d"], h=b["rim"] - b["depth"]))
+    elif HOPPER["rim"] != HOPPER_RIM_DEFAULT:
+        out["hopper_rim_in"] = HOPPER["rim"]
+    return out
+
+
+dest_box()          # a DEST=box that cannot be built fails here, at import
+check_layout()
 
 # joints that stay fixed in the POC (chassis does not move)
 LOCKED_PATTERNS = ("wheel", "steer")
@@ -713,18 +872,18 @@ def _add_jib(wb, rgba) -> None:
         chain.conaffinity = 1
 
 
-def _add_workcell(spec: mujoco.MjSpec) -> None:
-    wb = spec.worldbody
+def _add_floor(wb) -> None:
     floor = wb.add_geom()
     floor.name = "floor"
     floor.type = mujoco.mjtGeom.mjGEOM_PLANE
     floor.size = [6, 6, 0.1]
-    floor.pos = [192 * IN / 2, 160 * IN / 2, 0]
+    floor.pos = [ROOM["w"] * IN / 2, ROOM["d"] * IN / 2, 0]
     floor.rgba = [0.82, 0.84, 0.86, 1]
     floor.contype = 0      # visual only: the chassis is driven kinematically, wheels do not touch
     floor.conaffinity = 0
 
-    steel = [0.62, 0.66, 0.70, 1]
+
+def _add_hopper(wb, steel) -> None:
     hb = HOPPER_BASE
     _box(wb, "hopper_base",
          [(hb["x0"] + hb["w"] / 2) * IN, (hb["y0"] + hb["d"] / 2) * IN, hb["h"] / 2 * IN],
@@ -739,8 +898,8 @@ def _add_workcell(spec: mujoco.MjSpec) -> None:
     floor_g = wb.add_geom()
     floor_g.name = "hopper_floor"
     floor_g.type = mujoco.mjtGeom.mjGEOM_CYLINDER
-    floor_g.size = [(hp["inner_r"] + hp["wall"]) * IN, 0.25 * IN, 0]
-    floor_g.pos = [hp["cx"] * IN, hp["cy"] * IN, (bottom_in + 0.25) * IN]
+    floor_g.size = [(hp["inner_r"] + hp["wall"]) * IN, HOPPER_FLOOR_IN / 2 * IN, 0]
+    floor_g.pos = [hp["cx"] * IN, hp["cy"] * IN, (bottom_in + HOPPER_FLOOR_IN / 2) * IN]
     floor_g.rgba = [0.25, 0.45, 0.75, 1]
     floor_g.contype = 2
     floor_g.conaffinity = 1
@@ -770,6 +929,23 @@ def _add_workcell(spec: mujoco.MjSpec) -> None:
         _add_bail(wb, [0.85, 0.50, 0.15, 1])
     if JIB["on"]:
         _add_jib(wb, [0.80, 0.35, 0.15, 1])
+
+
+def _add_dest_box(wb, steel) -> None:
+    card = [0.72, 0.56, 0.36, 1]
+    for name, centre, half in dest_box_boxes():
+        _box(wb, name, centre * IN, half * IN, steel if name.endswith("platform") else card)
+
+
+def _add_workcell(spec: mujoco.MjSpec) -> None:
+    wb = spec.worldbody
+    check_layout()
+    _add_floor(wb)
+    steel = [0.62, 0.66, 0.70, 1]
+    if dest_box():
+        _add_dest_box(wb, steel)
+    else:
+        _add_hopper(wb, steel)
 
     sb = SOURCE_BIN
     cx, cy = (sb["x0"] + sb["w"] / 2) * IN, (sb["y0"] + sb["d"] / 2) * IN
