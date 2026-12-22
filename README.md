@@ -39,6 +39,27 @@ The servo gains in the simulation are estimates, not AgiBot's controller, so the
 
 With the 62 in frame (`FRAME_SLAB_IN=1`), the bimanual pour **fails** the 5 cm clearance limit.
 
+## What is above the hopper (model option, off by default)
+
+The plan above assumes nothing overhead. `sim/g2_model.py` can add the two parts that hang over the hopper; `sim/ik.py` checks every robot part against them at the 5 cm workcell clearance, like any other workcell geometry. All sizes are estimates until measured.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `HOPPER_BAIL=1` | off | the bail: a thin band on edge across the drum, bent like a shallow roof, fixed outside the drum wall at both ends, with a lifting eye on the peak |
+| `HOPPER_JIB=1` | off | the jib: a round post on the base top, an arm rising from it to above the drum centre, and the chain down to the bail's eye |
+| `JIB_POST_CORNER` | `front_right` | corner of the base top the post stands on: `front_right` or `rear_right` (front is −y, right is +x) |
+| `BAIL_CLEAR_IN`, `BAIL_END_CLEAR_IN` | 8, 2.5 | bail underside above the rim, at the drum centre and at both ends |
+| `BAIL_BAND_IN`, `BAIL_THICK_IN`, `BAIL_SPAN_IN` | 2, 0.5, 44 | band height, plate thickness, length end to end (the drum is 39 in outside) |
+| `BAIL_DIR_DEG` | 0 | direction of the band in plan (0 = along x) |
+| `JIB_POST_DX_IN`, `JIB_POST_DY_IN` | 19, 15 | post axis from the drum centre: to the right, and to the front or rear |
+| `JIB_POST_DIA_IN`, `JIB_POST_TOP_IN` | 2, 11 | post diameter, post top above the rim |
+| `JIB_ARM_JOINT_IN`, `JIB_ARM_TIP_IN` | 3.5, 19 | arm centre line above the rim, at the post and over the drum centre |
+| `JIB_ARM_H_IN`, `JIB_ARM_W_IN` | 3, 1.5 | arm section |
+| `HOPPER_RIM_IN` | 50 | rim height; the bail and the jib follow it |
+| `FRAME_SLAB_IN=1` | off | the older stand-in: a solid slab over the whole hopper base |
+
+With the defaults the lifting eye tops out at 63 in and the jib arm at about 71 in above the floor. A plan made with either part on records the parameters under `layout.hopper_overhead_in`. `check_workcell_model.py` measures the built parts against the parameters and shows that an arm touching the bail or the jib is refused.
+
 ## Run
 
 ```bash
@@ -50,6 +71,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python record_demo.py            # 1080p60 video
 DEMO_LANG=en .venv/bin/python record_demo.py   # same video, English-only overlay
 .venv/bin/python -m pytest -q gdk          # GDK runner tests (fake robot)
+.venv/bin/python check_workcell_model.py   # hopper bail and jib options; prints WORKCELL_MODEL_OK True
 ```
 
 ## Scoop tool instead of the Omnipicker (model only, no plan yet)

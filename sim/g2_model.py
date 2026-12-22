@@ -13,6 +13,20 @@ End effector, by environment variable:
     G2_CAD_DIR=<path>         where G2/cad is, when it is not next to sim/ (a git worktree finds
                               the main checkout's through the sim/official link)
 The scoop and camera shapes, poses and masses are read from those CAD outputs at build time.
+
+Workcell options, by environment variable (defaults: today's workcell, nothing above the hopper):
+    BIN_HEIGHT_IN=30          source bin height
+    HOPPER_RIM_IN=50          hopper rim height
+    HOPPER_BAIL=1             the bail: a thin band across the drum, bent like a shallow roof (BAIL)
+    HOPPER_JIB=1              the jib: a post on the base top and an arm rising to above the drum
+                              centre, with the chain that hangs from its free end (JIB)
+    JIB_POST_CORNER=front_right | rear_right     which corner of the base top the post stands on
+    BAIL_CLEAR_IN, BAIL_END_CLEAR_IN, BAIL_BAND_IN, BAIL_THICK_IN, BAIL_SPAN_IN, BAIL_DIR_DEG,
+    JIB_POST_DX_IN, JIB_POST_DY_IN, JIB_POST_DIA_IN, JIB_POST_TOP_IN, JIB_ARM_JOINT_IN,
+    JIB_ARM_TIP_IN, JIB_ARM_H_IN, JIB_ARM_W_IN   their sizes, see BAIL and JIB below
+    FRAME_SLAB_IN=1           the older stand-in: a solid slab over the whole hopper base
+BAIL, JIB, HOPPER and SOURCE_BIN are plain dicts read by build_model(), so a script can also change
+a value and build again.
 """
 from __future__ import annotations
 
@@ -59,17 +73,66 @@ TCP_OFFSET_FROM_GRIPPER_BASE = 0.131
 
 IN = 0.0254  # metres per inch
 
+
+def _env_float(name: str, default: float) -> float:
+    return float(os.environ.get(name, default))
+
+
+def _env_flag(name: str) -> bool:
+    value = os.environ.get(name, "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1, got {value!r}")
+    return value == "1"
+
 # ---- layout (inches) --------------------------------------------------------
 ROBOT_BASE_IN = tuple(float(v) for v in __import__("os").environ.get("G2_BASE_IN", "101.5,84").split(","))  # chassis centre
 ROBOT_YAW_DEG = float(__import__("os").environ.get("G2_YAW_DEG", "90"))  # 0: chassis +x faces the bin; 90: faces +y
 
 HOPPER_BASE = dict(x0=30, y0=88, w=40, d=35, h=34)   # stainless base
-HOPPER = dict(cx=50, cy=105.5, inner_r=19, wall=0.5, rim=50, depth=13)
+HOPPER = dict(cx=50, cy=105.5, inner_r=19, wall=0.5, rim=_env_float("HOPPER_RIM_IN", 50), depth=13)
 FRAME_TOP_IN = 63.0                # frame-top height, still to be measured
 # Frame over the hopper: geometry unmeasured. Default 0 = nothing overhead on the robot's
 # approach side (the bimanual pour needs that). FRAME_SLAB_IN=1 models a solid ceiling
 # at 62-63 in over the hopper base, under which the bimanual pour does NOT keep 5 cm.
 FRAME_SLAB_IN = float(__import__("os").environ.get("FRAME_SLAB_IN", "0"))
+# What is above the hopper, as two separate parts. All sizes are estimates (about +/-2 in) until
+# measured; heights are above the hopper rim, so they follow HOPPER["rim"].
+# "Front" of the hopper is its -y side, "right" its +x side.
+#
+# Bail: a thin band on edge, fixed outside the drum wall at two opposite sides and bent like a
+# shallow roof over the drum centre, with a lifting eye on the peak.
+BAIL = dict(
+    on=_env_flag("HOPPER_BAIL"),
+    clear=_env_float("BAIL_CLEAR_IN", 8.0),          # underside above the rim at the drum centre
+    end_clear=_env_float("BAIL_END_CLEAR_IN", 2.5),  # underside above the rim at both ends (the eaves)
+    band=_env_float("BAIL_BAND_IN", 2.0),            # height of the band (vertical), also the width of the end drops
+    thick=_env_float("BAIL_THICK_IN", 0.5),          # plate thickness (horizontal, across the band)
+    span=_env_float("BAIL_SPAN_IN", 44.0),           # end to end, outside faces; the drum is 39 in outside
+    dir_deg=_env_float("BAIL_DIR_DEG", 0.0),         # direction of the band in plan: 0 = along x (left to right)
+    drop_below=1.0,                                  # the end drops reach this far below the rim
+    eye_w=4.0, eye_h=3.0,                            # lifting eye on the peak: width along the band, height
+)
+# Jib: a round post on the base top near a right-hand corner, and an arm that rises from the post to
+# a free end above the drum centre, where a chain and hook hold the bail's eye.
+JIB_POST_CORNERS = {"front_right": -1.0, "rear_right": 1.0}    # sign of the post's y offset from the drum centre
+JIB = dict(
+    on=_env_flag("HOPPER_JIB"),
+    corner=os.environ.get("JIB_POST_CORNER", "front_right"),   # not settled: front right or rear right
+    post_dx=_env_float("JIB_POST_DX_IN", 19.0),      # post axis from the drum centre, to the right (+x)
+    post_dy=_env_float("JIB_POST_DY_IN", 15.0),      # and to the front or the rear, by `corner`
+    post_dia=_env_float("JIB_POST_DIA_IN", 2.0),
+    post_top=_env_float("JIB_POST_TOP_IN", 11.0),    # post top above the rim (with the thin rod on top of it)
+    arm_joint=_env_float("JIB_ARM_JOINT_IN", 3.5),   # arm centre line above the rim at the post
+    arm_tip=_env_float("JIB_ARM_TIP_IN", 19.0),      # arm centre line above the rim over the drum centre
+    arm_h=_env_float("JIB_ARM_H_IN", 3.0),           # arm section, across its length in the vertical plane
+    arm_w=_env_float("JIB_ARM_W_IN", 1.5),           # arm section, horizontal
+    arm_past=2.0,                                    # the arm runs on this far past the drum centre (plan length)
+    chain_dia=1.0,                                   # chain and hook, from the arm over the drum centre down to the eye
+)
+if JIB["corner"] not in JIB_POST_CORNERS:
+    raise ValueError(f"JIB_POST_CORNER must be one of {sorted(JIB_POST_CORNERS)}, got {JIB['corner']!r}")
+BAIL_GEOM_PREFIX = "hopper_bail_"
+JIB_GEOM_PREFIX = "hopper_jib_"
 BIN_HEIGHT_IN = float(__import__("os").environ.get("BIN_HEIGHT_IN", "30"))
 SOURCE_BIN = dict(x0=132, y0=40, w=48, d=48, h=BIN_HEIGHT_IN, wall=0.5)  # height TBD
 
@@ -412,6 +475,109 @@ def _box(body, name, center, half, rgba, group=1):
     return g
 
 
+def _beam(body, name, p0, p1, width, height, rgba, extend=(0.0, 0.0)):
+    """A box along the line p0 -> p1 (metres): `width` horizontal across its length, `height` across
+    its length in the vertical plane through it. `extend` lengthens it past p0 and past p1."""
+    p0, p1 = np.asarray(p0, float), np.asarray(p1, float)
+    x = (p1 - p0) / np.linalg.norm(p1 - p0)
+    p0, p1 = p0 - extend[0] * x, p1 + extend[1] * x
+    y = np.cross([0.0, 0.0, 1.0], x)
+    y /= np.linalg.norm(y)
+    g = _box(body, name, (p0 + p1) / 2, [np.linalg.norm(p1 - p0) / 2, width / 2, height / 2], rgba)
+    g.quat = _mat_quat(np.c_[x, y, np.cross(x, y)])
+    return g
+
+
+def bail_points() -> dict[str, np.ndarray]:
+    """Key points of the bail in the room frame (inches): the peak and the two eaves on the band's
+    lower edge, and the unit vector along the band in plan."""
+    hp, b = HOPPER, BAIL
+    a = np.deg2rad(b["dir_deg"])
+    u = np.array([np.cos(a), np.sin(a), 0.0])
+    c = np.array([hp["cx"], hp["cy"], hp["rim"]], float)
+    half = b["span"] / 2 - b["thick"]            # the roof runs between the inside faces of the end drops
+    return dict(u=u, peak=c + [0, 0, b["clear"]],
+                eave_a=c - half * u + [0, 0, b["end_clear"]], eave_b=c + half * u + [0, 0, b["end_clear"]])
+
+
+def jib_points() -> dict[str, np.ndarray]:
+    """Key points of the jib in the room frame (inches): post foot and top on its axis, and the arm's
+    centre line at the post axis and above the drum centre (the arm runs on past both, see _add_jib)."""
+    hp, j = HOPPER, JIB
+    post = np.array([hp["cx"] + j["post_dx"], hp["cy"] + JIB_POST_CORNERS[j["corner"]] * j["post_dy"]])
+    return dict(post_foot=np.array([*post, HOPPER_BASE["h"]]), post_top=np.array([*post, hp["rim"] + j["post_top"]]),
+                arm_joint=np.array([*post, hp["rim"] + j["arm_joint"]]),
+                arm_tip=np.array([hp["cx"], hp["cy"], hp["rim"] + j["arm_tip"]]))
+
+
+def overhead_parts() -> dict:
+    """The parts above the hopper that are in the model, with their parameters (inches, degrees)."""
+    out = {}
+    if BAIL["on"]:
+        out["bail"] = {k: v for k, v in BAIL.items() if k != "on"}
+    if JIB["on"]:
+        out["jib"] = {k: v for k, v in JIB.items() if k != "on"}
+    return out
+
+
+def bail_eye_top_in() -> float:
+    """Height of the top of the bail's lifting eye above the floor (inches)."""
+    return HOPPER["rim"] + BAIL["clear"] + BAIL["band"] + BAIL["eye_h"]
+
+
+def _add_bail(wb, rgba) -> None:
+    b, pts = BAIL, bail_points()
+    u, up = pts["u"], np.array([0.0, 0.0, 1.0])
+    for tag, eave in (("a", pts["eave_a"]), ("b", pts["eave_b"])):
+        run = pts["peak"] - eave
+        # a band `band` high measured vertically is thinner across its own slope
+        across = b["band"] * np.linalg.norm(run[:2]) / np.linalg.norm(run)
+        mid = up * b["band"] / 2
+        # its end faces are square to the slope: run it on a little at both ends, into the end drop
+        # and the other half, so that the underside is whole from the eave to the peak
+        more = across / 2 * run[2] / np.linalg.norm(run[:2])
+        _beam(wb, f"{BAIL_GEOM_PREFIX}roof_{tag}", (eave + mid) * IN, (pts["peak"] + mid) * IN,
+              b["thick"] * IN, across * IN, rgba, extend=(more * IN, more * IN))
+        # end drop: a plate outside the drum wall, from below the rim up to the top of the eave
+        s = 1.0 if tag == "b" else -1.0
+        z0, z1 = HOPPER["rim"] - b["drop_below"], eave[2] + b["band"]
+        centre = np.array([*(eave[:2] + s * u[:2] * b["thick"] / 2), (z0 + z1) / 2])
+        g = _box(wb, f"{BAIL_GEOM_PREFIX}drop_{tag}", centre * IN,
+                 [b["thick"] / 2 * IN, b["band"] / 2 * IN, (z1 - z0) / 2 * IN], rgba)
+        g.quat = _mat_quat(np.c_[u, np.cross(up, u), up])
+    eye = pts["peak"] + up * (b["band"] + b["eye_h"] / 2)
+    g = _box(wb, f"{BAIL_GEOM_PREFIX}eye", eye * IN,
+             [b["eye_w"] / 2 * IN, b["thick"] / 2 * IN, b["eye_h"] / 2 * IN], rgba)
+    g.quat = _mat_quat(np.c_[u, np.cross(up, u), up])
+
+
+def _add_jib(wb, rgba) -> None:
+    j, pts = JIB, jib_points()
+    post = wb.add_geom()
+    post.name = f"{JIB_GEOM_PREFIX}post"
+    post.type = mujoco.mjtGeom.mjGEOM_CYLINDER
+    post.size = [j["post_dia"] / 2 * IN, (pts["post_top"][2] - pts["post_foot"][2]) / 2 * IN, 0]
+    post.pos = (pts["post_foot"] + pts["post_top"]) / 2 * IN
+    post.rgba = rgba
+    post.contype = 2
+    post.conaffinity = 1
+    run = pts["arm_tip"] - pts["arm_joint"]
+    per_plan = np.linalg.norm(run) / np.linalg.norm(run[:2])      # arm length per unit of plan length
+    _beam(wb, f"{JIB_GEOM_PREFIX}arm", pts["arm_joint"] * IN, pts["arm_tip"] * IN, j["arm_w"] * IN, j["arm_h"] * IN,
+          rgba, extend=(j["post_dia"] / 2 * per_plan * IN, j["arm_past"] * per_plan * IN))
+    # chain and hook: from the arm over the drum centre down to the top of the bail's eye
+    top, bottom = pts["arm_tip"][2], bail_eye_top_in()
+    if top > bottom:
+        chain = wb.add_geom()
+        chain.name = f"{JIB_GEOM_PREFIX}chain"
+        chain.type = mujoco.mjtGeom.mjGEOM_CYLINDER
+        chain.size = [j["chain_dia"] / 2 * IN, (top - bottom) / 2 * IN, 0]
+        chain.pos = [HOPPER["cx"] * IN, HOPPER["cy"] * IN, (top + bottom) / 2 * IN]
+        chain.rgba = rgba
+        chain.contype = 2
+        chain.conaffinity = 1
+
+
 def _add_workcell(spec: mujoco.MjSpec) -> None:
     wb = spec.worldbody
     floor = wb.add_geom()
@@ -464,6 +630,11 @@ def _add_workcell(spec: mujoco.MjSpec) -> None:
               (slab_bottom + FRAME_SLAB_IN / 2) * IN],
              [hb["w"] / 2 * IN, hb["d"] / 2 * IN, FRAME_SLAB_IN / 2 * IN],
              [0.9, 0.55, 0.2, 0.45])
+
+    if BAIL["on"]:
+        _add_bail(wb, [0.85, 0.50, 0.15, 1])
+    if JIB["on"]:
+        _add_jib(wb, [0.80, 0.35, 0.15, 1])
 
     sb = SOURCE_BIN
     cx, cy = (sb["x0"] + sb["w"] / 2) * IN, (sb["y0"] + sb["d"] / 2) * IN
