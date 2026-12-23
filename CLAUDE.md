@@ -11,7 +11,7 @@ Before any work on the scoop, cameras, workcell model, postures or planner, read
 | Path | In git | What |
 |---|---|---|
 | `sim/` | yes | Model build (`g2_model.py`), IK and clearance checks (`ik.py`, `coupled_constraints.yaml`), planner (`plan_bimanual.py`), physics replay (`replay.py`), video and viewer |
-| `sim/gdk/` | yes | Real-robot runner, read-only and chassis probes, their tests (fake robot) |
+| `sim/gdk/` | yes | Real-robot runners (`run_poc_gdk.py` for the Omnipicker plan, `run_scoop_gdk.py` for scoop plans), read-only and chassis probes, their tests (fake robot) |
 | `sim/out/` | two files | `bimanual_plan.json` (the plan the robot runs) and its replay report; everything else there is ignored |
 | `sim/legacy_single_arm/` | yes | The earlier single-arm plan, superseded |
 | `docs/` | yes | Plan notes and handoffs (Chinese) |
@@ -60,7 +60,7 @@ All 3D modeling and 3D checking is done by Fable 5.2 agents (Jason, 2026-12-21):
 
 ## Rules
 
-- Never connect to or move the real robot: no `--execute` on any `sim/gdk` script (`run_poc_gdk.py` moves the robot, `chassis_probe.py` the chassis), no `--check-joints` or probe run against the robot, no SSH to the G2. Dry runs and the fake-robot tests are fine. Real-robot runs are for Jason and the on-robot agent (`docs/AGENT_HANDOFF_G2_GDK.md`).
+- Never connect to or move the real robot: no `--execute` on any `sim/gdk` script (`run_poc_gdk.py` and `run_scoop_gdk.py` move the robot, `chassis_probe.py` the chassis), no `--check-joints` or probe run against the robot, no SSH to the G2. Dry runs and the fake-robot tests are fine. Real-robot runs are for Jason and the on-robot agent (`docs/AGENT_HANDOFF_G2_GDK.md`).
 - The plan starts at the robot's reset pose and keeps shoulder j2 < 0 (`ik.py` enforces it). Layout numbers come from drawing G1-LAY-001; the bin height, the bar above the hopper and the start pose are assumptions until measured (known ranges: `DESIGN_SETTINGS.md`).
 - The AWS Genie Sim box costs money: ask Jason before starting, stopping or changing it.
 - Code, comments and commit messages are in English; notes in `docs/` are in Chinese.

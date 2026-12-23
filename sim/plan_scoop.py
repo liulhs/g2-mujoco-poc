@@ -43,6 +43,7 @@ import numpy as np
 import g2_model
 import ik
 import scoop_skill as ss
+import sync_margin
 from plan_bimanual import (GRID, POSE_BUDGET_DEG, POSE_BUDGET_M, _arm_profiles, _combo_profile, _drive_profile,
                            _offset, relative_move)
 from scoop_skill import ArmTarget, Ctx, DigParams, Rig
@@ -813,7 +814,21 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
                 pbs = [pose_budget(r, a["joints"], b["joints"], mc) for r in (rig, other) if r is not None]   # both jib corners
                 pc["pose_budget"] = min(pbs, key=lambda p: p["min_env_clearance_m"] - p["env_required_m"])    # reported, not gating
         all_ok &= pc["ok"]
-        segments.append(dict(frm=a["name"], to=b["name"], kind=b["kind"], **pc))
+        # how far the joints may leave the in-step line of this move (or the posture held during a chassis leg)
+        # before a clearance is used up: what the robot runner spaces and monitors its waypoints by
+        mc, tols = P.move_ctx(a, b), []
+        for r in (rig, other):
+            if r is not None:
+                rc = replace(mc, plane=r.bail_plane() if mc.plane is not None else None)
+                tol = sync_margin.segment_tolerance(r, a["joints"], b["joints"], rc,
+                                                    combo=b["kind"] == "drive" and bool(b.get("combo_group")))
+                at_bound = sync_margin.verify(r, tol, rc)
+                tols.append({**tol, **({"distance_at_the_bound_m": at_bound} if at_bound else {})})
+        sync = sync_margin.merge(tols)
+        worst = min(tols, key=lambda t: t["all_joints_rad"])
+        if "distance_at_the_bound_m" in worst:
+            sync["distance_at_the_bound_m"] = worst["distance_at_the_bound_m"]
+        segments.append(dict(frm=a["name"], to=b["name"], kind=b["kind"], **pc, sync=sync))
         if not pc["ok"]:
             print(f"  FAIL {a['name']} -> {b['name']} ({b['kind']}): {pc.get('failed')}", flush=True)
     for w in wps:
@@ -897,6 +912,10 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
                                       "not gating, as in plan_bimanual.py); the runner must verify the stop pose"),
         **({"timing": dict(smooth=True, note="runs of waypoints with one combo_group are driven as one move with "
                                             "rounded corners and bounded joint acceleration (replay.py)")} if FAST else {}),
+        sync=dict(sync_margin.describe(),
+                  tightest={k: min(({"move": f"{sg['frm']} -> {sg['to']}", "rad": sg["sync"][f"{k}_rad"],
+                                     "limited_by": sg["sync"][f"{k}_limited_by"]} for sg in segments),
+                                   key=lambda t: t["rad"]) for k in ("all_joints", "one_joint")}),
         all_ok=bool(all_ok), waypoints=wps, segments=segments)
     OUT.mkdir(exist_ok=True)
     out.write_text(json.dumps(doc, indent=2))
@@ -905,6 +924,7 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         wr = csv.DictWriter(f, fieldnames=list(rows[0]))
         wr.writeheader()
         wr.writerows(rows)
+    print("      in-step tolerance, tightest move:", {k: (v["rad"], v["move"]) for k, v in doc["sync"]["tightest"].items()})
     print("ALL_OK", all_ok, "->", out.name, f"({len(wps)} waypoints; bowl path {path_file.name})")
     return 0 if all_ok else 1
 
