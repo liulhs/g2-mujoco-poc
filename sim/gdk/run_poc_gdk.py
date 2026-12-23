@@ -141,6 +141,10 @@ def load_plan(path: Path) -> Plan:
         raise Abort(f"{path.name} does not say which arm (crs/crsB) it was planned for")
     end_effector = doc.get("expected_end_effector", "omnipicker")
     scoop = is_scoop(end_effector)
+    if end_effector != "omnipicker" and not scoop:
+        raise Abort(f"{path.name} was made for {end_effector!r}, which this runner does not drive. A scoop cycle "
+                    "plan of plan_scoop.py (revf2_a, revf2_b, revf2_ab) holds its clearances only with the joints "
+                    "in step: run it with run_scoop_gdk.py")
     moves = []
     for w in doc["waypoints"]:
         missing = [n for n in COMMANDED if n not in w["joints"]]

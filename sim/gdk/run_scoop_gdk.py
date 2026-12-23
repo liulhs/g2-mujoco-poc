@@ -1,0 +1,1134 @@
+"""Run a scoop cycle plan of plan_scoop.py (Rev F2 scoops bolted to both arm flanges) on a real G2 via GDK.
+
+It shares the GDK wrapper, the chassis legs and the gates of run_poc_gdk.py, and sends no gripper command at
+all. It has not run on a robot. Default is a DRY RUN that prints the phases; real motion needs --execute.
+
+    python run_scoop_gdk.py --plan ../out/scoop_plan_revf2_a_bin30.json --scoops A                  # dry run
+    python run_scoop_gdk.py --plan ... --scoops A --execute --control-mode <N> \\
+        --replay-report ../out/replay_report_scoop_plan_revf2_a_bin30.json --until DRIVE_TO_BIN      # real robot
+
+Why a runner of its own: the clearances of a scoop plan hold only while the joints move IN STEP (all at the
+same fraction of a move). With another timing the scoops meet each other in the unfold and a forearm meets
+the cutout sill. So:
+
+- The plan states per move how far the joints may leave the in-step line (segments[].sync.rows, from
+  sim/sync_margin.py): rows of weights, one per joint. The joints are inside the bound while
+  sum(w_i * |deviation_i|) <= 1 for every row, and no joint is more than JOINT_CAP off. A joint counts by what it
+  does to the parts that are near, so a steady servo error of a few mrad on every joint fits where one sum over
+  all joints would not. The bound holds with the chassis anywhere inside the pose error the plan accepts for the
+  stop (sync.stop_pose_error; smaller than 3 cm and 2 deg at stops where a move is tight). "Measure" below is the
+  largest row sum: 1 on the bound.
+- Every arm move is sent as dense waypoints on the in-step line (SPACING_SHARE of the bound apart) with speeds
+  in exact proportion, one per waypoint time. A waypoint is sent only while the measured joints are within
+  SEND_SHARE of it (measure): joints that run freely toward a target on the line, each at its own pace, stay
+  within that of the line. A robot that lags is waited for.
+- While a move runs, the measured joints are compared with the line (its nearest point, so timing does not
+  count); above ABORT_SHARE of the bound the run aborts. A move is slowed so that between two joint state reads
+  (up to STATE_PERIOD apart) the joints travel at most READ_SHARE of the bound; reads farther apart abort.
+- A move is done when the joints have stayed on its end posture for DWELL, within ARRIVE_SHARE of the bound of
+  this move and of the next step.
+- During a chassis leg the arms must hold their posture within ABORT_SHARE of the leg's bound; this is checked
+  before the leg starts, too.
+- Every joint reading is checked: a missing joint, a value that is not a finite number, or a read that raises
+  aborts at once.
+- Any abort, Ctrl-C, end of input at a prompt or unexpected error: the arms are asked to hold where they are
+  measured (the last good reading if a new one fails), the chassis task is cancelled, one message says which
+  move, where, and what was done. There is no recovery path: the operator takes over.
+- Refused: a plan without these bounds, with bounds that are not finite or looser than the caps, a plan whose
+  waypoints or bounds were changed after planning (sync.plan_sha256), a plan with smooth timing (plan_scoop.py
+  --fast: rounded corners) or with a move faster than the others, a replay report that is not of this very plan
+  (same hash), was made above 0.5 rad/s, with the velocity feed-forward or with smooth timing, or does not say;
+  and --speed above 0.5.
+
+Gates on --execute, besides those of run_poc_gdk.py (all_ok, layout measured or --accept-assumed-layout, arm
+type, control mode, ESTOP-READY, RELOCALIZED):
+- --scoops A, B or AB (AB: A on the right arm, B on the left) must name the plan's scoops, checked by eye
+  on the robot; a gripper reported by GDK on either arm refuses the plan;
+- --replay-report: the replay of this plan, without contact, at 0.5 rad/s or less;
+- the joints must be on the plan's first posture within the first move's bound; they are then brought onto it;
+- a plan that digs: the operator confirms the plan's bin height, cutout, sill and product level against the
+  real bin (BIN-CHECKED), and types DIG before the first plunge;
+- after every chassis leg the stop pose is checked against the pose error the plan accepts for that stop. The
+  runner has NO confirmed pose source: by default it stops and asks the operator (POSE-OK). --pose-call
+  Class.method names a GDK getter once one has been read on the robot; outside the accepted error the runner
+  stops and asks.
+
+--until PHASE stops BEFORE the first move of that phase (run_poc_gdk.py stops after a waypoint); --from PHASE
+starts there, with the robot on the posture and at the place where that phase starts. --sequential drives a
+leg that moves the arms as arms first, then chassis (the planner checked every combination of the two).
+
+Open questions for the real controller are in docs/SCOOP_CYCLE.md; nothing here assumes an answer to them.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import sys
+import time
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Callable
+
+import run_poc_gdk as rp
+from plan_hash import plan_hash
+from run_poc_gdk import COMMANDED, Abort
+
+LOG = logging.getLogger("g2_scoop")
+
+SCOOPS = {"A": "revf2_a", "B": "revf2_b", "AB": "revf2_ab"}                 # what the operator states -> G2_TOOL
+OPTIONS = {"revf2_a": ("A", "A"), "revf2_b": ("B", "B"), "revf2_ab": ("A", "B")}   # tool -> (right, left)
+SYNC_VERSION = 2
+DEFAULT_SPEED = 0.15       # rad/s
+JOINT_CAP = 0.05           # rad: no joint may be farther off the line than this, whatever the plan's rows say
+ALL_CAP = 0.03             # rad: a plan whose rows would let every joint be farther off than this is refused
+MAX_ROWS = 64              # rows per move the runner accepts
+# shares of the plan's bound (measure 1):
+ABORT_SHARE = 0.8          # abort above this
+SEND_SHARE = 0.8           # a waypoint is sent only while the measured joints are within this of it
+SPACING_SHARE = 0.1        # one waypoint spacing
+READ_SHARE = 0.1           # the most the joints may travel along the line between two state reads
+ARRIVE_SHARE = 0.7         # on the end posture (of this move and by the next step's bound) within this: done
+MAX_SPACING = 0.02         # rad of the fastest joint between two waypoints, whatever the plan allows
+MIN_SPACING = 0.0005       # rad: a move that needs finer waypoints than this is refused (re-plan with more room)
+POLL = 0.01                # s between joint state reads during a move
+STATE_PERIOD = 0.02        # s, the longest gap between two joint state reads the speed of a move is sized for
+STILL = 1e-4               # rad: a joint that travels less than this in a move counts as not moving
+REST_SHARE = 0.05          # of the bound: the most the joints may move during DWELL to count as arrived
+STILL_SPEED = 0.01         # rad/s sent for such a joint (as run_poc_gdk.py); moving joints get exact proportion
+HOLD_SPEED = 0.05          # rad/s in the hold request of an abort
+SETTLE_TIMEOUT = 5.0       # s
+FROZEN = 0.3               # s: joint readings that do not change at all for this long, in a move under way, abort
+DWELL = 0.1                # s the joints are watched on the end posture of a move before it counts as done
+POSE_ERROR_M = 0.03        # the largest chassis pose error a plan may accept at a stop (plan_scoop.py's budget)
+POSE_ERROR_DEG = 2.0
+REPLAY_TRACKING = 0.05     # rad, replay.py's own limits for REPLAY_OK
+REPLAY_SLACK = 0.005       # m
+BIN_PHRASE, DIG_PHRASE, POSE_PHRASE, RECHECK = "BIN-CHECKED", "DIG", "POSE-OK", "RECHECK"
+START_OFFSET = "START OFFSET"
+NEXT = ("Next: keep clear until the robot stands still (hardware E-STOP if it does not). The runner has no way "
+        "back from here: check the robot and the workcell by eye, move it by hand or with the vendor tools, and "
+        "start again only from a posture and place where a phase of the plan starts (--from PHASE).")
+
+Rows = tuple[tuple[float, ...], ...]
+
+
+@dataclass(frozen=True)
+class Seg:
+    """One planned move: from the waypoint before to this one."""
+    name: str
+    note: str
+    kind: str                                   # "arm", "drive" (chassis alone) or "combo" (arms during a leg)
+    qa: tuple[float, ...]                       # COMMANDED joints at the start
+    qb: tuple[float, ...]
+    base_a: tuple[float, float, float]          # chassis pose of the plan (m, m, rad) at the start
+    base_b: tuple[float, float, float]
+    rel: tuple[float, float, float] | None
+    rows: Rows                                  # the plan's bound: weights per COMMANDED joint, 1/rad
+    stop_error: tuple[float, float]             # m, deg: chassis pose error the plan accepts at this move's stop
+    scale: float = 1.0                          # speed of this move against --speed (1 or less)
+    dig: bool = False
+    carries: bool = False                       # a scoop is loaded or in the product
+    at_bound: tuple[float, float] | None = None   # deg of scoop pitch, m of lip height: the most at the bound
+
+    @property
+    def phase(self) -> str:
+        return self.name.split("~")[0]
+
+    @property
+    def allows(self) -> tuple[float, float]:
+        """rad off the line at the abort limit: on every joint at once, on the most critical joint alone."""
+        return (min(ABORT_SHARE / max(sum(w) for w in self.rows), ABORT_SHARE * JOINT_CAP),
+                min(ABORT_SHARE / max(max(w) for w in self.rows), ABORT_SHARE * JOINT_CAP))
+
+
+@dataclass(frozen=True)
+class Dense:
+    """How one arm move is sent."""
+    n: int                     # waypoints
+    spacing: float             # rad of the fastest joint between two waypoints
+    duration: float            # s at the commanded speed
+    velocities: tuple[float, ...]
+    travel: float              # measure of the whole move (1 = the bound)
+
+
+@dataclass(frozen=True)
+class Step:
+    seg: Seg
+    kind: str                                   # "arm", "drive" or "combo"
+    dense: Dense | None = None
+    legs: tuple[rp.Step, ...] = ()
+    number: int = 0                             # 1.. in the whole plan
+    next_rows: Rows = ()                        # the bound of the step after this one in the run
+
+    @property
+    def name(self) -> str:
+        return self.seg.name
+
+    @property
+    def phase(self) -> str:
+        return self.seg.phase
+
+
+@dataclass(frozen=True)
+class ScoopPlan:
+    doc: dict
+    segs: list[Seg]
+    expected_arm: str
+    tool: str
+    layout_measured: bool
+    source: Path
+    sha: str
+    start_error: tuple[float, float]
+
+    @property
+    def digs(self) -> bool:
+        return any(s.dig for s in self.segs)
+
+
+def _finite(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _pose_error(name: str, v: Any) -> tuple[float, float]:
+    if not (isinstance(v, dict) and _finite(v.get("m")) and _finite(v.get("deg"))
+            and 0 < v["m"] <= POSE_ERROR_M + 1e-9 and 0 < v["deg"] <= POSE_ERROR_DEG + 1e-9):
+        raise Abort(f"{name}: the chassis pose error the plan accepts here is {v!r}; it must be above 0 and at most "
+                    f"{POSE_ERROR_M * 100:.0f} cm and {POSE_ERROR_DEG:.0f} deg, the planner's budget")
+    return float(v["m"]), float(v["deg"])
+
+
+def _rows(name: str, sync: dict) -> Rows:
+    """The bound of one move from the plan, refused unless it is usable and inside the runner's caps."""
+    if sync.get("rows") is None:
+        if "all_joints_rad" in sync:
+            raise Abort(f"{name}: this plan has the earlier kind of in-step tolerance; plan it again with the "
+                        "present plan_scoop.py")
+        raise Abort(f"{name}: the plan gives no in-step bound for this move ({sync.get('blocked') or 'none stated'}); "
+                    "it leaves no room for any joint deviation. Plan it with more clearance")
+    rows = sync["rows"]
+    if not (isinstance(rows, list) and 1 <= len(rows) <= MAX_ROWS):
+        raise Abort(f"{name}: the plan's in-step bound must be 1 to {MAX_ROWS} rows")
+    for w in rows:
+        if not (isinstance(w, list) and len(w) == len(COMMANDED)):
+            raise Abort(f"{name}: a row of the plan's in-step bound does not have one weight per joint")
+        if not all(_finite(x) and x >= 0 for x in w):
+            raise Abort(f"{name}: the plan's in-step bound has a weight that is not a finite number of 0 or more")
+    least = 1.0 / (len(COMMANDED) * ALL_CAP) - 1e-6
+    if not any(all(x >= least for x in w) for w in rows):
+        raise Abort(f"{name}: the plan's in-step bound has no row that weighs every joint (each at least "
+                    f"{least:.3f} per rad): it would let joints be more than {ALL_CAP} rad off the line together, "
+                    "above the cap; no plan of plan_scoop.py says that")
+    return tuple(tuple(float(x) for x in w) for w in rows)
+
+
+def load_scoop_plan(path: Path) -> ScoopPlan:
+    doc = json.loads(path.read_text())
+    if not isinstance(doc, dict) or not doc.get("all_ok"):
+        raise Abort(f"{path.name} is not marked all_ok by the simulator; refusing to run it")
+    if doc.get("expected_arm") not in ("crs", "crsB"):
+        raise Abort(f"{path.name} does not say which arm (crs/crsB) it was planned for")
+    tool = doc.get("expected_end_effector")
+    if tool not in OPTIONS:
+        raise Abort(f"{path.name} was made for {tool!r}: this runner takes plans of plan_scoop.py for "
+                    f"{sorted(OPTIONS)} only (run_poc_gdk.py runs the Omnipicker plan)")
+    fitted = tuple((doc.get("tools") or {}).get(s, {}).get("option") for s in "rl")
+    if fitted != OPTIONS[tool]:
+        raise Abort(f"{path.name}: its tools block says right {fitted[0]}, left {fitted[1]}, which is not {tool}")
+    if (doc.get("timing") or {}).get("smooth"):
+        raise Abort(f"{path.name} was planned with smooth timing (plan_scoop.py --fast): its runs of waypoints are "
+                    "meant to be driven as one move with rounded corners, which this runner cannot reproduce. "
+                    "Plan without --fast")
+    top = doc.get("sync")
+    if not isinstance(top, dict):
+        raise Abort(f"{path.name} does not state how far the joints may leave the in-step line (no sync block): "
+                    "its clearances hold only in step, so plan it again with the present plan_scoop.py")
+    if top.get("version") != SYNC_VERSION or top.get("joints") != COMMANDED:
+        raise Abort(f"{path.name}: its in-step bounds are of another kind (version {top.get('version')!r}) or for "
+                    "other joints than the runner commands; plan it again with the present plan_scoop.py")
+    sha = plan_hash(doc)
+    if top.get("plan_sha256") != sha:
+        raise Abort(f"{path.name}: its waypoints or in-step bounds are not the ones the planner wrote (the plan's "
+                    "sync.plan_sha256 does not match them). A plan edited by hand has clearances nobody checked; "
+                    "plan it again")
+    wps, segments = doc["waypoints"], doc.get("segments", [])
+    if len(segments) != len(wps) - 1:
+        raise Abort(f"{path.name}: {len(wps)} waypoints but {len(segments)} segments")
+    for w in wps:
+        missing = [n for n in COMMANDED + ["base_x", "base_y", "base_yaw"] if not _finite(w["joints"].get(n))]
+        if missing:
+            raise Abort(f"waypoint {w['name']} lacks joints {missing} (or they are not finite numbers)")
+    segs = []
+    for a, b, sg in zip(wps[:-1], wps[1:], segments):
+        name = b["name"]
+        if (sg.get("frm"), sg.get("to")) != (a["name"], name):
+            raise Abort(f"{path.name}: segment {sg.get('frm')} -> {sg.get('to')} is not {a['name']} -> {name}")
+        sync = sg.get("sync")
+        if not isinstance(sync, dict):
+            raise Abort(f"{name}: the plan gives no in-step bound for this move")
+        rows = _rows(name, sync)
+        stop_error = _pose_error(name, sync.get("stop_pose_error"))
+        ab = sync.get("at_bound")
+        if ab is not None and not (isinstance(ab, dict) and _finite(ab.get("pitch_deg")) and _finite(ab.get("lip_m"))):
+            raise Abort(f"{name}: at_bound of the plan is not two finite numbers")
+        scale = b.get("speed_scale", 1.0)
+        if not (_finite(scale) and 0 < scale <= 1):
+            raise Abort(f"{name}: speed_scale {scale} asks for a move faster than the plan's speed (or none); "
+                        "the runner only slows moves down")
+        qa, qb = (tuple(float(w["joints"][n]) for n in COMMANDED) for w in (a, b))
+        moves = any(abs(y - x) > STILL for x, y in zip(qa, qb))
+        rel = None
+        if b.get("kind") == "drive":
+            if "relative_move" not in b:
+                raise Abort(f"drive waypoint {name} has no relative_move")
+            r = b["relative_move"]
+            rel = (float(r["dx_m"]), float(r["dy_m"]), float(r["dyaw_rad"]))
+            if not all(math.isfinite(v) for v in rel):
+                raise Abort(f"drive waypoint {name}: relative_move is not finite")
+            if moves and not b.get("combo_group"):
+                raise Abort(f"{name}: arms must hold their pose during a chassis leg")
+            kind = "combo" if moves else "drive"
+        else:
+            if b.get("combo_group"):
+                raise Abort(f"{name}: an arm waypoint in a blended run ({b['combo_group']}); the runner drives "
+                            "straight moves only")
+            kind = "arm"
+        base = [tuple(float(w["joints"][n]) for n in ("base_x", "base_y", "base_yaw")) for w in (a, b)]
+        if kind == "arm" and any(abs(y - x) > 1e-6 for x, y in zip(*base)):
+            raise Abort(f"{name}: the chassis pose changes in an arm move")
+        segs.append(Seg(name, b.get("note", ""), kind, qa, qb, base[0], base[1], rel, rows, stop_error, float(scale),
+                        bool(a.get("dig") or b.get("dig")),
+                        bool(a.get("dig") or b.get("dig") or a.get("loaded") or b.get("loaded")),
+                        None if ab is None else (float(ab["pitch_deg"]), float(ab["lip_m"]))))
+    return ScoopPlan(doc, segs, doc["expected_arm"], tool, bool(doc.get("layout", {}).get("measured")), path, sha,
+                     _pose_error("the start", top.get("start_pose_error")))
+
+
+def check_scoops(plan: ScoopPlan, stated: str | None, needed: bool) -> None:
+    """The operator states the scoops on the robot; they must be the plan's."""
+    if stated is None:
+        if needed:
+            raise Abort(f"state the scoops on the robot with --scoops ({', '.join(SCOOPS)}): the plan was made "
+                        f"for {plan.tool}, and GDK cannot name a scoop")
+        return
+    if SCOOPS[stated] != plan.tool:
+        r, l = OPTIONS[plan.tool]
+        raise Abort(f"--scoops {stated} is not what {plan.source.name} was made for: {plan.tool} (scoop {r} on the "
+                    f"right arm, {l} on the left). Its reach and clearances do not apply to other scoops")
+
+
+def check_speed(speed: float) -> float:
+    if not (math.isfinite(speed) and speed > 0):
+        raise Abort(f"--speed {speed}: must be above 0")
+    if speed > rp.MAX_SPEED + 1e-9:
+        raise Abort(f"--speed {speed} is above the runner's cap of {rp.MAX_SPEED} rad/s: scoop plans are replayed "
+                    "at 0.5 rad/s at most; faster replays are simulation studies")
+    return speed
+
+
+def check_replay_report(path: Path, plan: ScoopPlan) -> None:
+    """The plan's physics replay must be one the runner can stand for: this very plan (same hash), no contact,
+    0.5 rad/s or less, and it must SAY that it used no velocity feed-forward and no rounded corners."""
+    rep = json.loads(path.read_text())
+    if not isinstance(rep, dict):
+        raise Abort(f"{path.name} is not a replay report")
+    bad = []
+    if rep.get("plan_sha256") != plan.sha:
+        bad.append("it is not the replay of this plan: its plan_sha256 "
+                   + ("is missing (replay the plan again with the present replay.py)" if "plan_sha256" not in rep
+                      else f"differs from the plan's (it replayed {rep.get('plan')!r} as it was then)"))
+    if rep.get("tool") != plan.tool:
+        bad.append(f"tool {rep.get('tool')!r}, the plan has {plan.tool}")
+    for key in ("max_joint_speed_rad_s", "body_joint_speed_rad_s"):
+        if not _finite(rep.get(key)) or rep[key] > rp.MAX_SPEED + 1e-9:
+            bad.append(f"{key} = {rep.get(key)} (the runner's cap is {rp.MAX_SPEED})")
+    if "arm_velocity_feed_forward" not in rep:
+        bad.append("it does not say whether the arm velocity feed-forward was used (arm_velocity_feed_forward)")
+    elif rep["arm_velocity_feed_forward"] is not False:
+        bad.append("it used the arm velocity feed-forward, which the robot's controller is not known to have")
+    if "smooth_timing" not in rep:
+        bad.append("it does not say whether smooth timing was used (smooth_timing)")
+    elif rep["smooth_timing"] is not False:
+        bad.append("it used smooth timing (rounded corners)")
+    for key in ("robot_workcell_contacts", "robot_self_contacts"):
+        if key not in rep:
+            bad.append(f"it does not list {key}")
+        elif rep[key]:
+            bad.append("it has contacts")
+    track = rep.get("max_tracking_error_rad")
+    if not _finite(track) or track >= REPLAY_TRACKING:
+        bad.append(f"tracking error {track} rad (limit {REPLAY_TRACKING})")
+    for group, v in (rep.get("least_margin") or {}).items():
+        if not (_finite(v.get("distance_m")) and _finite(v.get("required_m"))) or v["distance_m"] < v["required_m"] - REPLAY_SLACK:
+            bad.append(f"{group} clearance {v.get('distance_m')} m under the required {v.get('required_m')} m")
+    if bad:
+        raise Abort(f"{path.name} does not back this run: " + "; ".join(bad))
+
+
+# ---- the in-step line ----------------------------------------------------------------------------------------------
+def measure(rows: Rows, e) -> float:
+    """How much of the plan's bound a joint deviation e uses: the largest row sum (and the largest joint against
+    JOINT_CAP). 1 is the bound."""
+    ae = [abs(x) for x in e]
+    m = max(ae) / JOINT_CAP
+    for w in rows:
+        v = sum(wi * x for wi, x in zip(w, ae))
+        if v > m:
+            m = v
+    return m
+
+
+class Line:
+    """The in-step line a -> b of a move, with the bound's rows: how far a measured posture is off it."""
+
+    def __init__(self, a: tuple[float, ...], b: tuple[float, ...], rows: Rows) -> None:
+        self.a, self.rows = a, rows
+        self.d = [y - x for x, y in zip(a, b)]
+        self.mov = [i for i, di in enumerate(self.d) if abs(di) >= 1e-9]
+        self.still = [i for i in range(len(a)) if i not in set(self.mov)]
+        self.rows_mov = [[w[i] for i in self.mov] for w in rows]
+        self.d_mov = [self.d[i] for i in self.mov]
+
+    def dev(self, q: tuple[float, ...]) -> tuple[float, float]:
+        """(measure, progress): the point of the line nearest to q in the bound's measure, and where it is on
+        the line (0 at a, 1 at b). Timing does not enter: a robot that is late but on the line deviates by 0."""
+        r = [x - y for x, y in zip(q, self.a)]
+        if not self.mov:
+            return measure(self.rows, r), 1.0
+        cap0 = max((abs(r[i]) for i in self.still), default=0.0) / JOINT_CAP
+        consts = [sum(w[i] * abs(r[i]) for i in self.still) for w in self.rows]
+        r_mov = [r[i] for i in self.mov]
+
+        def off(s: float) -> float:
+            ae = [abs(ri - s * di) for ri, di in zip(r_mov, self.d_mov)]
+            m = max(cap0, max(ae) / JOINT_CAP)
+            for w, c in zip(self.rows_mov, consts):
+                v = c + sum(wi * x for wi, x in zip(w, ae))
+                if v > m:
+                    m = v
+            return m
+
+        lo, hi = 0.0, 1.0          # a largest of sums of |linear| is convex in s
+        for _ in range(32):
+            m1, m2 = lo + (hi - lo) / 3, hi - (hi - lo) / 3
+            if off(m1) <= off(m2):
+                hi = m2
+            else:
+                lo = m1
+        s = (lo + hi) / 2
+        return off(s), s
+
+
+def deviation(q: tuple[float, ...], a: tuple[float, ...], b: tuple[float, ...], rows: Rows) -> tuple[float, float]:
+    return Line(a, b, rows).dev(q)
+
+
+def worst_joints(rows: Rows, e) -> str:
+    """The joints that make most of a deviation's measure, for a message."""
+    ae = [abs(x) for x in e]
+    w = max(rows, key=lambda w: sum(wi * x for wi, x in zip(w, ae)))
+    if max(ae) / JOINT_CAP >= sum(wi * x for wi, x in zip(w, ae)):
+        i = max(range(len(ae)), key=ae.__getitem__)
+        return f"{COMMANDED[i]} {e[i]:+.4f} rad (the cap for any joint is {JOINT_CAP})"
+    top = sorted(range(len(ae)), key=lambda i: -w[i] * ae[i])[:3]
+    return ", ".join(f"{COMMANDED[i]} {e[i]:+.4f} rad" for i in top if w[i] * ae[i] > 0)
+
+
+def dense(seg: Seg, vmax: float) -> Dense | None:
+    """Waypoint spacing and speeds of an arm move, from the plan's bound (None: the arms do not move)."""
+    delta = [y - x for x, y in zip(seg.qa, seg.qb)]
+    far = max(abs(d) for d in delta)
+    if far <= STILL:
+        return None
+    travel = measure(seg.rows, delta)
+    n = max(1, math.ceil(travel / SPACING_SHARE), math.ceil(far / MAX_SPACING))
+    spacing = far / n
+    if spacing < MIN_SPACING:
+        raise Abort(f"{seg.name}: the plan's bound for this move needs waypoints {spacing:.5f} rad apart; under "
+                    f"{MIN_SPACING} rad the runner does not drive a move. Plan this move with more clearance")
+    # the joints travel along the line between two state reads: slow the move where the bound is tight
+    speed = min(vmax * seg.scale, READ_SHARE * far / (travel * STATE_PERIOD))
+    # exact proportion, so the joints arrive together at any speed; a joint that does not move gets a small speed
+    vel = tuple(speed * abs(d) / far if abs(d) > STILL else min(STILL_SPEED, speed) for d in delta)
+    return Dense(n, spacing, far / speed, vel, travel)
+
+
+def plan_steps(plan: ScoopPlan, vmax: float, sequential: bool = False) -> list[Step]:
+    steps: list[Step] = []
+    for seg in plan.segs:
+        d = dense(seg, vmax)
+        if seg.kind == "arm":
+            if d is not None:
+                steps.append(Step(seg, "arm", d))
+            continue
+        legs = tuple(rp.chassis_legs(seg.name, seg.note, seg.rel))
+        if seg.kind == "combo" and sequential:
+            # arms first at the start pose, then the leg with the arms still: two edges of the grid of chassis and
+            # arm progress that the planner checked
+            first = replace(seg, name=f"{seg.name}~arms", note=f"arms before the leg: {seg.note}", kind="arm",
+                            base_b=seg.base_a, rel=None)
+            then = replace(seg, kind="drive", qa=seg.qb)
+            steps += [Step(first, "arm", d), Step(then, "drive", None, legs)]
+        else:
+            steps.append(Step(seg, seg.kind, d if seg.kind == "combo" else None, legs))
+    return [replace(s, number=i + 1) for i, s in enumerate(steps)]
+
+
+def window(steps: list[Step], start: str | None, until: str | None) -> list[Step]:
+    """The steps from the first move of phase `start` up to, not including, the first move of phase `until`,
+    each with the bound of the step that follows it in the run."""
+    phases = list(dict.fromkeys(s.phase for s in steps))
+    i0 = 0
+    if start is not None:
+        if start not in phases:
+            raise Abort(f"--from {start}: no such phase; choose one of {phases}")
+        i0 = next(i for i, s in enumerate(steps) if s.phase == start)
+    i1 = len(steps)
+    if until is not None:
+        hits = [i for i, s in enumerate(steps) if s.phase == until and i > i0]
+        if not hits:
+            raise Abort(f"--until {until}: no such phase after the start; choose one of {phases}")
+        i1 = hits[0]
+    run = steps[i0:i1]
+    return [replace(s, next_rows=nxt.seg.rows if nxt is not None else ()) for s, nxt in zip(run, run[1:] + [None])]
+
+
+# ---- chassis pose --------------------------------------------------------------------------------------------------
+def pose_from(obj: Any, depth: int = 0) -> tuple[float, float, float] | None:
+    """(x, y, yaw) from a GDK return value: the first place in it with x, y and yaw (or theta), or with a
+    position (x, y) and an orientation quaternion (z, w). Metres and radians are assumed."""
+    if depth > 4 or obj is None or isinstance(obj, (bool, int, float, str)):
+        return None
+    if isinstance(obj, (list, tuple)):
+        return next((p for p in (pose_from(v, depth + 1) for v in obj) if p), None)
+    d = rp._as_dict(obj)
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)      # noqa: E731
+    yaw = next((d[k] for k in ("yaw", "theta") if num(d.get(k))), None)
+    if num(d.get("x")) and num(d.get("y")) and yaw is not None:
+        return float(d["x"]), float(d["y"]), float(yaw)
+    if "position" in d and "orientation" in d:
+        p, o = rp._as_dict(d["position"]), rp._as_dict(d["orientation"])
+        if all(num(p.get(k)) for k in "xy") and all(num(o.get(k)) for k in "zw"):
+            return float(p["x"]), float(p["y"]), 2 * math.atan2(o["z"], o["w"])
+    return next((p for p in (pose_from(v, depth + 1) for v in d.values()) if p), None)
+
+
+class PoseSource:
+    """A GDK getter named by the operator (--pose-call Class.method), read after every chassis leg."""
+
+    def __init__(self, gdk: Any, call: str) -> None:
+        cls, _, method = call.partition(".")
+        if not method or not hasattr(gdk, cls) or not hasattr(getattr(gdk, cls), method):
+            raise Abort(f"--pose-call {call}: this GDK has no such Class.method")
+        self.call, self.read_raw = call, getattr(getattr(gdk, cls)(), method)
+        self.anchor: tuple | None = None        # (measured pose, where the chassis then is in the plan's frame)
+
+    def set_anchor(self, plan_pose: tuple[float, float, float], offset: tuple[float, float, float]) -> None:
+        """Take the present reading as the chassis standing `offset` (m ahead, m to the left, rad to the left)
+        off the plan's pose, so that later stops are compared with the plan and not with where the run began."""
+        px, py, pyaw = plan_pose
+        c, s = math.cos(pyaw), math.sin(pyaw)
+        self.anchor = (self.read(), (px + c * offset[0] - s * offset[1], py + s * offset[0] + c * offset[1],
+                                     pyaw + offset[2]))
+
+    def read(self) -> tuple[float, float, float]:
+        raw = self.read_raw()
+        pose = pose_from(raw)
+        if pose is None:
+            raise Abort(f"{self.call}() gave nothing with x, y and yaw (or position and orientation): {raw!r}")
+        return pose
+
+    def error(self, plan_pose: tuple[float, float, float]) -> tuple[float, float]:
+        """(m, deg) between the measured pose and where the plan has the chassis, both taken from the anchor."""
+        (mx, my, myaw), (px, py, pyaw) = self.anchor
+        dx, dy = plan_pose[0] - px, plan_pose[1] - py
+        c, s = math.cos(myaw - pyaw), math.sin(myaw - pyaw)
+        want = (mx + c * dx - s * dy, my + s * dx + c * dy, myaw + plan_pose[2] - pyaw)
+        x, y, yaw = self.read()
+        dyaw = math.remainder(yaw - want[2], 2 * math.pi)
+        return math.hypot(x - want[0], y - want[1]), abs(math.degrees(dyaw))
+
+
+def _require(answer: str, phrase: str) -> None:
+    if answer.strip() != phrase:
+        raise Abort(f"the operator did not type {phrase}")
+
+
+def start_offset(answer: str, accepted: tuple[float, float]) -> tuple[float, float, float]:
+    """The operator's measured start offset "ahead_cm left_cm heading_deg" as (m, m, rad); refused unless it is
+    three finite numbers inside the pose error the plan accepts at the start."""
+    try:
+        x, y, deg = (float(v) for v in answer.replace(",", " ").split())
+    except ValueError:
+        raise Abort(f"the operator did not give the start offset as three numbers (got {answer.strip()!r})") from None
+    if not all(math.isfinite(v) for v in (x, y, deg)):
+        raise Abort("the start offset must be three finite numbers")
+    if math.hypot(x, y) / 100 > accepted[0] + 1e-9 or abs(deg) > accepted[1] + 1e-9:
+        raise Abort(f"the chassis is {math.hypot(x, y):.1f} cm and {abs(deg):.1f} deg off its start mark: outside "
+                    f"the {accepted[0] * 100:g} cm and {accepted[1]:g} deg the plan accepts there. Put it on the mark")
+    return x / 100, y / 100, math.radians(deg)
+
+
+def check_pose(step: Step, pose: PoseSource | None) -> None:
+    """After a chassis leg: the stop pose against the pose error the plan accepts for this stop. Outside it, or
+    without a pose source, the run stops and asks the operator."""
+    lim_m, lim_deg = step.seg.stop_error
+    budget = f"{lim_m * 100:g} cm and {lim_deg:g} deg"
+    if pose is None:
+        _require(input(f"  {step.name}: the runner has no pose source. Check the chassis against its floor mark "
+                          f"for this stop: within {budget}? Type {POSE_PHRASE} (anything else aborts): "), POSE_PHRASE)
+        return
+    while True:
+        off_m, off_deg = pose.error(step.seg.base_b)
+        if not (math.isfinite(off_m) and math.isfinite(off_deg)):
+            raise Abort(f"{step.name}: {pose.call}() gave a pose that is not finite")
+        if off_m <= lim_m and off_deg <= lim_deg:
+            LOG.info("  %s: chassis %.1f cm and %.1f deg off the plan (%s), inside the accepted %s", step.name,
+                     off_m * 100, off_deg, pose.call, budget)
+            return
+        LOG.warning("  %s: chassis %.1f cm and %.1f deg off the plan (%s): OUTSIDE the accepted %s", step.name,
+                    off_m * 100, off_deg, pose.call, budget)
+        _require(input(f"  The next arm moves were checked only inside that. Bring the chassis back onto "
+                          f"its mark and type {RECHECK} to read the pose again (anything else aborts): "), RECHECK)
+
+
+# ---- the robot -----------------------------------------------------------------------------------------------------
+class ScoopG2(rp.G2):
+    """run_poc_gdk.G2 with in-step arm moves. No method here touches a gripper."""
+
+    def __init__(self, gdk: Any) -> None:
+        self.last_good: tuple[float, ...] | None = None     # the last joint reading that passed the checks
+        self.commanded = False                               # a joint or chassis request was sent in this run
+        self.legs_started = 0                                # chassis legs this run has started
+        self.leg_running = False
+        super().__init__(gdk)
+
+    def read(self) -> tuple[float, ...]:
+        """The measured COMMANDED joints, refused unless every one is there and a finite number."""
+        try:
+            now = self.joint_positions()
+        except Exception as exc:
+            raise Abort(f"the joint states could not be read ({type(exc).__name__}: {exc})") from None
+        missing = [n for n in COMMANDED if n not in now]
+        if missing:
+            raise Abort(f"the joint states lack {len(missing)} of the {len(COMMANDED)} joints the runner commands "
+                        f"({', '.join(missing[:4])}{' ...' if len(missing) > 4 else ''})")
+        bad = [n for n in COMMANDED if not (isinstance(now[n], float) and math.isfinite(now[n]))]
+        if bad:
+            raise Abort(f"the joint state of {', '.join(bad[:4])} is not a finite number ({now[bad[0]]!r}): the "
+                        "posture is not known")
+        q = tuple(now[n] for n in COMMANDED)
+        self.last_good = q
+        return q
+
+    def send(self, positions: tuple[float, ...], velocities: tuple[float, ...], life: float, detail: str) -> None:
+        if not all(math.isfinite(v) for v in (*positions, *velocities, life)):
+            raise Abort(f"{detail}: a joint request with a value that is not finite; not sent")
+        req = self.gdk.JointControlReq()
+        req.joint_names = list(COMMANDED)
+        req.joint_positions = list(positions)
+        req.joint_velocities = list(velocities)
+        req.life_time = life
+        req.detail = detail
+        self.commanded = True
+        rc = self.robot.joint_control_request(req)
+        if rc not in (None, 0):
+            raise Abort(f"{detail}: joint_control_request returned {rc}")
+
+    def start_relative_move(self, step: rp.Step) -> None:
+        self.commanded = self.leg_running = True
+        self.legs_started += 1
+        super().start_relative_move(step)
+
+    def stop(self) -> str:
+        """What every abort does: ask the arms to hold where they are measured (the last good reading if a new
+        one fails) and cancel the chassis task. Returns what was done, for the message. Nothing is sent when this
+        run has not asked for any motion yet."""
+        if not self.commanded:
+            return "No motion had been requested in this run, so nothing was sent to the robot."
+        try:
+            q, source = self.read(), "the posture measured now"
+        except BaseException:
+            q, source = self.last_good, "the last good joint reading (a new one could not be had)"
+        if q is None:
+            done = "NO hold request could be sent: there is no joint reading at all."
+        else:
+            try:
+                self.send(q, (HOLD_SPEED,) * len(COMMANDED), 2.0, "g2_scoop:HOLD")
+                done = f"The arms were asked to hold at {source}."
+            except BaseException as exc:
+                done = f"The hold request FAILED ({type(exc).__name__}: {exc})."
+        if self.legs_started:
+            self.cancel_chassis()
+            done += (" The chassis task was cancelled." if self.leg_running
+                     else " A chassis cancel was sent too (no leg of this run was under way).")
+        else:
+            done += " No chassis leg had been started in this run."
+        return done
+
+    def settle(self, step: Step) -> None:
+        """Bring the joints from within the plan's bound of the first posture onto it."""
+        a, rows = step.seg.qa, step.seg.rows
+        if measure(rows, [x - y for x, y in zip(self.read(), a)]) <= ARRIVE_SHARE:
+            return
+        self.send(a, (rp.APPROACH_SPEED,) * len(COMMANDED), SETTLE_TIMEOUT, f"g2_scoop:settle:{step.name}")
+        t0 = time.time()
+        while True:
+            e = [x - y for x, y in zip(self.read(), a)]
+            if measure(rows, e) <= ARRIVE_SHARE:
+                return
+            if time.time() - t0 > SETTLE_TIMEOUT:
+                raise Abort(f"the joints did not come onto the first posture in {SETTLE_TIMEOUT:.0f} s (they use "
+                            f"{measure(rows, e):.2f} of the first move's bound, {ARRIVE_SHARE} is needed: "
+                            f"{worst_joints(rows, e)}): the servo error at rest is too large for this plan")
+            time.sleep(POLL)
+
+    def move_in_step(self, step: Step, tick: Callable[[], None] = lambda: None) -> float:
+        """Send the move as dense in-step waypoints and watch the measured joints against the line. Returns the
+        largest deviation seen, as a share of the plan's bound."""
+        seg, d = step.seg, step.dense
+        a, b = seg.qa, seg.qb
+        line = Line(a, b, seg.rows)
+        delta = line.d
+        sub = d.duration / d.n                          # s per waypoint
+        per_s = d.travel / d.duration                   # measure the joints travel along the line per second
+        end_rows = seg.rows + step.next_rows
+
+        def off(q: tuple[float, ...], s: float) -> list[float]:
+            return [x - (y + s * dx) for x, y, dx in zip(q, a, delta)]
+
+        q = self.read()
+        dev, s = line.dev(q)
+        if dev > ABORT_SHARE:
+            raise Abort(f"the joints use {dev:.2f} of this move's bound before it starts (limit {ABORT_SHARE}: "
+                        f"{worst_joints(seg.rows, off(q, s))}); nothing of this move was sent")
+        worst, k, t_start, sent_at, read_at, arrived = dev, 0, time.time(), time.time(), time.time(), None
+        changed_at, due = time.time(), time.time()       # last reading that differed; when the sent waypoints end
+        while True:
+            blocked = 0.0
+            target = tuple(x + min(k + 1, d.n) / d.n * dx for x, dx in zip(a, delta))
+            if (k < d.n and time.time() - t_start >= k * sub
+                    and measure(seg.rows, [x - y for x, y in zip(q, target)]) <= SEND_SHARE):
+                k += 1
+                t = time.time()
+                self.send(target, d.velocities, sub * 1.5 + 2.0, f"g2_scoop:{seg.name}[{k}/{d.n}]")
+                sent_at = time.time()
+                blocked = sent_at - t                     # a request that blocks is not a slow state read
+                due = sent_at + sub
+            elif k == d.n and measure(end_rows, [x - y for x, y in zip(q, b)]) <= ARRIVE_SHARE:
+                # on the end posture: it counts when the joints have stayed there, at rest, for DWELL, so a joint
+                # that passes through it and runs on is not taken for arrived
+                if arrived is None or measure(seg.rows, [x - y for x, y in zip(q, arrived[1])]) > REST_SHARE:
+                    arrived = (time.time(), q)
+                elif time.time() - arrived[0] >= DWELL:
+                    return worst
+            else:
+                arrived = None
+            tick()
+            time.sleep(POLL)
+            now = time.time()
+            before, q = q, self.read()
+            dev, s = line.dev(q)
+            worst = max(worst, dev)
+            where = f"at {s * 100:.0f} % of the move, waypoint {k} of {d.n} sent"
+            if q != before or blocked or k == 0 or (k == d.n and now > due):
+                changed_at = now                          # only a move under way must show new readings
+            elif now - changed_at >= FROZEN:
+                raise Abort(f"the joint readings have not changed at all for {now - changed_at:.2f} s {where}, "
+                            "while the arms are commanded to move: the joint states are frozen (or no joint "
+                            "moves); the posture is not known")
+            if dev > ABORT_SHARE:
+                raise Abort(f"the joints left the in-step line {where}: they use {dev:.2f} of the plan's bound "
+                            f"(abort at {ABORT_SHARE}): {worst_joints(seg.rows, off(q, s))}")
+            if (now - read_at - blocked) * per_s > READ_SHARE:
+                raise Abort(f"{now - read_at - blocked:.3f} s between two joint state reads {where}: in that time "
+                            f"the joints travel more than {READ_SHARE} of the plan's bound. The joint states come "
+                            f"too slowly for this move (it is sized for reads up to {STATE_PERIOD} s apart)")
+            read_at = now
+            if now - sent_at > sub * 3 + 2.0:
+                if k == d.n:
+                    e = [x - y for x, y in zip(q, b)]
+                    raise Abort(f"the joints do not come to rest on the end posture, {now - sent_at:.1f} s after the "
+                                f"last waypoint: there they use {measure(seg.rows, e):.2f} of this move's bound"
+                                + (f" and {measure(step.next_rows, e):.2f} of the next step's" if step.next_rows else "")
+                                + f" ({ARRIVE_SHARE} is needed: {worst_joints(end_rows, e)})")
+                e = [x - y for x, y in zip(q, target)]
+                raise Abort(f"no progress {now - sent_at:.1f} s after the last waypoint, {where}: the joints do not "
+                            f"come near enough to the next one to send it ({worst_joints(seg.rows, e)})")
+
+    def _watch_hold(self, step: Step, when: str) -> None:
+        e = [x - y for x, y in zip(self.read(), step.seg.qb)]
+        dev = measure(step.seg.rows, e)
+        if dev > ABORT_SHARE:
+            raise Abort(f"the arms are off the posture they must hold {when}: they use {dev:.2f} of the leg's bound "
+                        f"(abort at {ABORT_SHARE}): {worst_joints(step.seg.rows, e)}")
+
+    def drive(self, step: Step) -> None:
+        """The chassis legs of a step, the arms holding their posture. The posture is checked against the leg's
+        own bound before the leg starts."""
+        self._watch_hold(step, "before the chassis leg (the leg was not started)")
+        for leg in step.legs:
+            self.start_relative_move(leg)
+            t0 = time.time()
+            while not self._chassis_done(leg):
+                self._watch_hold(step, "during the chassis leg")
+                if time.time() - t0 > rp.CHASSIS_TIMEOUT:
+                    raise Abort(f"relative_move did not finish within {rp.CHASSIS_TIMEOUT:.0f} s")
+                time.sleep(0.1)
+        self.leg_running = False
+
+    def combo(self, step: Step) -> float:
+        """Start the chassis leg, drive the arms in step while it moves, then wait for the chassis. A split turn
+        starts its next part when the current one has finished."""
+        pending = list(step.legs)
+        state = {"leg": pending.pop(0), "done": False, "t0": time.time()}
+
+        def tick() -> None:
+            if state["done"]:
+                return
+            if self._chassis_done(state["leg"]):
+                if pending:
+                    state["leg"] = pending.pop(0)
+                    self.start_relative_move(state["leg"])
+                    state["t0"] = time.time()
+                else:
+                    state["done"] = True
+            elif time.time() - state["t0"] > rp.CHASSIS_TIMEOUT:
+                raise Abort(f"relative_move did not finish within {rp.CHASSIS_TIMEOUT:.0f} s")
+
+        q = self.read()
+        dev, _ = Line(step.seg.qa, step.seg.qb, step.seg.rows).dev(q)
+        if dev > ABORT_SHARE:
+            raise Abort(f"the joints use {dev:.2f} of this leg's bound before it starts (limit {ABORT_SHARE}); "
+                        "the leg was not started")
+        self.start_relative_move(state["leg"])
+        worst = self.move_in_step(step, tick)
+        while not state["done"]:
+            tick()
+            self._watch_hold(step, "while the chassis finishes its leg")
+            time.sleep(0.1)
+        self.leg_running = False
+        return worst
+
+
+def verify_no_gripper(g2: rp.G2, plan: ScoopPlan) -> None:
+    """GDK cannot name a scoop; it can only contradict one by reporting a gripper."""
+    models = g2.end_models()
+    LOG.info("robot reports end effectors: %s", models or "(not exposed by this GDK)")
+    if models:
+        fitted = {k: v for k, v in models.items()
+                  if v is not None and str(v).strip().lower() not in rp.NO_GRIPPER_REPORTS}
+        if fitted or len(models) < 2:
+            raise Abort(f"plan was made for {plan.tool} scoops bolted to both arm flanges (no gripper) but robot "
+                        f"reports {models}; collision checks do not apply")
+
+
+# ---- printing ------------------------------------------------------------------------------------------------------
+def _allows(seg: Seg) -> str:
+    every, one = seg.allows
+    return f"abort at {every * 1e3:.1f} mrad off on every joint or {one * 1e3:.1f} on the most critical one"
+
+
+def describe(step: Step, total: int = 0) -> str:
+    d = step.dense
+    nr = f"{step.number}/{total} " if total else ""
+    arm = f"{d.duration:5.1f}s in {d.n} waypoints {d.spacing:.4f} rad apart, {_allows(step.seg)}" if d else ""
+    if step.kind == "arm":
+        return f"{nr}[arms   ] -> {step.name:18s} {arm}: {step.seg.note}"
+    dx, dy, dyaw = step.seg.rel
+    leg = f"relative_move dx={dx:+.3f} m dy={dy:+.3f} m dyaw={math.degrees(dyaw):+6.1f} deg in {len(step.legs)} part(s)"
+    if step.kind == "combo":
+        return f"{nr}[combo  ] {step.name:21s} {leg}, arms meanwhile {arm}: {step.seg.note}"
+    return f"{nr}[chassis] {step.name:21s} {leg}, arms hold ({_allows(step.seg)}): {step.seg.note}"
+
+
+def bin_facts(plan: ScoopPlan) -> list[str]:
+    """What the plan assumes about the bin and the dig, for the operator to compare with the real bin."""
+    doc = plan.doc
+    wc, lay, dig = doc.get("workcell", {}), doc.get("layout", {}), doc.get("dig", {})
+    model = wc.get("model", {})
+    cut, p, summ = model.get("BIN_CUTOUT", {}), dig.get("params", {}), dig.get("summary", {})
+    out = [f"bin height {wc.get('bin_height_in')} in" + (f", footprint {model['SOURCE_BIN'].get('w')} x "
+                                                         f"{model['SOURCE_BIN'].get('d')} in" if "SOURCE_BIN" in model else "")]
+    out.append(f"cutout {cut.get('w')} in wide in the {cut.get('side')} wall, sill {cut.get('sill')} in above the floor"
+               if cut.get("w") else "no cutout in the bin wall")
+    out.append(f"product surface {lay.get('assumed', {}).get('product_surface_below_rim_m')} m below the rim")
+    if p:
+        out.append(f"dig: lip {p.get('depth', 0) * 1e3:.0f} mm under the surface, pushed {p.get('push', 0) * 1e3:.0f} mm, "
+                   f"entry {p.get('entry_pitch_deg')} deg, exit {p.get('exit_pitch_deg')} deg; deepest lip "
+                   f"{summ.get('deepest_lip_below_rim')} m below the rim, {summ.get('deepest_lip_above_floor')} m above "
+                   "the bin floor")
+    return out
+
+
+def start_error(plan: ScoopPlan, every: list[Step], first: Step) -> tuple[float, float]:
+    """The chassis pose error the plan accepts at the place where the run starts."""
+    return plan.start_error if first.number == 1 else every[first.number - 2].seg.stop_error
+
+
+def stops(plan: ScoopPlan, steps: list[Step], every: list[Step]) -> list[str]:
+    """The chassis pose error the plan accepts: where the run starts and after each chassis leg."""
+    if not steps:
+        return []
+    here = start_error(plan, every, steps[0])
+    return ([f"start: within {here[0] * 100:g} cm and {here[1]:g} deg"]
+            + [f"after {s.name}: within {s.seg.stop_error[0] * 100:g} cm and {s.seg.stop_error[1]:g} deg"
+               for s in steps if s.legs])
+
+
+WARNINGS = (
+    "The plan's bin height, cutout, sill and product level are the model's: confirm each against the real bin "
+    "before any move over the bin. A higher sill or product surface than planned is a collision.",
+    "The lip depth holds for joints in step and an empty scoop. In the replay 1 kg in a scoop took it about "
+    "20 mm deeper. The in-step bound protects clearances only: inside it the pitch of a loaded scoop and the "
+    "height of the lip can still be off by what the table above says, and the runner does not abort for that.",
+    "The chassis stop pose is not measured by the runner unless --pose-call is given; the arm moves were checked "
+    "only with the chassis inside the pose error listed for each stop.",
+    "A steady joint error is not subtracted: it uses up the bound. The plan lists the moves that leave a robot "
+    "with 3 mrad on every joint (or 5 mrad on one) too little room (sync.moves_too_tight_for_the_steady_error).",
+    "Not checked by the runner: spill, the ceiling above the unfold, people.",
+)
+
+
+def dry_run(plan: ScoopPlan, steps: list[Step], vmax: float, every: list[Step]) -> None:
+    total = len(every)
+    r, l = OPTIONS[plan.tool]
+    LOG.info("DRY RUN: %s, %s (scoop %s on the right arm, %s on the left, no gripper), %s arm, layout measured: %s",
+             plan.source.name, plan.tool, r, l, plan.expected_arm, plan.layout_measured)
+    LOG.info("plan sha256 %s", plan.sha)
+    LOG.info("Speed %.2f rad/s (cap %.1f). Arm moves are sent as in-step waypoints and watched against the line.",
+             vmax, rp.MAX_SPEED)
+    if not steps:
+        LOG.info("No step in this window.")
+        return
+    LOG.info("The robot must be on the posture where %s starts. Moves %d to %d of %d.", steps[0].phase,
+             steps[0].number, steps[-1].number, total)
+    LOG.info("Phases (moves, arm time, waypoints, tightest abort limit, chassis legs):")
+    groups: list[list[Step]] = []
+    for s in steps:
+        if groups and groups[-1][0].phase == s.phase:
+            groups[-1].append(s)
+        else:
+            groups.append([s])
+    for g in groups:
+        ds = [s.dense for s in g if s.dense]
+        legs = [s for s in g if s.legs]
+        on_all, on_one = min(s.seg.allows[0] for s in g), min(s.seg.allows[1] for s in g)
+        text = (f"{sum(d.duration for d in ds):6.1f} s, {sum(d.n for d in ds):5d} waypoints "
+                f"{min(d.spacing for d in ds):.4f} to {max(d.spacing for d in ds):.4f} rad apart" if ds
+                else "   arms hold") + f", abort at {on_all * 1e3:.1f} mrad on every joint / {on_one * 1e3:.1f} on one"
+        for s in legs:
+            dx, dy, dyaw = s.seg.rel
+            text += (f"; chassis dx={dx:+.3f} m dy={dy:+.3f} m dyaw={math.degrees(dyaw):+.1f} deg"
+                     + (" with the arms moving" if s.kind == "combo" else ""))
+        flags = " [in the bin]" if any(s.seg.dig for s in g) else ""
+        LOG.info("  %-16s %2d move(s) %s%s", g[0].phase, len(g), text, flags)
+    ds = [s.dense for s in steps if s.dense]
+    LOG.info("arm motion ~%.0f s at %.2f rad/s in %d waypoints (at most %.0f per second), plus %d chassis legs "
+             "(%d with the arms moving)", sum(d.duration for d in ds), vmax, sum(d.n for d in ds),
+             max((d.n / d.duration for d in ds), default=0.0), sum(1 for s in steps if s.legs),
+             sum(1 for s in steps if s.kind == "combo"))
+    slowed = [s for s in steps if s.dense and max(s.dense.velocities) < vmax * s.seg.scale - 1e-9]
+    if slowed:
+        LOG.info("%d move(s) run slower than asked, for joint states up to %.0f ms apart; the slowest: %s at %.3f rad/s",
+                 len(slowed), STATE_PERIOD * 1e3, *min(((s.name, max(s.dense.velocities)) for s in slowed), key=lambda v: v[1]))
+    LOG.info("Chassis pose error the plan accepts (the arm moves at a stop were checked only inside it):")
+    for line in stops(plan, steps, every):
+        LOG.info("  %s", line)
+    tight = plan.doc["sync"].get("moves_too_tight_for_the_steady_error") or []
+    LOG.info("Moves that leave a steady joint error of 3 mrad on every joint (or 5 on one) too little room: %s",
+             "; ".join(f"{t.get('move')} ({t.get('limited_by')})" for t in tight) if tight else "none")
+    carried = [s for s in steps if s.seg.carries and s.seg.at_bound is not None]
+    if carried:
+        LOG.info("Scoop loaded or in the product: the most the joints inside the abort limit can change (the runner "
+                 "does NOT abort for these):")
+        for s in carried:
+            LOG.info("  %-18s scoop pitch up to %4.1f deg off, lip height up to %3.0f mm off", s.name,
+                     ABORT_SHARE * s.seg.at_bound[0], ABORT_SHARE * s.seg.at_bound[1] * 1e3)
+    if any(s.seg.dig for s in steps):
+        LOG.info("The plan's bin and dig:")
+        for line in bin_facts(plan):
+            LOG.info("  %s", line)
+    LOG.info("WARNINGS:")
+    for wtext in WARNINGS:
+        LOG.info("  - %s", wtext)
+
+
+def bounds_table(plan: ScoopPlan) -> list[str]:
+    """Per planned move: the chassis pose error its bound was computed for, what the bound allows, what a steady
+    error of 3 mrad on every joint / 5 mrad on one uses of it, and the least true distance the planner measured
+    with the joints on the bound."""
+    out = ["move | accepted chassis pose error | bound: mrad on every joint / on the most critical one | steady 3 mrad "
+           "all / 5 mrad one use | least true distance on the bound (its floor), pair, chassis"]
+    for seg, sg in zip(plan.segs, plan.doc["segments"]):
+        sync = sg["sync"]
+        pe, least, st = sync.get("pose_error") or {}, sync.get("least_true_distance"), sync.get("steady_error_share") or {}
+        every = min(1.0 / max(sum(w) for w in seg.rows), JOINT_CAP)
+        one = min(1.0 / max(max(w) for w in seg.rows), JOINT_CAP)
+        dist = (f"{least['distance_m'] * 1e3:.1f} mm ({least['floor_m'] * 1e3:.0f}), {least['pair']}, {least['chassis']}"
+                if least else "nothing near")
+        out.append(f"{sg['frm']} -> {sg['to']} | {pe.get('m', 0) * 100:g} cm, {pe.get('deg', 0):g} deg | "
+                   f"{every * 1e3:.1f} / {one * 1e3:.1f} | {st.get('all_joints', 0):.2f} / {st.get('one_joint', 0):.2f} | {dist}")
+    return out
+
+
+def _reason(exc: BaseException) -> tuple[str, int]:
+    if isinstance(exc, KeyboardInterrupt):
+        return "stopped by the operator (Ctrl-C)", 130
+    if isinstance(exc, Abort):
+        return str(exc), 2
+    if isinstance(exc, EOFError):
+        return "the input ended at a prompt (no terminal, or Ctrl-D): the runner needs an operator at each prompt", 2
+    return f"unexpected error, {type(exc).__name__}: {exc}", 3
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--plan", type=Path, required=True, help="a plan of plan_scoop.py")
+    ap.add_argument("--scoops", choices=list(SCOOPS), help="the scoops on the robot: A, B, or AB (A right, B left)")
+    ap.add_argument("--execute", action="store_true", help="move the real robot")
+    ap.add_argument("--speed", type=float, default=DEFAULT_SPEED, help="peak joint speed, rad/s (refused above 0.5)")
+    ap.add_argument("--replay-report", type=Path, help="replay.py's report of this plan (required with --execute)")
+    ap.add_argument("--from", dest="start", metavar="PHASE", help="start at the first move of this phase")
+    ap.add_argument("--until", metavar="PHASE", help="stop BEFORE the first move of this phase")
+    ap.add_argument("--sequential", action="store_true", help="arms first, then chassis, on legs planned with both")
+    ap.add_argument("--pose-call", metavar="Class.method",
+                    help="GDK getter of the chassis pose (x, y, yaw), read after every chassis leg")
+    ap.add_argument("--bounds", action="store_true", help="dry run: also print the in-step bound of every move")
+    ap.add_argument("--no-step", action="store_true", help="do not pause before each move")
+    ap.add_argument("--i-have-run-this-before", action="store_true", help="required with --no-step")
+    ap.add_argument("--confirm-arm", choices=["crs", "crsB"])
+    ap.add_argument("--control-mode", type=int,
+                    help="motion control mode (get_motion_control_status().mode) the robot must already be in")
+    ap.add_argument("--accept-assumed-layout", action="store_true")
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+    try:
+        plan = load_scoop_plan(args.plan)
+        check_scoops(plan, args.scoops, needed=args.execute)
+        vmax = check_speed(args.speed)
+        if args.replay_report is not None:
+            check_replay_report(args.replay_report, plan)
+        elif args.execute:
+            raise Abort("--execute needs --replay-report: the report of this plan's physics replay (replay.py), "
+                        "made at 0.5 rad/s or less without the velocity feed-forward")
+        every = plan_steps(plan, vmax, args.sequential)
+        steps, total = window(every, args.start, args.until), len(every)
+        if args.no_step and not args.i_have_run_this_before:
+            raise Abort("--no-step needs --i-have-run-this-before (run step-by-step first)")
+        if args.execute and not steps:
+            raise Abort("no step between --from and --until")
+    except Abort as exc:
+        LOG.error("ABORT: %s", exc)
+        return 2
+    except Exception as exc:               # a plan or report that cannot be read as one
+        LOG.error("ABORT: the plan or the replay report could not be read (%s: %s); nothing was sent",
+                  type(exc).__name__, exc)
+        return 2
+    if not args.execute:
+        dry_run(plan, steps, vmax, every)
+        if args.bounds:
+            for line in bounds_table(plan):
+                LOG.info(line)
+        return 0
+
+    g2, at = None, "before the first move"
+    try:
+        import agibot_gdk  # only available on the robot / GDK dev PC
+
+        g2 = ScoopG2(agibot_gdk)
+        g2.require_control_mode(args.control_mode)
+        g2.check_ok()
+        rp.verify_arm(g2, plan, args.confirm_arm)
+        verify_no_gripper(g2, plan)
+        if not plan.layout_measured and not args.accept_assumed_layout:
+            raise Abort("plan was made with an ASSUMED layout (bin, destination, start pose); measure, re-plan, "
+                        "or pass --accept-assumed-layout")
+        first = steps[0]
+        e = [x - y for x, y in zip(g2.read(), first.seg.qa)]
+        if measure(first.seg.rows, e) > 1.0:
+            raise Abort(f"the robot is not on the posture where {first.phase} starts, within the plan's bound for "
+                        f"that move ({worst_joints(first.seg.rows, e)}). There is no checked way there from another "
+                        "posture")
+        pose = PoseSource(agibot_gdk, args.pose_call) if args.pose_call else None
+        chassis = any(s.legs for s in steps)
+        LOG.info("plan sha256 %s", plan.sha)
+        for line in stops(plan, steps, every):
+            LOG.info("chassis pose error the plan accepts, %s", line)
+        if pose is not None and chassis:
+            acc = start_error(plan, every, first)
+            off = start_offset(input(
+                f"{pose.call} is compared with the plan from here on, so the runner must know where the chassis "
+                f"stands now. Measure it against its floor mark for the start of {first.phase} and type the "
+                f"{START_OFFSET}: cm ahead, cm to the left, deg to the left (for example 0.5 -1 0.3; within "
+                f"{acc[0] * 100:g} cm and {acc[1]:g} deg): "), acc)
+            pose.set_anchor(first.seg.base_a, off)
+            LOG.info("chassis pose source: %s (now %s), taken as %.1f cm ahead, %.1f cm left and %.1f deg left of "
+                     "where %s starts; every later stop is compared with the plan's own place", pose.call,
+                     tuple(round(v, 3) for v in pose.anchor[0]), off[0] * 100, off[1] * 100, math.degrees(off[2]),
+                     first.phase)
+        elif chassis:
+            LOG.info("chassis pose source: NONE. After every chassis leg the run stops for the operator to check "
+                     "the stop against a floor mark (%s).", POSE_PHRASE)
+        if any(s.seg.dig for s in steps):
+            LOG.info("This run goes into the bin. The plan assumes:")
+            for line in bin_facts(plan):
+                LOG.info("  %s", line)
+            _require(input(f"Compare each line with the real bin (tape measure). Type {BIN_PHRASE}: "), BIN_PHRASE)
+        _require(input(f"A move cannot be cancelled from software once sent. Keep a hand on the hardware "
+                          f"E-STOP and type {rp.ESTOP_PHRASE}: "), rp.ESTOP_PHRASE)
+        if chassis:
+            here = start_error(plan, every, first)
+            _require(input(f"Chassis legs follow. Confirm the robot was relocalized on the G02 Pad and stands "
+                              f"where {first.phase} starts in the plan, within {here[0] * 100:g} cm and {here[1]:g} deg; "
+                              "type RELOCALIZED: "), "RELOCALIZED")
+        at = f"while bringing the joints onto the first posture, before move {first.number} of {total} ({first.name})"
+        g2.settle(first)
+        plunged, worst = False, 0.0
+        for s in steps:
+            at = f"before move {s.number} of {total} ({s.name}) was sent"
+            LOG.info(describe(s, total))
+            if s.phase == "PLUNGE" and not plunged:
+                _require(input(f"  The next move is the FIRST PLUNGE into the product. Type {DIG_PHRASE}: "),
+                            DIG_PHRASE)
+                plunged = True
+            elif not args.no_step:
+                input("  Enter = send this step (E-STOP to stop it), Ctrl-C = abort before sending ")
+            g2.check_ok()
+            at = f"in move {s.number} of {total} ({s.name})"
+            if s.kind == "arm":
+                dev = g2.move_in_step(s)
+            elif s.kind == "combo":
+                dev = g2.combo(s)
+            else:
+                g2.drive(s)
+                dev = None
+            if dev is not None:
+                worst = max(worst, dev)
+                LOG.info("  largest deviation from the line: %.0f %% of the plan's bound (abort at %.0f %%)",
+                         100 * dev, 100 * ABORT_SHARE)
+            if s.legs:
+                at = f"after move {s.number} of {total} ({s.name}), at the check of the chassis stop"
+                check_pose(s, pose)
+        LOG.info("done; the largest deviation of the run was %.0f %% of the plan's bound", 100 * worst)
+        return 0
+    except BaseException as exc:
+        if isinstance(exc, (SystemExit, GeneratorExit)):
+            raise
+        reason, code = _reason(exc)
+        try:
+            done = g2.stop() if g2 is not None else "The robot was not connected; nothing was sent."
+        except BaseException as exc2:
+            done = f"Stopping the robot FAILED ({type(exc2).__name__}: {exc2}): use the hardware E-STOP."
+        LOG.error("ABORT %s: %s. %s %s", at, reason, done, NEXT)
+        LOG.debug("traceback", exc_info=exc)
+        return code
+    finally:
+        if g2 is not None:
+            g2.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
