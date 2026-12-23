@@ -659,19 +659,20 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         P.add(w["name"], notes.get(stage, ""), "arm", w["q"], w["ctx"], w["targets"], w["loaded"], pitch_free=free_pitch)
 
     # 4. scoops back to the carry posture, back off, turn, slide to the hopper's front
-    to_carry = P.to_carry(clear["q"], station, clear["ctx"])
+    over = replace(clear["ctx"], dig=False)          # above the rim again: the digging exemption has ended
+    to_carry = P.to_carry(clear["q"], station, over)
     near_back = {**station, "base_x": station["base_x"] - BACKOFF}
-    if FAST and P.combo("BACK_OFF", "back away from the bin", near_back, clear["ctx"], carry_arms, "CARRY_LOADED", loaded=True):
+    if FAST and P.combo("BACK_OFF", "back away from the bin", near_back, over, carry_arms, "CARRY_LOADED", loaded=True):
         back = near_back
-    elif FAST and P.combo("BACK_OFF", "back away from the bin", far, clear["ctx"], carry_arms, "CARRY_LOADED", loaded=True):
+    elif FAST and P.combo("BACK_OFF", "back away from the bin", far, over, carry_arms, "CARRY_LOADED", loaded=True):
         back = far
-    elif P.chain_ok(P.q(), to_carry, station, clear["ctx"], True):
-        P.path("CARRY_LOADED", "scoops back to the carry posture, over the bin", to_carry, station, clear["ctx"], True)
+    elif P.chain_ok(P.q(), to_carry, station, over, True):
+        P.path("CARRY_LOADED", "scoops back to the carry posture, over the bin", to_carry, station, over, True)
         back = {**station, "base_x": station["base_x"] - BACKOFF}
         P.drive("BACK_OFF", "back away from the bin", back, free, loaded=True)
     else:
         back = far
-        P.drive("BACK_OFF", "back away from the bin, scoops still", back, clear["ctx"], loaded=True)
+        P.drive("BACK_OFF", "back away from the bin, scoops still", back, over, loaded=True)
         P.path("CARRY_LOADED", "scoops back to the carry posture", to_carry, back, free, True)
     # the destination: the hopper (front dock, near half, nothing past the bail plane) or an open carton
     box = wc["dest_kind"] == "box"
@@ -786,6 +787,9 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         P.path("CARRY_EMPTY", "lower the empty scoops to the carry posture", P.to_carry(P.q(), standoff_back, free),
                standoff_back, free, False)
         P.drive("RETURN", "slide back to the start", start)
+    # the cycle repeats from the first CARRY, which faces the bin: the turn back to it belongs to the cycle
+    P.drive("FACE_BIN", "turn in place to face the bin again: the pose of the first CARRY",
+            base_q((START[0], START[1], 0.0)))
 
     # ---- prune the dump chain, then every segment ------------------------------------------------------------------
     wps = _prune_named(P, ("ABOVE", "CARRY_LOADED", "OVER_HOPPER", "CARRY_EMPTY")
@@ -806,7 +810,8 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
             mc = P.move_ctx(a, b)
             pc = P.leg(a["joints"], b["joints"], "arm", mc, f"{a['name']} -> {b['name']}")
             if at_station(a["joints"]):
-                pc["pose_budget"] = pose_budget(rig, a["joints"], b["joints"], mc)     # reported, not gating
+                pbs = [pose_budget(r, a["joints"], b["joints"], mc) for r in (rig, other) if r is not None]   # both jib corners
+                pc["pose_budget"] = min(pbs, key=lambda p: p["min_env_clearance_m"] - p["env_required_m"])    # reported, not gating
         all_ok &= pc["ok"]
         segments.append(dict(frm=a["name"], to=b["name"], kind=b["kind"], **pc))
         if not pc["ok"]:
@@ -890,6 +895,8 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         chassis_pose_budget=dict(m=POSE_BUDGET_M, deg=POSE_BUDGET_DEG,
                                  note="station arm moves are measured again with the chassis this far off (reported, "
                                       "not gating, as in plan_bimanual.py); the runner must verify the stop pose"),
+        **({"timing": dict(smooth=True, note="runs of waypoints with one combo_group are driven as one move with "
+                                            "rounded corners and bounded joint acceleration (replay.py)")} if FAST else {}),
         all_ok=bool(all_ok), waypoints=wps, segments=segments)
     OUT.mkdir(exist_ok=True)
     out.write_text(json.dumps(doc, indent=2))
