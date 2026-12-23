@@ -288,7 +288,7 @@ def test_find_chain_reaches_a_cell_only_a_later_seed_gives_and_counts_its_tries(
     assert full["state"] == "reached" and 1 <= full["tries"] <= sm.QUICK_TRIES and full["lip_h"] == pytest.approx(0.54, abs=1e-3)
     assert first["state"] in ("reached", "not_found") and first["tries"] == 1
     assert cut_rig.solve_spare == (0.0, 0.0)
-    far = sm.find_chain(cut_rig, 0.60, 0.95, 0.0, max_tries=6)                # beyond any reach
+    far = sm.find_chain(cut_rig, 0.60, 0.90, 0.0, max_tries=6)                # allowed by the wall margin, beyond reach
     assert far["state"] == "not_found" and far["tries"] == 6 and far["limit"]
     out = sm.find_chain(cut_rig, 0.60, 0.55, 0.60)                              # beside the bin: the skill's own refusal
     assert out["state"] == "not_tried" and out["tries"] == 0
