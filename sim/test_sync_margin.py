@@ -60,24 +60,68 @@ def test_gradients_match_the_collision_model(rig, reset) -> None:
         assert dist - min(after) == pytest.approx(e * float(np.sum(np.abs(g))), rel=0.2, abs=2e-4), what
 
 
-def _true_least(rig, q: dict, rows: np.ndarray, pose_error, n: int = 300, seed: int = 1) -> dict:
-    """Least true distance per group over random joint deviations ON the bound, the chassis at random corners of
-    the accepted pose error (own sampling, not the directions sync_margin tries)."""
+GROUPS = ("env", "self", "scoops")
+
+
+def _spare(rig, q: dict, off, e=None) -> dict:
+    """group -> true distance less its floor, the chassis `off` its mark and the joints e off q."""
+    base = sm.shifted(q, off) if off is not None else q
+    rig.set(base if e is None else {**base, **{n: base[n] + float(e[k]) for k, n in enumerate(sm.JOINTS)}})
+    return {g: dist - (sm.FLOOR_POSE if (off is not None and g == "env") else sm.KEEP * req)
+            for g, (dist, req, _) in rig._margins(Ctx(), sm.CUTOFF).items() if g in GROUPS}
+
+
+def _true_least(rig, q: dict, rows: np.ndarray, pose_error, seed: int = 1) -> dict:
+    """Least true distance less its floor, per group, with the joints ON the bound (measure = 1). Nothing here is
+    taken from the planner's own test: the chassis stands on its mark and at 16 directions x 3 headings on the
+    edge of the accepted pose error (the planner's rows use 8 others); the joint deviations are, for the nearest
+    pair of each group, the one inside the rows that takes the most from it by this test's own gradient
+    (finite differences of the group's distance) and linear programme, the steepest joints one by one and two at
+    a time, and random ones."""
+    from scipy.optimize import linprog
     rng = np.random.default_rng(seed)
-    offs = [None] + sm.pose_offsets(pose_error)
-    least: dict = {}
-    for _ in range(n):
-        e = rng.normal(size=len(sm.JOINTS)) * (rng.random(len(sm.JOINTS)) < 0.5)
-        if not np.any(e):
-            continue
-        e = e / sm.measure(rows, e)
-        off = offs[int(rng.integers(len(offs)))]
-        base = sm.shifted(q, off) if off is not None else q
-        rig.set({**base, **{n_: base[n_] + float(e[k]) for k, n_ in enumerate(sm.JOINTS)}})
-        for g, (dist, req, _) in rig._margins(Ctx(), sm.CUTOFF).items():
-            floor = sm.FLOOR_POSE if (off is not None and g == "env") else sm.KEEP * req
-            if g in ("env", "self", "scoops"):
-                least[g] = min(least.get(g, 9.0), dist - floor)
+    nj = len(sm.JOINTS)
+    r, yaw = pose_error[0], np.radians(pose_error[1])
+    edge = [(r * np.cos(a), r * np.sin(a), y) for a in (np.arange(16) + 0.5) * np.pi / 8 for y in (-yaw, 0.0, yaw)]
+    nearest = sorted(edge, key=lambda off: _spare(rig, q, off)["env"])[:5]       # where the workcell is nearest
+    least = {g: 9.0 for g in GROUPS}
+    for off in [None, *nearest]:
+        here = _spare(rig, q, off)
+        grad = {g: np.zeros(nj) for g in GROUPS}
+        for k in range(nj):
+            step = np.zeros(nj)
+            step[k] = 1e-3
+            hi, lo = _spare(rig, q, off, step), _spare(rig, q, off, -step)
+            for g in GROUPS:
+                grad[g][k] = (hi[g] - lo[g]) / 2e-3
+        trials = []
+        for g in GROUPS:
+            h = np.abs(grad[g])
+            if here[g] > sm.CUTOFF - 0.05 or not np.any(h > 1e-6):
+                continue
+            res = linprog(-h, A_ub=rows, b_ub=np.ones(len(rows)), bounds=[(0.0, sm.JOINT_CAP)] * nj, method="highs")
+            assert res.success
+            trials.append(-np.sign(grad[g]) * res.x)
+            steep = np.argsort(-h)[:4]
+            for i in steep:
+                one = np.zeros(nj)
+                one[i] = -np.sign(grad[g][i])
+                trials.append(one)
+                for j in steep:
+                    if j > i:
+                        two = one.copy()
+                        two[j] = -np.sign(grad[g][j])
+                        trials.append(two)
+        for _ in range(12):
+            trials.append(rng.normal(size=nj) * (rng.random(nj) < 0.5))
+            trials.append(rng.choice([-1.0, 1.0], nj))
+        for e in trials:
+            if not np.any(e):
+                continue
+            e = e / sm.measure(rows, e)
+            assert sm.measure(rows, e) == pytest.approx(1.0)
+            for g, spare in _spare(rig, q, off, e).items():
+                least[g] = min(least[g], spare)
     return least
 
 
@@ -91,9 +135,12 @@ def test_bound_of_a_move_and_the_true_distances_on_it(rig, reset) -> None:
     assert rows.shape[1] == len(sm.JOINTS) and 1 <= len(rows) <= sm.MAX_ROWS and np.all(rows >= 0)
     assert np.max(rows.sum(axis=1)) >= 1.0 / sm.ALL_CAP - 1e-9                 # never looser than the cap for all joints
     # true distances with the joints anywhere on the bound and the chassis anywhere on the edge of the pose error
-    for q in (reset, end, {k: (reset[k] + end[k]) / 2 for k in reset}):
-        for group, spare in _true_least(rig, q, rows, pe).items():
-            assert spare >= -0.002, (group, spare)
+    # true distances with the joints ON the bound, at the ends of the move and between the planner's samples, with
+    # the chassis on its mark and on the edge of the pose error: no floor is undercut, by any amount
+    for t in (0.0, 0.31, 0.5, 0.77, 1.0):
+        q = {k: reset[k] + t * (end[k] - reset[k]) for k in reset}
+        for group, spare in _true_least(rig, q, rows, pe, seed=int(t * 100)).items():
+            assert spare >= 0.0, (t, group, spare)
     again = sm.bound(rig, reset, end, Ctx(), pose_error=pe)                    # the same every time
     assert np.array_equal(again["rows"], rows) and again["limited_by"] == b["limited_by"]
 

@@ -145,7 +145,7 @@ class SimRobot:
         self.fault, self.faulted = fault, False
         self.drift = drift or {}                 # joint -> rad/s it creeps at while a chassis leg runs
         self.end_models, self.arm_type = end_models, arm_type
-        self.t, self.log, self.trace = 0.0, [], []
+        self.t, self.log, self.trace, self.sent_at = 0.0, [], [], []
         self.gripper_calls, self.peak_speed, self.driving = 0, 0.0, False
         self.pose, self.pose_error = list(MAP_START), pose_error
 
@@ -168,6 +168,10 @@ class SimRobot:
         states = [{"name": n, "motor_position": v} for n, v in zip(rp.COMMANDED, self.measured())]
         f = self.fault
         if f and (self.faulted or f["when"](self)):
+            if f["kind"] == "frozen":            # finite, but the same values from now on
+                self.frozen = states if not self.faulted else self.frozen
+                self.faulted = True
+                return {"states": self.frozen}
             self.faulted = True
             if f["kind"] == "raise":
                 raise RuntimeError("DDS read timed out")
@@ -195,6 +199,7 @@ class SimRobot:
                 self.target[n] += off
                 self.vel[n] = max(self.vel[n], 0.05)
         self.log.append(req.detail)
+        self.sent_at.append((self.t, req.detail))
         if self.blocking:      # as documented for GDK: returns when the joints are there
             for _ in range(5000):
                 if all(abs(self.target[n] - self.q[n]) < 1e-9 for n in rp.COMMANDED):
@@ -245,8 +250,8 @@ class PosePnc(FakePnc):
 class Operator:
     """Answers the runner's prompts by what they ask; `replies` overrides one kind of prompt."""
     KINDS = ((rs.BIN_PHRASE, "bin"), (rp.ESTOP_PHRASE, "estop"), ("RELOCALIZED", "reloc"), ("FIRST PLUNGE", "dig"),
-             (rs.POSE_PHRASE, "pose"), (rs.RECHECK, "recheck"))
-    RIGHT = dict(bin=rs.BIN_PHRASE, estop=rp.ESTOP_PHRASE, reloc="RELOCALIZED", dig=rs.DIG_PHRASE,
+             (rs.POSE_PHRASE, "pose"), (rs.RECHECK, "recheck"), (rs.START_OFFSET, "offset"))
+    RIGHT = dict(offset="0 0 0", bin=rs.BIN_PHRASE, estop=rp.ESTOP_PHRASE, reloc="RELOCALIZED", dig=rs.DIG_PHRASE,
                  pose=rs.POSE_PHRASE, recheck=rs.RECHECK, enter="")
 
     def __init__(self, **replies) -> None:
@@ -475,6 +480,9 @@ def test_plan_without_in_step_bounds_is_refused(tmp_path: Path) -> None:
 @pytest.mark.parametrize("rows, why", [
     ([[0.0] * NJ], "above the cap"),                                   # no bound at all
     ([[0.5] * NJ], "above the cap"),                                   # every joint 0.1 rad off
+    ([[34.0] + [0.0] * (NJ - 1)], "no row that weighs every joint"),   # one heavy joint, the others free together
+    ([[34.0] + [0.0] * (NJ - 1), [0.0] + [1.0 / (NJ * rs.ALL_CAP)] * (NJ - 1)], "no row that weighs every joint"),
+    ([LOOSE[0][:-1] + [0.0]], "no row that weighs every joint"),       # the last joint left out
     ([[math.inf] + [2.0] * (NJ - 1)], "not a finite number"),
     ([[math.nan] + [2.0] * (NJ - 1)], "not a finite number"),
     ([[-5.0] + [2.0] * (NJ - 1)], "not a finite number of 0 or more"),
@@ -502,6 +510,13 @@ def test_bounds_that_are_not_usable_are_refused(tmp_path: Path, monkeypatch: pyt
     _set_rows(2, [_row(R1=3.0)]),                                                  # another bound inside the caps
     lambda d: d["segments"][3]["sync"].update(stop_pose_error=dict(m=0.03, deg=1.5)),
     lambda d: d["sync"].update(start_pose_error=dict(m=0.02, deg=2.0)),
+    lambda d: d.setdefault("layout", {}).update(measured=not d.get("layout", {}).get("measured")),                 # the assumed-layout gate
+    lambda d: d.setdefault("layout", {}).update(assumed=["nothing"]),
+    lambda d: d.setdefault("workcell", {}).update(bin_height_in=31.0),             # what the operator checks the bin by
+    lambda d: d.setdefault("workcell", {}).update(text="a lower bin"),
+    lambda d: d.setdefault("dig", {}).update(product_below_rim_m=0.3),
+    lambda d: d.setdefault("timing", {}).update(vmax=0.1),
+    lambda d: d.update(note="edited"),
     lambda d: d["waypoints"].append(dict(d["waypoints"][-1])) or d["segments"].append(dict(d["segments"][-1])),
     lambda d: d["sync"].pop("plan_sha256")])
 def test_a_plan_changed_after_planning_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -585,8 +600,9 @@ def test_a_joint_that_stops_ends_the_run_inside_the_bound(tmp_path: Path, monkey
     robot = SimRobot(factor={joint: 0.0})
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot) == 2
-    assert ("no progress" in caplog.text or "left the in-step line" in caplog.text) and robot.log[-1] == "g2_scoop:HOLD"
-    assert joint in caplog.text                                         # the message names the joint
+    # the only joint of this move that travels stands still: no reading changes, which ends the run first
+    assert ("no progress" in caplog.text or "left the in-step line" in caplog.text or "no joint moves" in caplog.text)
+    assert robot.log[-1] == "g2_scoop:HOLD"
     assert len(robot.sent("REACH")) < 200 * 0.2                         # early in the move
     assert _worst(robot, plan) <= 1.0
 
@@ -629,7 +645,8 @@ def test_a_robot_that_does_not_move_times_out(tmp_path: Path, monkeypatch: pytes
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, _one_move(tmp_path), robot) == 2
     # waypoints are sent only while the joints are within SEND_SHARE of them: the stream stops after a few
-    assert "no progress" in caplog.text and 1 <= len(robot.sent("REACH")) <= rs.SEND_SHARE / rs.SPACING_SHARE + 1
+    assert "no joint moves" in caplog.text and 1 <= len(robot.sent("REACH")) <= rs.SEND_SHARE / rs.SPACING_SHARE + 1
+    assert robot.sent_at[-1][0] - robot.sent_at[0][0] <= rs.FROZEN + 0.2  # held 0.3 s after the first waypoint
     assert robot.log[-1] == "g2_scoop:HOLD"
 
 
@@ -1144,3 +1161,84 @@ def test_dry_run_can_print_the_bound_of_every_move(tmp_path: Path, caplog: pytes
         assert rs.main(["--plan", str(_doc(tmp_path, edit=edit)), "--bounds"]) == 0
     assert "UNFOLD~1 -> CARRY | 3 cm, 2 deg | 7.6 / 10.0 | 0.40 / 0.50 | 12.3 mm (10), a x b, 1.5 cm and +1 deg off" in caplog.text
     assert "RESET -> TURN_TO_BIN | 3 cm, 2 deg | 30.0 / 50.0 |" in caplog.text and "nothing near" in caplog.text
+
+
+# ---- round 2 of the verification: frozen readings, the start offset of a pose source ---------------------------------
+@pytest.mark.parametrize("at", ["REACH[5/", "REACH[20/", "REACH[60/"])
+def test_readings_that_stop_changing_in_a_move_abort_within_the_frozen_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                            caplog: pytest.LogCaptureFixture, at: str) -> None:
+    """Finite but frozen joint states: the arm moves on and nobody sees where."""
+    robot = SimRobot(fault=dict(kind="frozen", when=_first(at)))
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, _one_move(tmp_path), robot) == 2
+    assert caplog.text.count("ABORT") == 1 and "have not changed at all" in caplog.text
+    froze = next(i for i, e in enumerate(robot.log) if at in e)
+    t_froze = next(t for t, e in robot.sent_at if at in e)
+    assert robot.log[-1] == "g2_scoop:HOLD"
+    assert rs.FROZEN <= robot.sent_at[-1][0] - t_froze <= rs.FROZEN + 0.1          # the hold, s after the freeze
+    assert len(robot.log) - froze < 40
+
+
+@pytest.mark.parametrize("speed", ["0.15", "0.05", "0.03", "0.012"])
+@pytest.mark.parametrize("steady", [0.0, 0.002])
+def test_a_healthy_slow_run_never_counts_as_frozen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, speed: str,
+                                                   steady: float) -> None:
+    robot = SimRobot(steady=steady)
+    assert _run(monkeypatch, _doc(tmp_path), robot, "--speed", speed) == 0
+
+
+def test_an_arm_that_reads_the_same_during_a_chassis_leg_is_not_taken_for_frozen(tmp_path: Path,
+                                                                               monkeypatch: pytest.MonkeyPatch,
+                                                                               caplog: pytest.LogCaptureFixture) -> None:
+    """A still arm may read the same, so a reading that freezes during a leg is NOT caught there (stated in the
+    docs): the leg is finished, and the next arm move stops by it."""
+    robot = SimRobot(fault=dict(kind="frozen", when=_first("drive:+0.000")))
+    with caplog.at_level("INFO", logger="g2_scoop"):
+        assert _run(monkeypatch, _doc(tmp_path), robot) == 2
+    assert "cancel" not in robot.log[:-1] and robot.sent("UNFOLD~1") and not robot.sent("CARRY")
+    assert "have not changed at all" in caplog.text and "(UNFOLD~1)" in caplog.text
+
+
+def _bin_stop_tight(doc: dict) -> None:
+    for i in (3, 4, 5, 6):                                              # DRIVE_TO_BIN and the moves at the bin
+        doc["segments"][i]["sync"].update(stop_pose_error=dict(m=0.015, deg=1.0))
+
+
+def test_the_start_offset_counts_at_every_later_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                     caplog: pytest.LogCaptureFixture) -> None:
+    """With --pose-call the operator states where the chassis stands at the start. A start 2.5 cm off its mark is
+    accepted there (3 cm), but the bin stop accepts 1.5 cm: perfect legs from that start end outside it."""
+    plan = _doc(tmp_path, edit=_bin_stop_tight)
+    robot = SimRobot()
+    with caplog.at_level("INFO", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--pose-call", "Slam.get_pose",
+                    operator=Operator(offset="2.5 0 0", recheck="stop")) == 2
+    assert robot.operator.asked.count("offset") == 1 and "2.5 cm ahead" in caplog.text
+    assert "chassis 2.5 cm and 0.0 deg off the plan" in caplog.text and "OUTSIDE the accepted 1.5 cm and 1 deg" in caplog.text
+    assert not robot.sent("HOVER")
+    for offset in ("0 0 0", "1, -0.5, 0.4"):                             # inside every stop's error: the run goes through
+        robot = SimRobot()
+        assert _run(monkeypatch, plan, robot, "--pose-call", "Slam.get_pose", operator=Operator(offset=offset)) == 0
+    caplog.clear()
+    robot = SimRobot()                                                   # a heading offset turns into distance down the leg
+    with caplog.at_level("INFO", logger="g2_scoop"):
+        assert _run(monkeypatch, _doc(tmp_path), robot, "--pose-call", "Slam.get_pose",
+                    operator=Operator(offset="0 0 1.5")) in (0, 2)
+    assert "1.5 deg off the plan" in caplog.text
+
+
+@pytest.mark.parametrize("answer, why", [("", "three numbers"), ("on the mark", "three numbers"), ("1 2", "three numbers"),
+                                         ("nan 0 0", "finite"), ("3.5 0 0", "outside"), ("2 2.5 0", "outside"),
+                                         ("0 0 -2.5", "outside")])
+def test_a_start_offset_that_is_missing_or_outside_the_accepted_error_aborts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                            caplog: pytest.LogCaptureFixture,
+                                                                            answer: str, why: str) -> None:
+    robot = SimRobot()
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, _doc(tmp_path), robot, "--pose-call", "Slam.get_pose", operator=Operator(offset=answer)) == 2
+    assert why in caplog.text and robot.log == []
+
+
+def test_without_a_pose_source_no_start_offset_is_asked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    robot = SimRobot()
+    assert _run(monkeypatch, _doc(tmp_path), robot) == 0 and "offset" not in robot.operator.asked

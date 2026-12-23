@@ -99,12 +99,14 @@ REST_SHARE = 0.05          # of the bound: the most the joints may move during D
 STILL_SPEED = 0.01         # rad/s sent for such a joint (as run_poc_gdk.py); moving joints get exact proportion
 HOLD_SPEED = 0.05          # rad/s in the hold request of an abort
 SETTLE_TIMEOUT = 5.0       # s
+FROZEN = 0.3               # s: joint readings that do not change at all for this long, in a move under way, abort
 DWELL = 0.1                # s the joints are watched on the end posture of a move before it counts as done
 POSE_ERROR_M = 0.03        # the largest chassis pose error a plan may accept at a stop (plan_scoop.py's budget)
 POSE_ERROR_DEG = 2.0
 REPLAY_TRACKING = 0.05     # rad, replay.py's own limits for REPLAY_OK
 REPLAY_SLACK = 0.005       # m
 BIN_PHRASE, DIG_PHRASE, POSE_PHRASE, RECHECK = "BIN-CHECKED", "DIG", "POSE-OK", "RECHECK"
+START_OFFSET = "START OFFSET"
 NEXT = ("Next: keep clear until the robot stands still (hardware E-STOP if it does not). The runner has no way "
         "back from here: check the robot and the workcell by eye, move it by hand or with the vendor tools, and "
         "start again only from a posture and place where a phase of the plan starts (--from PHASE).")
@@ -213,9 +215,11 @@ def _rows(name: str, sync: dict) -> Rows:
             raise Abort(f"{name}: a row of the plan's in-step bound does not have one weight per joint")
         if not all(_finite(x) and x >= 0 for x in w):
             raise Abort(f"{name}: the plan's in-step bound has a weight that is not a finite number of 0 or more")
-    if max(sum(w) for w in rows) < 1.0 / ALL_CAP - 1e-6:
-        raise Abort(f"{name}: the plan's in-step bound would let every joint be more than {ALL_CAP} rad off the "
-                    "line, above the cap; no plan of plan_scoop.py says that")
+    least = 1.0 / (len(COMMANDED) * ALL_CAP) - 1e-6
+    if not any(all(x >= least for x in w) for w in rows):
+        raise Abort(f"{name}: the plan's in-step bound has no row that weighs every joint (each at least "
+                    f"{least:.3f} per rad): it would let joints be more than {ALL_CAP} rad off the line together, "
+                    "above the cap; no plan of plan_scoop.py says that")
     return tuple(tuple(float(x) for x in w) for w in rows)
 
 
@@ -518,7 +522,15 @@ class PoseSource:
         if not method or not hasattr(gdk, cls) or not hasattr(getattr(gdk, cls), method):
             raise Abort(f"--pose-call {call}: this GDK has no such Class.method")
         self.call, self.read_raw = call, getattr(getattr(gdk, cls)(), method)
-        self.anchor: tuple | None = None        # (measured pose, plan pose) at the start of the run
+        self.anchor: tuple | None = None        # (measured pose, where the chassis then is in the plan's frame)
+
+    def set_anchor(self, plan_pose: tuple[float, float, float], offset: tuple[float, float, float]) -> None:
+        """Take the present reading as the chassis standing `offset` (m ahead, m to the left, rad to the left)
+        off the plan's pose, so that later stops are compared with the plan and not with where the run began."""
+        px, py, pyaw = plan_pose
+        c, s = math.cos(pyaw), math.sin(pyaw)
+        self.anchor = (self.read(), (px + c * offset[0] - s * offset[1], py + s * offset[0] + c * offset[1],
+                                     pyaw + offset[2]))
 
     def read(self) -> tuple[float, float, float]:
         raw = self.read_raw()
@@ -541,6 +553,21 @@ class PoseSource:
 def _require(answer: str, phrase: str) -> None:
     if answer.strip() != phrase:
         raise Abort(f"the operator did not type {phrase}")
+
+
+def start_offset(answer: str, accepted: tuple[float, float]) -> tuple[float, float, float]:
+    """The operator's measured start offset "ahead_cm left_cm heading_deg" as (m, m, rad); refused unless it is
+    three finite numbers inside the pose error the plan accepts at the start."""
+    try:
+        x, y, deg = (float(v) for v in answer.replace(",", " ").split())
+    except ValueError:
+        raise Abort(f"the operator did not give the start offset as three numbers (got {answer.strip()!r})") from None
+    if not all(math.isfinite(v) for v in (x, y, deg)):
+        raise Abort("the start offset must be three finite numbers")
+    if math.hypot(x, y) / 100 > accepted[0] + 1e-9 or abs(deg) > accepted[1] + 1e-9:
+        raise Abort(f"the chassis is {math.hypot(x, y):.1f} cm and {abs(deg):.1f} deg off its start mark: outside "
+                    f"the {accepted[0] * 100:g} cm and {accepted[1]:g} deg the plan accepts there. Put it on the mark")
+    return x / 100, y / 100, math.radians(deg)
 
 
 def check_pose(step: Step, pose: PoseSource | None) -> None:
@@ -677,6 +704,7 @@ class ScoopG2(rp.G2):
             raise Abort(f"the joints use {dev:.2f} of this move's bound before it starts (limit {ABORT_SHARE}: "
                         f"{worst_joints(seg.rows, off(q, s))}); nothing of this move was sent")
         worst, k, t_start, sent_at, read_at, arrived = dev, 0, time.time(), time.time(), time.time(), None
+        changed_at, due = time.time(), time.time()       # last reading that differed; when the sent waypoints end
         while True:
             blocked = 0.0
             target = tuple(x + min(k + 1, d.n) / d.n * dx for x, dx in zip(a, delta))
@@ -687,6 +715,7 @@ class ScoopG2(rp.G2):
                 self.send(target, d.velocities, sub * 1.5 + 2.0, f"g2_scoop:{seg.name}[{k}/{d.n}]")
                 sent_at = time.time()
                 blocked = sent_at - t                     # a request that blocks is not a slow state read
+                due = sent_at + sub
             elif k == d.n and measure(end_rows, [x - y for x, y in zip(q, b)]) <= ARRIVE_SHARE:
                 # on the end posture: it counts when the joints have stayed there, at rest, for DWELL, so a joint
                 # that passes through it and runs on is not taken for arrived
@@ -699,10 +728,16 @@ class ScoopG2(rp.G2):
             tick()
             time.sleep(POLL)
             now = time.time()
-            q = self.read()
+            before, q = q, self.read()
             dev, s = line.dev(q)
             worst = max(worst, dev)
             where = f"at {s * 100:.0f} % of the move, waypoint {k} of {d.n} sent"
+            if q != before or blocked or k == 0 or (k == d.n and now > due):
+                changed_at = now                          # only a move under way must show new readings
+            elif now - changed_at >= FROZEN:
+                raise Abort(f"the joint readings have not changed at all for {now - changed_at:.2f} s {where}, "
+                            "while the arms are commanded to move: the joint states are frozen (or no joint "
+                            "moves); the posture is not known")
             if dev > ABORT_SHARE:
                 raise Abort(f"the joints left the in-step line {where}: they use {dev:.2f} of the plan's bound "
                             f"(abort at {ABORT_SHARE}): {worst_joints(seg.rows, off(q, s))}")
@@ -1023,9 +1058,17 @@ def main(argv: list[str] | None = None) -> int:
         for line in stops(plan, steps, every):
             LOG.info("chassis pose error the plan accepts, %s", line)
         if pose is not None and chassis:
-            pose.anchor = (pose.read(), first.seg.base_a)
-            LOG.info("chassis pose source: %s (now %s); taken as the place where %s starts", pose.call,
-                     tuple(round(v, 3) for v in pose.anchor[0]), first.phase)
+            acc = start_error(plan, every, first)
+            off = start_offset(input(
+                f"{pose.call} is compared with the plan from here on, so the runner must know where the chassis "
+                f"stands now. Measure it against its floor mark for the start of {first.phase} and type the "
+                f"{START_OFFSET}: cm ahead, cm to the left, deg to the left (for example 0.5 -1 0.3; within "
+                f"{acc[0] * 100:g} cm and {acc[1]:g} deg): "), acc)
+            pose.set_anchor(first.seg.base_a, off)
+            LOG.info("chassis pose source: %s (now %s), taken as %.1f cm ahead, %.1f cm left and %.1f deg left of "
+                     "where %s starts; every later stop is compared with the plan's own place", pose.call,
+                     tuple(round(v, 3) for v in pose.anchor[0]), off[0] * 100, off[1] * 100, math.degrees(off[2]),
+                     first.phase)
         elif chassis:
             LOG.info("chassis pose source: NONE. After every chassis leg the run stops for the operator to check "
                      "the stop against a floor mark (%s).", POSE_PHRASE)
