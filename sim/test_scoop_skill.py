@@ -27,7 +27,7 @@ import scoop_skill as ss  # noqa: E402
 from scoop_skill import DigParams  # noqa: E402
 
 LIMITS = {"parameters", "ik", "env", "self", "scoops", "food", "wrist", "coupled", "tilt", "shift", "pitch", "path",
-          "joint", "plane"}
+          "joint", "plane", "idle", "com", "floor"}
 
 
 @pytest.fixture(scope="module")
@@ -66,6 +66,17 @@ def test_bad_parameters_are_refused_before_any_solve(rig, inner, change, word):
     res = ss.dig(rig, p)
     assert not res.ok and res.refusal.limit == "parameters" and res.waypoints == []
     assert word in res.refusal.detail
+
+
+def test_written_params_carry_idle_only_when_it_is_not_the_default():
+    """A plan made with the default idle arm records what it did before `idle` existed (same plan hash)."""
+    p = DigParams(surface_h=0.4, entry_x=0.3)
+    before = {k: v for k, v in vars(p).items() if k != "idle"}
+    assert p.written() == before and list(p.written()) == list(before)          # same keys, same order
+    assert DigParams(surface_h=0.4, entry_x=0.3, arms="right").written() == {**before, "arms": "right"}
+    tucked = DigParams(surface_h=0.4, entry_x=0.3, arms="right", idle="tucked").written()
+    assert tucked["idle"] == "tucked" and DigParams(**tucked).idle == "tucked"
+    assert DigParams(**p.written()) == p                                        # a missing idle reads as "above"
 
 
 def test_a_dig_out_of_reach_names_its_limit(rig, inner):
