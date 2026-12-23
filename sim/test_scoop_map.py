@@ -76,7 +76,7 @@ def test_peel_schedule_lowers_the_sill_only_when_it_must():
 
 
 def test_combine_joins_levels_and_never_leaves_more():
-    bin_ = dict(bin_size_in=[42, 50], inner_height=1.0, inner_length=1.0, inner_width=1.0, arms="both")
+    bin_ = dict(bin_size_in=[42, 50], inner_height=1.0, inner_length=1.0, inner_width=1.0, arms="both", cutout_w_in=32, rules={})
     a = dict(bin_, name="a", levels=[dict(surface_h=0.6, cells=[_cell(0.2, 0.6, 0.0, 0.5)])])
     b = dict(bin_, name="b", arms="right", levels=[dict(surface_h=0.2, cells=[_cell(0.2, 0.6, 0.3, 0.1, half=0.09)])])
     for c in (a, b):
@@ -84,8 +84,51 @@ def test_combine_joins_levels_and_never_leaves_more():
     both = sm.combine([a, b], "ab")
     assert [lv["surface_h"] for lv in both["levels"]] == [0.6, 0.2] and both["arms"] == "both+right"
     assert both["share"]["30"] <= min(a["share"]["30"], b["share"]["30"]) and both["combined"] == ["a", "b"]
-    with pytest.raises(ValueError):
-        sm.combine([a, dict(b, inner_length=1.2)], "x")
+    assert both["share_if_edges_reached"]["30"] <= both["share"]["30"] + 1e-12
+    for other in (dict(b, inner_length=1.2), dict(b, cutout_w_in=20), dict(b, rules=dict(tilt_deg=20))):
+        with pytest.raises(ValueError):
+            sm.combine([a, other], "x")
+
+
+class _FakeRig:
+    bin_height_in = 30.0
+
+
+def test_zone_tries_every_cell_and_retries_the_edge(monkeypatch):
+    """With a stub in place of the chain search: no row stops at its first failure, a cell next to a reached one is
+    tried again with the larger budget, and the zone grows from what the retry finds."""
+    ss = pytest.importorskip("scoop_skill")
+    monkeypatch.setattr(ss, "seed_names", lambda rig: ["stored"])
+    calls = []
+
+    def finder(rig, h, u, y, arms, idle, seeds, n, pairs, spares, standoffs):
+        calls.append((u, y, n, len(spares)))
+        if abs(y) > 0.2:
+            return dict(state="not_tried", tries=0, limit=["parameters"])
+        hard = (u, y) in ((0.6, 0.0), (0.7, 0.0))                      # found only with the edge budget
+        if u <= 0.5 or (hard and n >= 100) or (u, y) == (0.7, 0.1):
+            return dict(state="reached", tries=1 if not hard else n, u0=u - 0.2, u1=u, lip_h=h - 0.06, q_push={"j": u})
+        return dict(state="not_found", tries=n, limit=["reach"])
+
+    cells = sm.zone(_FakeRig(), 0.5, [0.4, 0.5, 0.6, 0.7, 0.8], [0.0, 0.1, 0.3], finder=finder, log=lambda s: None,
+                    quick_tries=10, edge_tries=100)
+    by = {(c["end_u"], c["entry_y"]): c for c in cells}
+    assert len(cells) == 15 and {c["state"] for c in cells} == {"reached", "not_found", "not_tried"}
+    assert by[(0.7, 0.1)]["ok"]                                         # behind a failed cell of its row, still tried
+    assert by[(0.6, 0.0)]["ok"] and by[(0.6, 0.0)]["tries"] == 110      # found on the edge retry: quick + edge tries
+    assert by[(0.7, 0.0)]["ok"]                                         # became an edge only after (0.6, 0) was found
+    assert by[(0.8, 0.0)]["state"] == "not_found" and by[(0.8, 0.0)]["edge"] and by[(0.8, 0.0)]["tries"] == 110
+    assert by[(0.6, 0.1)]["edge"] and by[(0.4, 0.3)]["state"] == "not_tried" and not by[(0.4, 0.3)]["edge"]
+    assert any(n == 100 for *_, n, spares in calls)
+    one = sm.zone(_FakeRig(), 0.5, [0.4], [0.0, 0.1], arms="right", finder=finder, log=lambda s: None)
+    assert sorted(c["entry_y"] for c in one) == [-0.1, 0.0, 0.1]        # one arm: both sides
+    low = sm.zone(_FakeRig(), 0.3, [0.8, 0.9], [0.0], finder=finder, log=lambda s: None, quick_tries=10, edge_tries=100,
+                  reached_above=[(0.9, 0.0)])
+    assert [(c["end_u"], c["edge"], c["tries"]) for c in low] == [(0.8, False, 10), (0.9, True, 110)]   # reached one level up
+    lv = [dict(surface_h=0.5, cells=cells)]
+    more = sm.with_edges_reached(lv)
+    assert sum(c["ok"] for c in more[0]["cells"]) == sum(c["ok"] or c["edge"] for c in cells)
+    assert sm.remainder_3d(more, 1.0, 1.0, 1.0, 30.0)["share"] < sm.remainder_3d(lv, 1.0, 1.0, 1.0, 30.0)["share"]
 
 
 def test_limit_of_names_the_pair_or_the_cap():
@@ -202,11 +245,14 @@ def test_raised_bin_bottom_moves_the_heights_and_keeps_the_scoop_above_it(ss):
 
 def test_zone_and_peel_tables():
     zc = dict(name="z", bin_size_in=[42, 50], cutout_w_in=32, arms="both", share={"30": 0.21, "35": 0.23},
+              share_if_edges_reached={"30": 0.19, "35": 0.2}, quick_tries=40, edge_tries=120,
               rules=dict(com_forward=None, tilt_deg=10.0, shift=0.13),
-              levels=[dict(surface_h=0.6, cells=[dict(_cell(0.3, 0.5, 0.06, 0.54), end_u=0.5), dict(ok=False, end_u=0.6, entry_y=0.0)]),
-                      dict(surface_h=0.2, cells=[dict(ok=False, end_u=0.5, entry_y=0.0)])])
+              levels=[dict(surface_h=0.6, cells=[dict(_cell(0.3, 0.5, 0.06, 0.54), end_u=0.5, state="reached"),
+                                                  dict(ok=False, end_u=0.6, entry_y=0.0, state="not_found", edge=True)]),
+                      dict(surface_h=0.2, cells=[dict(ok=False, end_u=0.5, entry_y=0.0, state="not_tried")])])
     t = sm.zone_table([zc]).strip().split("\n")
-    assert len(t) == 3 and "21% / 23%" in t[2] and "600 -> 540" in t[2] and "200 -> none" in t[2] and "tilt 10 deg" in t[2]
+    assert len(t) == 3 and "21.0% / 23.0%" in t[2] and "19.0% / 20.0%" in t[2] and "40 / 160" in t[2]
+    assert "600 -> 540" in t[2] and "1 / 1 / 0 / 0" in t[2] and "200 -> none, 0 / 0 / 0 / 1" in t[2] and "tilt 10 deg" in t[2]
     assert "COM 0.12" in sm.zone_table([dict(zc, rules=dict(com_forward=0.12, tilt_deg=45.0, shift=1.0))])
     pc = dict(name="p", rows=[
         dict(surface_h=0.6, below_rim=0.6, sill_h=0.7, lip_h=0.54, cand=dict(entry_pitch_deg=-30, end_u=0.55), exit_pitch_deg=-20,
@@ -233,3 +279,33 @@ def test_one_arm_with_the_other_tucked_reaches_further_sideways(ss, cut_rig):
     assert cut_rig.bowl("r")[0][1] == pytest.approx(yc + 0.24, abs=cut_rig.rules.lip_tol)
     bad = ss.dig(cut_rig, ss.DigParams(surface_h=0.6, entry_x=0.386, idle="folded"))
     assert not bad.ok and bad.refusal.limit == "parameters" and "idle" in bad.refusal.detail
+
+
+def test_find_chain_reaches_a_cell_only_a_later_seed_gives_and_counts_its_tries(ss, cut_rig):
+    """The low, sideways kind of cell that one seed alone calls out of reach."""
+    first = sm.find_chain(cut_rig, 0.60, 0.55, 0.06, seeds=ss.seed_names(cut_rig)[:1], max_tries=1)
+    full = sm.find_chain(cut_rig, 0.60, 0.55, 0.06, max_tries=sm.QUICK_TRIES)
+    assert full["state"] == "reached" and 1 <= full["tries"] <= sm.QUICK_TRIES and full["lip_h"] == pytest.approx(0.54, abs=1e-3)
+    assert first["state"] in ("reached", "not_found") and first["tries"] == 1
+    assert cut_rig.solve_spare == (0.0, 0.0)
+    far = sm.find_chain(cut_rig, 0.60, 0.95, 0.0, max_tries=6)                # beyond any reach
+    assert far["state"] == "not_found" and far["tries"] == 6 and far["limit"]
+    out = sm.find_chain(cut_rig, 0.60, 0.55, 0.60)                              # beside the bin: the skill's own refusal
+    assert out["state"] == "not_tried" and out["tries"] == 0
+
+
+def test_idle_scoop_in_the_product_is_refused(ss, cut_rig):
+    """A posture whose left scoop hangs in the bin below the surface breaks the idle rule, and only with it on."""
+    wc = cut_rig.wc
+    q = {**ss.seed_q("dig48_p-30"), **{n: 0.0 for n in cut_rig.head}, "base_x": wc["bin_x_out"] - 0.445,
+         "base_y": 0.5 * sum(wc["bin_y"]), "base_yaw": 0.0}
+    cut_rig.set(q)
+    low = cut_rig.low_point(cut_rig.tool["l"], (*wc["bin_x"], *wc["bin_y"]))
+    assert np.isfinite(low)                                                     # the left scoop is over the bin
+    surface = low + 0.02                                                        # product 20 mm above its lowest point
+    on = cut_rig.report(q, None, ss.Ctx(dig=True, surface_z=surface, idle=("l",)))
+    off = cut_rig.report(q, None, ss.Ctx(dig=True, surface_z=surface))
+    assert on["idle_m"] == pytest.approx(-0.02, abs=1e-6) and "idle_m" not in off
+    cut_rig.set(q)
+    assert [k for k, (d, req, _) in cut_rig._margins(ss.Ctx(dig=True, surface_z=surface, idle=("l",)), 1.0).items()
+            if k == "idle" and d < req] == ["idle"]

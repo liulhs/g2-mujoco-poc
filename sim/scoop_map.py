@@ -96,43 +96,45 @@ def search(rig, arms: str = "both", cands: list[dict] | None = None, exit_pitche
                             entry_pitch_deg=c["entry_pitch_deg"], depth=c["depth"], push=c["push"],
                             exit_pitch_deg=exit_pitch, arms=arms)
 
-    t0 = time.time()
-    screen: dict[float, list] = {}
-    refusals: dict[float, list] = {}
-    misses = 0
-    for below in levels(inner, step):
-        ok, why = [], []
-        for c in cands:
-            r = ss.dig(rig, params(c, below, exits_for(c["entry_pitch_deg"], exit_pitches)[0]), push_only=True)
-            (ok if r.ok else why).append(c if r.ok else dict(cand=c, stage="screen", refusal=str(r.refusal)))
-        screen[below], refusals[below] = ok, why
-        log(f"  screen {below * 1e3:4.0f} mm below the rim: {len(ok)}/{len(cands)} candidates have a push posture")
-        misses = 0 if ok else misses + 1
-        if misses >= 3 and below > 0.3:
-            break
-    chains: dict[float, dict] = {}
-    for below in sorted(screen, reverse=True):
-        found = None
-        for c in screen[below]:
-            for xp in exits_for(c["entry_pitch_deg"], exit_pitches):
-                r = ss.dig(rig, params(c, below, xp), thorough=thorough)
-                if r.ok:
-                    found = dict(cand=c, exit_pitch_deg=xp, summary=r.summary, station=r.station,
-                                 params=asdict(r.params), path=ss.bowl_path_rows(rig, r.waypoints))
+    try:
+        t0 = time.time()
+        screen: dict[float, list] = {}
+        refusals: dict[float, list] = {}
+        misses = 0
+        for below in levels(inner, step):
+            ok, why = [], []
+            for c in cands:
+                r = ss.dig(rig, params(c, below, exits_for(c["entry_pitch_deg"], exit_pitches)[0]), push_only=True)
+                (ok if r.ok else why).append(c if r.ok else dict(cand=c, stage="screen", refusal=str(r.refusal)))
+            screen[below], refusals[below] = ok, why
+            log(f"  screen {below * 1e3:4.0f} mm below the rim: {len(ok)}/{len(cands)} candidates have a push posture")
+            misses = 0 if ok else misses + 1
+            if misses >= 3 and below > 0.3:
+                break
+        chains: dict[float, dict] = {}
+        for below in sorted(screen, reverse=True):
+            found = None
+            for c in screen[below]:
+                for xp in exits_for(c["entry_pitch_deg"], exit_pitches):
+                    r = ss.dig(rig, params(c, below, xp), thorough=thorough)
+                    if r.ok:
+                        found = dict(cand=c, exit_pitch_deg=xp, summary=r.summary, station=r.station,
+                                     params=asdict(r.params), path=ss.bowl_path_rows(rig, r.waypoints))
+                        break
+                    refusals[below].append(dict(cand=c, exit_pitch_deg=xp, stage="chain", refusal=str(r.refusal),
+                                                tried=r.tried))
+                if found:
                     break
-                refusals[below].append(dict(cand=c, exit_pitch_deg=xp, stage="chain", refusal=str(r.refusal),
-                                            tried=r.tried))
+            log(f"  chain  {below * 1e3:4.0f} mm below the rim: " + (
+                f"OK entry {found['cand']['entry_pitch_deg']:g} exit {found['exit_pitch_deg']:g} "
+                f"end {found['cand']['end_u']:g} m" if found else f"none of {len(screen[below])}"))
             if found:
-                break
-        log(f"  chain  {below * 1e3:4.0f} mm below the rim: " + (
-            f"OK entry {found['cand']['entry_pitch_deg']:g} exit {found['exit_pitch_deg']:g} "
-            f"end {found['cand']['end_u']:g} m" if found else f"none of {len(screen[below])}"))
-        if found:
-            chains[below] = found
-            if not all_levels:
-                break
-    if standoffs is not None:
-        ss.STANDOFFS = ss_standoffs
+                chains[below] = found
+                if not all_levels:
+                    break
+    finally:
+        if standoffs is not None:
+            ss.STANDOFFS = ss_standoffs
     out = dict(inner_height=inner, inner_length=length, arms=arms, step=step, seconds=round(time.time() - t0),
                cutout=wc.get("cutout"), bin_floor_z=wc["bin_floor_z"],
                screen={str(k): [f"{c['entry_pitch_deg']:g}/{c['end_u']:g}" for c in v] for k, v in screen.items()},
@@ -247,35 +249,154 @@ def peel_schedule(rows: list[dict], start_sill_h: float) -> list[dict]:
     return out
 
 
-def zone(rig, surface_h: float, end_us, ys, arms: str = "both", entry_pitches=(-30.0, -40.0), exit_pitches=(-20.0, -30.0),
-         log=print, idle: str = "above") -> list[dict]:
-    """Where in the bin a complete loaded chain exists at one product surface: for each push end (m from the
-    near wall) the stroke is tried at each sideways offset of `ys` (m from the bin's centre line, chassis moved
-    with it), outward until one fails. One cell per try: end_u, entry_y, ok, and for a chain the strip the lip
-    swept (u0 to u1, half width across) and the lip height above the bin bottom. With one arm the offsets
-    are tried to both sides."""
+QUICK_TRIES = 30         # tries for every cell (stored and neighbour seeds)
+EDGE_TRIES = 60          # tries for a cell next to a reached one before it is called "not found"
+PITCH_PAIRS = ((-30.0, -20.0), (-40.0, -20.0), (-40.0, -30.0), (-30.0, -30.0))     # (entry, exit), in the order tried
+TORSO_SPARES = ((0.0, 0.0), (0.7, 0.006))    # Rig.solve_spare values tried (deg, m inside the torso caps)
+
+
+def random_seeds(rig, n: int = 3, sigma: float = 0.15, rng_seed: int = 0) -> list[dict]:
+    """Stored seeds with every torso and arm joint moved by a normal step of `sigma` rad: n of each of three
+    stored seeds, the same ones for the same rng_seed."""
+    import ik
     import scoop_skill as ss
-    inner = rig.wc["bin_rim_z"] - rig.wc["bin_floor_z"]
+    tag = "48" if rig.bin_height_in > 40 else "30"
+    rng = np.random.default_rng(rng_seed)
+    joints = ik.BODY[:3] + ik.ARM_R + ik.ARM_L
+    return [{k: float(v + rng.normal(0.0, sigma)) for k, v in ss.seed_q(nm).items() if k in joints}
+            for nm in (f"dig{tag}_p-30", f"dig{tag}_p-20", f"lift{tag}") for _ in range(n)]
+
+
+def find_chain(rig, surface_h: float, u: float, y: float, arms: str = "both", idle: str = "above", seeds=None,
+               max_tries: int = QUICK_TRIES, pitch_pairs=PITCH_PAIRS, spares=TORSO_SPARES[:1], standoffs=None) -> dict:
+    """One cell: a complete loaded chain whose push ends `u` from the near wall, `y` across, or how hard it was
+    looked for. A try is one starting posture at one chassis standoff for one (entry, exit) pitch pair and one
+    torso spare: the posture at the end of the push first, the whole chain only when that exists. Order: the
+    first five seeds with the first two pitch pairs at every standoff (30 tries), then further seeds and pitch
+    pairs, then the next torso spare, until `max_tries`. Returns
+    dict(state=...): "reached" (with the stroke and the push posture), "not_found" (with `tries` and the most
+    frequent refusals) or "not_tried" (the skill refuses the parameters themselves, e.g. too close to a wall)."""
+    import ik
+    import scoop_skill as ss
+    seeds = list(ss.seed_names(rig)) if seeds is None else list(seeds)
+    tries, why, outside = 0, {}, None
+    stands = list(standoffs or ss.STANDOFFS)
+    params = {}
+    for pi, (ep, xp) in enumerate(pitch_pairs):
+        c = candidates([ep], [u])[0]
+        p = ss.DigParams(surface_h=surface_h, entry_x=c["entry_x"], entry_y=y, entry_pitch_deg=ep, depth=c["depth"],
+                         push=c["push"], exit_pitch_deg=xp, arms=arms, idle=idle)
+        bad = ss.check_params(p, rig)
+        if bad is None:
+            params[pi] = (p, c)
+        else:
+            outside = outside or str(bad)
+    # tiers: the first five seeds with the first two pitch pairs at every standoff, then outward in both
+    order = sorted(((si // 5 + pi // 2, ki, pi, di, si) for ki in range(len(spares)) for pi in params
+                    for di in range(len(stands)) for si in range(len(seeds))), key=lambda t: (t[1], t[0], t[2], t[3], t[4]))
+    try:
+        for _, ki, pi, di, si in order[:max_tries]:
+            p, c = params[pi]
+            so, sd, spare = stands[di], seeds[si], spares[ki]
+            ep, xp = pitch_pairs[pi]
+            tries += 1
+            rig.solve_spare = spare
+            r = ss._dig_at(rig, p, float(so), 13, True, (sd,))
+            if r.ok:
+                r = ss._dig_at(rig, p, float(so), 13, False, (sd,))
+            if r.ok:
+                push = next(w for w in r.waypoints if w["name"] == "PUSH")
+                return dict(state="reached", tries=tries, u0=c["entry_x"], u1=u, entry_pitch_deg=ep,
+                            exit_pitch_deg=xp, standoff=float(so), torso_spare=list(spare),
+                            lip_h=r.summary["deepest_lip_above_floor"], summary=r.summary,
+                            q_push={k: v for k, v in push["q"].items() if k in ik.BODY[:3] + ik.ARM_R + ik.ARM_L})
+            k = limit_of(str(r.refusal)).split(" [")[0]
+            why[k] = why.get(k, 0) + 1
+    finally:
+        rig.solve_spare = (0.0, 0.0)
+    if tries == 0:
+        return dict(state="not_tried", tries=0, limit=[limit_of(outside or "parameters: no pitch pair")])
+    return dict(state="not_found", tries=tries, limit=[f"{k} x{v}" for k, v in sorted(why.items(), key=lambda kv: -kv[1])[:3]])
+
+
+def zone(rig, surface_h: float, end_us, ys, arms: str = "both", log=print, idle: str = "above", finder=None,
+         quick_tries: int = QUICK_TRIES, edge_tries: int = EDGE_TRIES, extra_seeds=(), start_seeds=(),
+         reached_above=()) -> list[dict]:
+    """Where in the bin a complete loaded chain exists at one product surface. Every cell of the grid (push end
+    `end_us` from the near wall x sideways offset `ys` from the bin's centre line, chassis moved with it; with
+    one arm also -ys) is tried, none is skipped because its neighbour failed:
+
+    1. every cell gets up to `quick_tries` from five starts: the push postures of up to two cells already reached
+       next to it, then the stored seeds, then `start_seeds` (e.g. the postures reached one level up);
+    2. every cell not found that touches a reached one, or that was reached one level up (`reached_above`:
+       (end_u, entry_y) pairs), is on the edge of the zone and gets up to `edge_tries` more, from
+       its neighbours' postures and `extra_seeds` (leaning and random starts) first; this repeats while the zone
+       grows.
+
+    One cell per grid point: end_u, entry_y, state ("reached", "not_found", "not_tried"), ok (reached), tries
+    (how many starts were tried in all), edge (not found, next to a reached cell), and for a chain the strip
+    the lip swept (u0 to u1, half width across) and the lip height above the bin bottom. finder: find_chain."""
+    import scoop_skill as ss
+    finder = finder or find_chain
     half = (ss.LAT if arms == "both" else 0.0) + 0.09            # as scoop_skill.check_params counts the scoop's width
-    cells = []
-    runs = [list(ys)] + ([[-y for y in ys if y > 0]] if arms != "both" else [])    # one arm is not symmetric
-    for u, run in ((u, run) for u in end_us for run in runs):
-        for y in run:
-            res = chain_at(rig, inner - surface_h, arms, candidates(entry_pitches, [u]), exit_pitches, entry_y=y, idle=idle)
-            f = res["found"]
-            cell = dict(end_u=u, entry_y=y, ok=bool(f))
-            if f:
-                cell.update(u0=f["cand"]["entry_x"], u1=u, half=half, lip_h=f["summary"]["deepest_lip_above_floor"],
-                            entry_pitch_deg=f["cand"]["entry_pitch_deg"], exit_pitch_deg=f["exit_pitch_deg"],
-                            standoff=f["summary"]["standoff"])
-            else:
-                cell["limit"] = [limit_of(r["refusal"]) for r in res["refusals"][-2:]]
-            cells.append(cell)
-            log(f"    push end {u:.2f} m, {y:+.2f} m across: " + (f"OK lip {cell['lip_h'] * 1e3:.0f} mm" if f else
-                                                                 "no; " + "; ".join(cell["limit"])))
-            if not f:
-                break
-    return cells
+    all_ys = sorted(set(ys) | ({-y for y in ys} if arms != "both" else set()), key=lambda v: (abs(v), -v))
+    cells = {(u, y): dict(end_u=u, entry_y=y, state=None, ok=False, tries=0) for u in end_us for y in all_ys}
+    iu, iy = {u: i for i, u in enumerate(sorted(end_us))}, {y: i for i, y in enumerate(sorted(all_ys))}
+
+    def near(k):
+        return [c for kk, c in cells.items() if kk != k and abs(iu[kk[0]] - iu[k[0]]) <= 1 and abs(iy[kk[1]] - iy[k[1]]) <= 1]
+
+    def attempt(k, n, seeds, spares, label):
+        c = cells[k]
+        first = [x["standoff"] for x in near(k) if x["ok"] and "standoff" in x]      # where the neighbours stood
+        order = list(dict.fromkeys(first + list(ss.STANDOFFS)))
+        res = finder(rig, surface_h, k[0], k[1], arms, idle, seeds, n, PITCH_PAIRS, spares, order)
+        res["tries"] += c["tries"]
+        c.update(res, ok=res["state"] == "reached")
+        if c["ok"]:
+            c["half"] = half
+        log(f"    [{label}] push end {k[0]:.2f} m, {k[1]:+.2f} m across: " + (
+            f"reached, lip {c['lip_h'] * 1e3:.0f} mm, try {c['tries']}" if c["ok"] else
+            f"{c['state'].replace('_', ' ')} after {c['tries']} tries; " + "; ".join(c.get("limit", []))))
+
+    above = {(round(u, 6), round(y, 6)) for u, y in reached_above}
+
+    def on_edge(k):
+        return any(n["ok"] for n in near(k)) or (round(k[0], 6), round(k[1], 6)) in above
+
+    def neighbour_seeds(k):
+        return [c["q_push"] for c in near(k) if c["ok"] and c.get("q_push")]
+
+    for k in sorted(cells, key=lambda k: (abs(k[1]), k[0])):
+        attempt(k, quick_tries, (neighbour_seeds(k)[:2] + list(ss.seed_names(rig)) + list(start_seeds))[:5], TORSO_SPARES[:1], "all")
+    done = set()
+    while True:
+        edge = [k for k, c in cells.items() if c["state"] == "not_found" and k not in done and on_edge(k)]
+        if not edge:
+            break
+        for k in sorted(edge, key=lambda k: (abs(k[1]), k[0])):
+            done.add(k)
+            attempt(k, edge_tries, neighbour_seeds(k)[:3] + list(extra_seeds) + list(start_seeds),
+                    TORSO_SPARES[:1], "edge")
+    for k, c in cells.items():
+        c["edge"] = c["state"] == "not_found" and on_edge(k)
+    return [cells[k] for k in sorted(cells)]
+
+
+def with_edges_reached(levels: list[dict], depth: float = STROKE["depth"]) -> list[dict]:
+    """The same levels with every edge cell (not found, next to a reached one) counted as reached: the upper
+    bound of what the search may have missed."""
+    out = []
+    for lv in levels:
+        cells = []
+        for c in lv["cells"]:
+            if not c["ok"] and c.get("edge"):
+                ref = next(x for l2 in levels for x in l2["cells"] if x["ok"])       # the run of a stroke and its width
+                c = dict(c, ok=True, u0=c["end_u"] - (ref["u1"] - ref["u0"]), u1=c["end_u"], half=ref["half"],
+                         lip_h=lv["surface_h"] - depth)
+            cells.append(c)
+        out.append(dict(lv, cells=cells))
+    return out
 
 
 def remainder_3d(levels: list[dict], inner: float, length: float, width: float, repose_deg: float, mirror: bool = True,
@@ -507,12 +628,22 @@ def _zone(a) -> None:
         end_us = [round(float(v), 3) for v in np.arange(a.u_first, length - rules.wall_margin + 1e-9, a.u_step)]
         ys = [round(float(v), 3) for v in np.arange(0.0, width / 2, a.y_step)]
         log(f"  surface {h * 1e3:.0f} mm above the bottom, sill {(sill - wc['bin_floor_z']) * 1e3:.0f} mm above the bottom")
+        extra = random_seeds(rig, rng_seed=a.rng_seed) + list(rig.extra_seeds)
+        above = [c["q_push"] for c in levels[-1]["cells"] if c["ok"]][:6] if levels else []
         levels.append(dict(surface_h=h, sill_h=sill - wc["bin_floor_z"], cells=zone(
-            rig, h, end_us, ys, a.arms, [float(v) for v in a.entry.split(",")], [float(v) for v in a.exit.split(",")], log, a.idle)))
+            rig, h, end_us, ys, a.arms, log, a.idle, None, a.quick_tries, a.edge_tries, extra, above,
+            [(c["end_u"], c["entry_y"]) for c in levels[-1]["cells"] if c["ok"]] if levels else ())))
     res = dict(name=name, tool=g2_model.TOOL, bin_size_in=list(size), cutout_w_in=a.width, arms=a.arms, rules=asdict(rules),
+               idle=a.idle, sill_above=a.sill_above, lean_seeds=a.lean_seeds, quick_tries=a.quick_tries,
+               edge_tries=a.edge_tries, rng_seed=a.rng_seed, u_step=a.u_step, y_step=a.y_step,
                inner_height=inner, inner_length=length, inner_width=width, levels=levels,
-               share={f"{r:g}": remainder_3d(levels, inner, length, width, r)["share"] for r in REPOSE_DEG})
-    log("  stays in the bin after these levels: " + ", ".join(f"{v:.0%} at repose {k} deg" for k, v in res["share"].items()))
+               share={f"{r:g}": remainder_3d(levels, inner, length, width, r)["share"] for r in REPOSE_DEG},
+               share_if_edges_reached={f"{r:g}": remainder_3d(with_edges_reached(levels), inner, length, width, r)["share"]
+                                       for r in REPOSE_DEG})
+    n_edge = sum(c.get("edge", False) for lv in levels for c in lv["cells"])
+    log("  stays in the bin after these levels: " + ", ".join(f"{v:.1%} at repose {k} deg" for k, v in res["share"].items())
+        + f"; if the {n_edge} edge cells not found were reached: "
+        + ", ".join(f"{v:.1%}" for v in res["share_if_edges_reached"].values()))
     (out / f"{name}.json").write_text(json.dumps(res, indent=1, default=float))
     (out / f"{name}.log").write_text("\n".join(lines) + "\n")
 
@@ -525,11 +656,14 @@ def combine(cases: list[dict], name: str) -> dict:
         if [c[k] for k in ("bin_size_in", "inner_height", "inner_length", "inner_width")] != \
                 [first[k] for k in ("bin_size_in", "inner_height", "inner_length", "inner_width")]:
             raise ValueError(f"{c['name']} is not the same bin as {first['name']}")
+        if c["cutout_w_in"] != first["cutout_w_in"] or c["rules"] != first["rules"]:
+            raise ValueError(f"{c['name']} has another opening or other rules than {first['name']}")
     levels = [lv for c in cases for lv in c["levels"]]
     out = dict(first, name=name, levels=sorted(levels, key=lambda lv: -lv["surface_h"]), combined=[c["name"] for c in cases],
                arms="+".join(dict.fromkeys(c["arms"] for c in cases)))
-    out["share"] = {f"{r:g}": remainder_3d(levels, first["inner_height"], first["inner_length"], first["inner_width"], r)["share"]
-                    for r in REPOSE_DEG}
+    dims = (first["inner_height"], first["inner_length"], first["inner_width"])
+    out["share"] = {f"{r:g}": remainder_3d(levels, *dims, r)["share"] for r in REPOSE_DEG}
+    out["share_if_edges_reached"] = {f"{r:g}": remainder_3d(with_edges_reached(levels), *dims, r)["share"] for r in REPOSE_DEG}
     return out
 
 
@@ -543,17 +677,20 @@ def plot_zone(case: dict, path: Path, repose_deg: float = REPOSE_DEG[0]) -> None
     fig, (a0, a1) = plt.subplots(1, 2, figsize=(12, 5.2))
     im = a0.pcolormesh(rem["u"], rem["y"], rem["z"].T * 1e3, cmap="YlOrRd", vmin=0, vmax=H * 1e3, shading="auto")
     fig.colorbar(im, ax=a0, label="product left, mm above the bin bottom")
-    for lv, col in zip(case["levels"], ("#1f4e9c", "#2a8a4a", "#111111")):
+    cols = [plt.cm.viridis(v) for v in np.linspace(0.0, 0.85, max(1, len(case["levels"])))]
+    for lv, col in zip(case["levels"], cols):
         for c in lv["cells"]:
-            if c["ok"]:
-                for sgn in (1, -1):
+            for sgn in (1, -1):
+                if c["ok"]:
                     a0.add_patch(plt.Rectangle((c["u0"], sgn * c["entry_y"] - c["half"]), c["u1"] - c["u0"], 2 * c["half"],
                                                fill=False, ec=col, lw=0.8))
+                elif c.get("edge"):
+                    a0.plot(c["end_u"], sgn * c["entry_y"], marker="x", color=col, ms=5)
         a0.plot([], [], color=col, label=f"reached at surface {lv['surface_h'] * 1e3:.0f} mm")
     half_open = case["cutout_w_in"] * 0.0254 / 2
     a0.plot([0, 0], [-half_open, half_open], color="w", lw=5)
     a0.plot([0, 0], [-half_open, half_open], color="k", lw=1, ls=":")
-    a0.set_title(f"{case['name']}: plan view, stays {rem['share']:.0%} of the bin (repose {repose_deg:g} deg)", fontsize=10)
+    a0.set_title(f"{case['name']}: stays {rem['share']:.0%} (repose {repose_deg:g} deg); x = push end not found, next to the zone", fontsize=8)
     a0.set_xlabel("from the inside of the near wall (m); robot on the left, cutout dotted")
     a0.set_ylabel("across the bin (m)")
     a0.set_aspect("equal")
@@ -563,7 +700,7 @@ def plot_zone(case: dict, path: Path, repose_deg: float = REPOSE_DEG[0]) -> None
     a1.fill_between(rem["u"], 0, side, color="#f3c9a0", lw=0, label="left at the side walls and corners (highest across)")
     a1.fill_between(rem["u"], 0, mid, color="#e07a5f", lw=0, label="left on the centre line")
     a1.plot([0, 0, L, L], [H, 0, 0, H], color="k", lw=2.5)
-    for lv, col in zip(case["levels"], ("#1f4e9c", "#2a8a4a", "#111111")):
+    for lv, col in zip(case["levels"], cols):
         a1.plot([0, L], [lv["surface_h"]] * 2, color=col, lw=0.8, ls="--")
         a1.plot([-0.012, -0.012], [0, lv["sill_h"]], color=col, lw=3, alpha=0.6)
         ok = [c for c in lv["cells"] if c["ok"] and c["entry_y"] == 0]
@@ -606,9 +743,13 @@ def table(cases: list[dict]) -> str:
 
 
 def zone_table(cases: list[dict]) -> str:
-    """One row per zone case: what stays with slopes, and per level the reach (far push end, sideways offset)."""
-    rows = ["| case | far x across (in) | opening (in) | arms | limits | stays (repose " + " / ".join(f"{r:g}" for r in REPOSE_DEG)
-            + " deg) | per level: surface mm -> lip mm, push end reached m, sideways offset m |", "|" + "---|" * 7]
+    """One row per zone case: what stays with slopes (and if the edge cells not found were reached), and per level
+    the reach (far push end, sideways offset) and the number of cells reached / not found on the edge / not found
+    elsewhere / not tried."""
+    rep_ = " / ".join(f"{r:g}" for r in REPOSE_DEG)
+    rows = [f"| case | far x across (in) | opening (in) | arms | limits | stays (repose {rep_} deg) | if the edge cells were "
+            "reached | tries per cell (all / edge) | per level: surface mm -> lip mm, push end reached m, sideways offset m, "
+            "cells reached / edge not found / other not found / not tried |", "|" + "---|" * 9]
     for c in cases:
         R = c["rules"]
         lim = f"COM {R['com_forward']:g} m, tilt {R['tilt_deg']:g}" if R.get("com_forward") is not None else \
@@ -616,11 +757,18 @@ def zone_table(cases: list[dict]) -> str:
         per = []
         for lv in c["levels"]:
             ok = [x for x in lv["cells"] if x["ok"]]
+            n = [len(ok), sum(x.get("edge", False) for x in lv["cells"]),
+                 sum(x.get("state") == "not_found" and not x.get("edge") for x in lv["cells"]),
+                 sum(x.get("state") == "not_tried" for x in lv["cells"])]
             per.append(f"{lv['surface_h'] * 1e3:.0f} -> " + (
                 f"{min(x['lip_h'] for x in ok) * 1e3:.0f}, {min(x['end_u'] for x in ok):.2f} to {max(x['end_u'] for x in ok):.2f}, "
-                f"{min(x['entry_y'] for x in ok):+.2f} to {max(x['entry_y'] for x in ok):+.2f}" if ok else "none"))
+                f"{min(x['entry_y'] for x in ok):+.2f} to {max(x['entry_y'] for x in ok):+.2f}" if ok else "none")
+                + (f", {n[0]} / {n[1]} / {n[2]} / {n[3]}" if "quick_tries" in c else ""))
+        pct = lambda d: " / ".join(f"{v:.1%}" for v in d.values())      # noqa: E731
         rows.append(f"| {c['name']} | {c['bin_size_in'][0]:g} x {c['bin_size_in'][1]:g} | {c['cutout_w_in']:g} | {c['arms']} | {lim} | "
-                    + " / ".join(f"{v:.0%}" for v in c["share"].values()) + " | " + "; ".join(per) + " |")
+                    f"{pct(c['share'])} | {pct(c['share_if_edges_reached']) if 'share_if_edges_reached' in c else 'old search'} | "
+                    + (f"{c['quick_tries']} / {c['quick_tries'] + c['edge_tries']}" if "quick_tries" in c else "1 seed") + " | "
+                    + "; ".join(per) + " |")
     return "\n".join(rows) + "\n"
 
 
@@ -745,12 +893,14 @@ def main(argv=None) -> None:
     z.add_argument("--u-first", type=float, default=0.36)
     z.add_argument("--u-step", type=float, default=0.10)
     z.add_argument("--y-step", type=float, default=0.06)
-    for arg, kw in (("--bin-bottom-in", dict(type=float)), ("--arms", dict(default="both")), ("--entry", dict(default="-30,-40")),
-                    ("--exit", dict(default="-20,-30")), ("--tilt-deg", dict(type=float)), ("--shift", dict(type=float)),
+    for arg, kw in (("--bin-bottom-in", dict(type=float)), ("--arms", dict(default="both")), ("--tilt-deg", dict(type=float)), ("--shift", dict(type=float)),
                     ("--com-forward", dict(type=float)), ("--load-kg", dict(type=float)), ("--lean-seeds", dict()),
                     ("--wrist", dict(type=float)), ("--food", dict(type=float)), ("--tag", dict(default=""))):
         z.add_argument(arg, **{"default": None, **kw})
     z.add_argument("--swap", action="store_true")
+    z.add_argument("--quick-tries", type=int, default=QUICK_TRIES, help="starts tried for every cell")
+    z.add_argument("--edge-tries", type=int, default=EDGE_TRIES, help="more starts for a cell next to a reached one")
+    z.add_argument("--rng-seed", type=int, default=0, help="for the random starting postures")
     z.add_argument("--idle", default="above", choices=("above", "tucked"), help="one arm: where the other arm is")
 
     cb = sub.add_parser("combine", help="join zone case files of one bin into one case (their strips all count)")
