@@ -211,7 +211,7 @@ G2_CAMERA=forearm .venv/bin/python -m pytest -q test_scoop_map.py           # an
   mass of the whole model (scoops, cameras and product) ahead of the centre of the wheel base. Where the robot's
   controller puts its zero is not known; `com` shows what the model gives for a posture.
 - `--bin-bottom-in` raises the bin's inside bottom (a bin on a pallet) without changing the model's shapes.
-- `--arms right --idle tucked` digs with one arm while the other stays in the reset pose.
+- `--arms right --idle tucked` digs with one arm; the other has no target and starts folded in the reset pose (the solver may still move it, it is checked like the rest). `combine` joins zone cases of one bin.
 
 ## Real robot (`sim/gdk/run_poc_gdk.py`)
 

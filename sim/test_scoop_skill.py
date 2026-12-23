@@ -27,7 +27,7 @@ import scoop_skill as ss  # noqa: E402
 from scoop_skill import DigParams  # noqa: E402
 
 LIMITS = {"parameters", "ik", "env", "self", "scoops", "food", "wrist", "coupled", "tilt", "shift", "pitch", "path",
-          "joint", "plane"}
+          "joint", "plane", "idle", "com", "floor"}
 
 
 @pytest.fixture(scope="module")

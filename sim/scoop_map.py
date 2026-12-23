@@ -517,6 +517,22 @@ def _zone(a) -> None:
     (out / f"{name}.log").write_text("\n".join(lines) + "\n")
 
 
+def combine(cases: list[dict], name: str) -> dict:
+    """One zone case out of several of the same bin (other arms, more levels): all their levels together, and
+    what stays when every reached strip of every one counts."""
+    first = cases[0]
+    for c in cases[1:]:
+        if [c[k] for k in ("bin_size_in", "inner_height", "inner_length", "inner_width")] != \
+                [first[k] for k in ("bin_size_in", "inner_height", "inner_length", "inner_width")]:
+            raise ValueError(f"{c['name']} is not the same bin as {first['name']}")
+    levels = [lv for c in cases for lv in c["levels"]]
+    out = dict(first, name=name, levels=sorted(levels, key=lambda lv: -lv["surface_h"]), combined=[c["name"] for c in cases],
+               arms="+".join(dict.fromkeys(c["arms"] for c in cases)))
+    out["share"] = {f"{r:g}": remainder_3d(levels, first["inner_height"], first["inner_length"], first["inner_width"], r)["share"]
+                    for r in REPOSE_DEG}
+    return out
+
+
 def plot_zone(case: dict, path: Path, repose_deg: float = REPOSE_DEG[0]) -> None:
     """Plan view of what stays (height above the bin bottom) and the side view along the bin's centre line."""
     import matplotlib
@@ -737,6 +753,9 @@ def main(argv=None) -> None:
     z.add_argument("--swap", action="store_true")
     z.add_argument("--idle", default="above", choices=("above", "tucked"), help="one arm: where the other arm is")
 
+    cb = sub.add_parser("combine", help="join zone case files of one bin into one case (their strips all count)")
+    cb.add_argument("name", help="name of the new case; written beside the first file as zone_<name>.json")
+    cb.add_argument("files", nargs="+")
     c = sub.add_parser("com", help="forward centre of mass of the model in a leaning posture")
     c.add_argument("--lean-deg", type=float, required=True)
     c.add_argument("--crouch", type=float, required=True, help="m the waist joint is below upright")
@@ -752,6 +771,11 @@ def main(argv=None) -> None:
         return _peel(a)
     if a.cmd == "zone":
         return _zone(a)
+    if a.cmd == "combine":
+        res = combine([json.loads(Path(f).read_text()) for f in a.files], f"zone_{a.name}")
+        Path(a.files[0]).with_name(f"zone_{a.name}.json").write_text(json.dumps(res, indent=1, default=float))
+        print(res["name"], res["share"])
+        return
     if a.cmd == "com":
         import scoop_skill as ss
         rig = ss.Rig()

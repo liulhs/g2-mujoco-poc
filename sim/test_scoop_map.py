@@ -75,6 +75,19 @@ def test_peel_schedule_lowers_the_sill_only_when_it_must():
         assert s["sill_h"] >= s["from_surface_h"] - 1e-9                    # never under the product at the opening
 
 
+def test_combine_joins_levels_and_never_leaves_more():
+    bin_ = dict(bin_size_in=[40, 48], inner_height=1.0, inner_length=1.0, inner_width=1.0, arms="both")
+    a = dict(bin_, name="a", levels=[dict(surface_h=0.6, cells=[_cell(0.2, 0.6, 0.0, 0.5)])])
+    b = dict(bin_, name="b", arms="right", levels=[dict(surface_h=0.2, cells=[_cell(0.2, 0.6, 0.3, 0.1, half=0.09)])])
+    for c in (a, b):
+        c["share"] = {"30": sm.remainder_3d(c["levels"], 1.0, 1.0, 1.0, 30.0)["share"]}
+    both = sm.combine([a, b], "ab")
+    assert [lv["surface_h"] for lv in both["levels"]] == [0.6, 0.2] and both["arms"] == "both+right"
+    assert both["share"]["30"] <= min(a["share"]["30"], b["share"]["30"]) and both["combined"] == ["a", "b"]
+    with pytest.raises(ValueError):
+        sm.combine([a, dict(b, inner_length=1.2)], "x")
+
+
 def test_limit_of_names_the_pair_or_the_cap():
     a = sm.limit_of("PUSH: ik 0.031 (needs 0.01) lip 31 mm from its target, right scoop; held back by torso tilt 9.8 deg; "
                     "env 54 mm (body_link5_convex_0 x bin_wall_w) [chassis 445 mm from the bin]")
@@ -201,3 +214,22 @@ def test_zone_and_peel_tables():
         dict(surface_h=0.1, below_rim=1.1, sill_h=None, tried=[dict(refusals=[dict(refusal="A -> B: tilt 10.77 (needs 10.5) [x]")])])])
     p = sm.peel_table([pc]).strip().split("\n")
     assert len(p) == 4 and "| 700 | 540 |" in p[2] and "none" in p[3] and "tilt" in p[3]
+
+
+def test_one_arm_with_the_other_tucked_reaches_further_sideways(ss, cut_rig):
+    inner = cut_rig.wc["bin_rim_z"] - cut_rig.wc["bin_floor_z"]
+    res = sm.chain_at(cut_rig, inner - 0.60, "right", sm.candidates((-30.0,), (0.55,)), (-20.0,), entry_y=0.24, idle="tucked")
+    assert res["found"], res["refusals"]
+    r = ss.dig(cut_rig, ss.DigParams(**res["found"]["params"]))
+    assert r.ok and r.params.idle == "tucked"
+    yc = 0.5 * sum(cut_rig.wc["bin_y"])
+    for w in r.waypoints:                                  # the left arm has no target and never dips into the bin
+        cut_rig.set(w["q"])
+        assert set(w["targets"]) == {"r"}
+        low = cut_rig.low_point(cut_rig.tool["l"], (*cut_rig.wc["bin_x"], *cut_rig.wc["bin_y"]))
+        assert low - (cut_rig.wc["bin_floor_z"] + 0.60) >= cut_rig.rules.food      # inf when it is not over the bin
+    push = next(w for w in r.waypoints if w["name"] == "PUSH")
+    cut_rig.set(push["q"])
+    assert cut_rig.bowl("r")[0][1] == pytest.approx(yc + 0.24, abs=cut_rig.rules.lip_tol)
+    bad = ss.dig(cut_rig, ss.DigParams(surface_h=0.6, entry_x=0.386, idle="folded"))
+    assert not bad.ok and bad.refusal.limit == "parameters" and "idle" in bad.refusal.detail
