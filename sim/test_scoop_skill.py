@@ -192,3 +192,120 @@ def test_prune_keeps_the_ends_and_a_passing_chain(rig, good):
     assert "PUSH" in [w["name"] for w in short]
     for a, b in zip(short[:-1], short[1:]):
         assert rig.move(a["q"], b["q"], b["ctx"], "", 25, line=False)["refusal"] is None
+
+
+# ---- the camera option: the mount stacked on the flange (G2_CAMERA=flange) ----------------------------------------
+FLANGE = g2_model.CAMERA == "flange"
+
+
+def test_the_wrist_bound_belongs_to_the_flange_camera_only(rig):
+    """Every planner takes its joint bounds from ik.bounds(): with the mount stacked on the flange the wrist roll
+    is held to 72 deg there, and without it the joint's own range stays."""
+    names = ik.BODY[:3] + ik.ARM_R + ik.ARM_L
+    lo, hi = ik.bounds(rig.model, names)
+    wrist = [names.index(n) for n in ik.WRIST_J7]
+    own = np.array([rig.model.jnt_range[rig.model.joint(names[i]).id] for i in wrist])
+    assert ik.has_flange_camera(rig.model) == FLANGE
+    if FLANGE:
+        assert ik.FLANGE_CAMERA_J7_MAX == pytest.approx(np.deg2rad(72.0))
+        assert hi[wrist] == pytest.approx(ik.FLANGE_CAMERA_J7_MAX) and lo[wrist] == pytest.approx(-ik.FLANGE_CAMERA_J7_MAX)
+        assert ik.wrist_excess(rig.model, {ik.WRIST_J7[0]: -1.4, ik.WRIST_J7[1]: 0.2}) == pytest.approx(
+            1.4 - ik.FLANGE_CAMERA_J7_MAX)
+    else:
+        assert hi[wrist] == pytest.approx(own[:, 1] - ik.LIMIT_MARGIN) and lo[wrist] == pytest.approx(own[:, 0] + ik.LIMIT_MARGIN)
+        assert ik.wrist_excess(rig.model, {n: 1.5 for n in ik.WRIST_J7}) == 0.0
+
+
+def test_the_camera_is_under_the_product_rule_wherever_it_is_mounted(rig):
+    """Rules.food (camera and what holds it above the product) covers the forearm bracket or the flange mount."""
+    prefix = ik.MOUNT_GEOM if FLANGE else ik.CAMERA_GEOM
+    for s in "rl":
+        names = [rig.model.geom(g).name for g in rig.cam[s]]
+        assert names and all(n.startswith(f"{prefix}{s}_") for n in names)
+        assert not set(rig.cam[s]) & set(rig.link_geoms) and not set(rig.cam[s]) & set(rig.tool[s])
+        if FLANGE:
+            assert {n.split("_")[2] for n in names} == set(ik.MOUNT_KINDS)
+
+
+def test_the_scoop_sits_one_plate_further_out_only_with_the_flange_camera():
+    import json
+
+    raw = json.loads(g2_model.tool_proxy_path("r").read_text())
+    doc = g2_model.load_tool_proxy("r")
+    moved = np.array(doc["tcp"]["lip_centre"]["xyz_m"]) - np.array(raw["tcp"]["lip_centre"]["xyz_m"])
+    if FLANGE:
+        t = g2_model.flange_mount()["plate_t_m"]
+        assert t == pytest.approx(0.010) and moved == pytest.approx([0.0, 0.0, t])
+        assert g2_model.bowl_frame("r")["lip_centre"] == pytest.approx(np.array(raw["tcp"]["lip_centre"]["xyz_m"]) + [0, 0, t])
+    else:
+        assert doc == raw
+
+
+def test_moving_a_scoop_document_moves_every_position_and_nothing_else():
+    doc = dict(frame_note="origin at the flange face centre, +z out of the flange along the tool axis",
+               pieces=[dict(name="a", vertices_m=[[0.0, 0.0, 0.1], [0.01, 0.0, 0.2]], aabb_min_m=[0.0, 0.0, 0.1],
+                            aabb_max_m=[0.01, 0.0, 0.2], centroid_m=[0.005, 0.0, 0.15], volume_m3=1e-6)],
+               tcp=dict(lip_centre=dict(xyz_m=[0.0, 0.07, 0.35]), axes_in_end_link=dict(floor_forward_a=[0.0, 0.17, 0.98]),
+                        note="text"),
+               wrist=dict(flange_face_z_m=0.0, wrist_centre_xyz_m=[0.0, 0.0, -0.095]),
+               payload_for_the_sim=dict(tool_mass_kg=0.6, tool_com_m=[0.0, 0.0, 0.1], struck_centroid_m=[0.0, 0.02, 0.19],
+                                        tool_com_G_mm=[1.0, 2.0, 3.0]))
+    g2_model._move_tool_doc(doc, 0.01)
+    assert doc["pieces"][0]["vertices_m"] == pytest.approx(np.array([[0.0, 0.0, 0.11], [0.01, 0.0, 0.21]]))
+    assert doc["pieces"][0]["aabb_min_m"] == pytest.approx([0.0, 0.0, 0.11]) and doc["pieces"][0]["volume_m3"] == 1e-6
+    assert doc["pieces"][0]["centroid_m"] == pytest.approx([0.005, 0.0, 0.16])
+    assert doc["tcp"]["lip_centre"]["xyz_m"] == pytest.approx([0.0, 0.07, 0.36])
+    assert doc["tcp"]["axes_in_end_link"]["floor_forward_a"] == [0.0, 0.17, 0.98]          # a direction: not moved
+    assert doc["wrist"] == dict(flange_face_z_m=0.0, wrist_centre_xyz_m=[0.0, 0.0, -0.095])   # the robot's: not moved
+    pay = doc["payload_for_the_sim"]
+    assert pay["tool_com_m"] == pytest.approx([0.0, 0.0, 0.11]) and pay["struck_centroid_m"] == pytest.approx([0.0, 0.02, 0.2])
+    assert pay["tool_mass_kg"] == 0.6 and "tool_com_G_mm" not in pay and doc["camera_plate"]["thickness_m"] == 0.01
+    with pytest.raises(ValueError):
+        g2_model._move_tool_doc(dict(frame_note="another frame"), 0.01)
+
+
+def test_the_plug_room_is_cut_at_its_inside_corner():
+    """An L across the camera (optical axis along x here): two boxes, nothing filled in; a plain box stays one."""
+    prism = lambda flat: np.array([[x, y, z] for x, z in flat for y in (-9.0, 9.0)])   # noqa: E731
+    ell = prism([(0, 12), (-25, 12), (-25, -42), (-7, -42), (-7, -12), (0, -12)])
+    boxes = g2_model._plug_boxes(ell, [1.0, 0.0, 0.0])
+    spans = sorted((tuple(np.round(b.min(axis=0), 6)), tuple(np.round(b.max(axis=0), 6))) for b in boxes)
+    assert spans == [((-25.0, -9.0, -42.0), (-7.0, 9.0, -12.0)), ((-25.0, -9.0, -12.0), (0.0, 9.0, 12.0))]
+    assert len(g2_model._plug_boxes(prism([(0, 12), (-25, 12), (-25, -12), (0, -12)]), [1.0, 0.0, 0.0])) == 1
+    with pytest.raises(ValueError):
+        g2_model._plug_boxes(prism([(0, 0), (4, 0), (4, 1), (3, 1), (3, 2), (2, 2), (2, 1), (1, 1), (1, 3), (0, 3)]), [1.0, 0.0, 0.0])
+
+
+def test_the_left_mount_is_turned_not_mirrored():
+    doc = g2_model.load_tool_proxy("l")
+    assert np.diag(g2_model.tool_side_map(doc, "l")).tolist() == [1.0, -1.0, 1.0]          # the scoop's own left map
+    assert g2_model.mount_side_map(doc, "l") == pytest.approx(np.diag([-1.0, -1.0, 1.0]))  # half a turn about z
+    assert g2_model.mount_side_map(doc, "r") == pytest.approx(np.eye(3))
+
+
+@pytest.mark.parametrize("made, here, ok", [
+    (None, "", True), (None, "forearm", True), (None, "flange", False),                   # no field: made without the plate
+    ("none", "", True), ("forearm", "forearm", True), ("flange", "flange", True),
+    ("none", "flange", False), ("forearm", "flange", False), ("flange", "", False), ("flange", "forearm", False),
+    ("none", "forearm", False), ("forearm", "", False), ("mast", "flange", False)])
+def test_a_plan_is_used_only_with_the_camera_option_it_was_made_with(monkeypatch, made, here, ok):
+    monkeypatch.setattr(g2_model, "CAMERA", here)
+    doc = {} if made is None else {"camera": made}
+    assert (g2_model.plan_camera_error(doc) is None) == ok
+
+
+def test_replay_refuses_a_plan_made_with_another_camera_option(monkeypatch, tmp_path):
+    import json
+
+    import replay
+
+    other = "none" if FLANGE else "flange"
+    plan = tmp_path / "other_camera.json"
+    plan.write_text(json.dumps(dict(expected_end_effector=g2_model.TOOL, camera=other, waypoints=[])))
+    monkeypatch.setenv("PLAN_FILE", str(plan))
+    with pytest.raises(SystemExit, match="G2_CAMERA"):
+        replay.main()
+    plan.write_text(json.dumps(dict(expected_end_effector=g2_model.TOOL, waypoints=[])))   # no field: no plate
+    if FLANGE:
+        with pytest.raises(SystemExit, match="camera plate"):
+            replay.main()

@@ -130,9 +130,9 @@ MOUNT_PIECES = ("plate", "head", "plug")
 FLANGE_MOUNT = dict(
     rev="revc1",                  # folder under G2/cad/camera_mount; its out/ is read at build time
     # the plate with mast is cut into convex pieces at these distances from the tool axis along the mast
-    # (mm): the disc, the neck, the foot of the bar, the straight bar, and three for the head seat. Each
+    # (mm): the disc, the neck, the foot of the bar, the straight bar, and six for the head seat. Each
     # piece's hull then stands at most 2 mm outside the part's own cross-sections (check_tool_model.py)
-    cuts_mm=(34.0, 43.0, 64.0, 172.0, 190.0, 202.0),
+    cuts_mm=(34.0, 43.0, 64.0, 172.0, 178.0, 184.0, 190.0, 196.0, 202.0),
     head_parts=("cradle", "cap", "ref_housing"),     # STLs whose common hull is the head
     plug_points=("gate_cable_ra_r.npz", "plug_body"),  # the right-angle plug body, points in the mount's frame
 )
@@ -933,9 +933,12 @@ def _plug_boxes(P: np.ndarray, axis: np.ndarray) -> list[np.ndarray]:
     if len(inside) == 0:
         groups = [Q]
     elif len(inside) == 1:
-        corner = flat[inside[0]]                  # the L's inside corner: one leg above it, the other below
-        at_corner = np.all(np.abs(Q[:, :2] - corner) < 1e-3, axis=1)
-        groups = [Q[Q[:, 1] >= corner[1] - 1e-3], Q[(Q[:, 1] < corner[1] - 1e-3) | at_corner]]
+        # the L's inside corner: one leg lies above it, the other below; each leg is as long (along the axis)
+        # as its own points away from the corner's level, and ends at that level
+        corner = flat[inside[0]]
+        level = np.array([[corner[0], corner[1], Q[0, 2]]])
+        groups = [np.vstack([leg, np.c_[leg[:, :1], np.full(len(leg), corner[1]), leg[:, 2:]], level])
+                  for leg in (Q[Q[:, 1] > corner[1] + 1e-3], Q[Q[:, 1] < corner[1] - 1e-3])]
     else:
         raise ValueError("the plug points are neither a box nor an L of two boxes")
     out = []

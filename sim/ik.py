@@ -69,7 +69,9 @@ SHOULDER_J2_MAX = -0.05    # rad, also keeps the IK off the j2 = 0 shoulder sing
 # independent check). 72 deg holds for an elbow (j4) down to FLANGE_CAMERA_J4_VALID = -114 deg, which is as
 # far as the scoop plans fold it; at -120 deg the figure is 70. It is a bound, not a clearance pair: the
 # clearance pairs below still judge every posture, this only keeps the solvers out of the range where
-# they must fail. It is the whole bound (no LIMIT_MARGIN is taken off it: the 10 mm is its margin).
+# they must fail. Inside the bound the pairs can still refuse: check_tool_model.py finds the plug room
+# on link 2 at 72 deg, and 9 mm off at 60 deg, with j4 at -114 deg and j5 near 90 deg. It is the whole
+# bound (no LIMIT_MARGIN is taken off it: the 10 mm is its margin).
 WRIST_J7 = (ARM_L[6], ARM_R[6])
 FLANGE_CAMERA_J7_MAX = np.deg2rad(72.0)
 FLANGE_CAMERA_J4_VALID = np.deg2rad(-114.0)

@@ -69,6 +69,10 @@ MOUNT_HEAD_EXCESS = 0.004      # head: outside the cradle, the cap and the housi
 HALF_TURN = np.diag([-1.0, -1.0, 1.0])
 # Elbow angles (deg) at which the wrist bound is looked at, and the steps of the scan over j5, j6 and j7
 WRIST_SCAN_J4_DEG = (-114.0, -100.0, -60.0)
+# Chassis place (in, room frame; yaw 0) where, in the reset pose, a camera head stands within 50 mm of a hopper
+# wall and nothing else of the robot is near the workcell
+MOUNT_ENV_BASE_IN = (19.0, 69.0)
+REVF2 = ("revf2_a", "revf2_b", "revf2_ab")     # the scoops the stacked camera mount was designed on
 FAILED: list[str] = []
 
 
@@ -191,9 +195,11 @@ def check_dig_exemption(g2_model, ik, tag: str) -> None:
           and not plain.ok() and abs(plain.env_clear - d_floor) < 1e-9 and plain.limits()["env"] == ik.ENV_CLEARANCE,
           f"dig: without the exemption the posture is refused: scoop {d_floor * 1e3:.1f} mm from the bin floor "
           f"(reported {plain.env_clear * 1e3:.1f} mm against {plain.limits()['env'] * 1e3:.0f} mm, {plain.closest['env']})")
-    check(dig.ok() and abs(dig.env_clear - c_other.distance) < 1e-9 and dig.limits()["env"] == c_other.required
+    # the pair with the least margin then: the next workcell pair, or still the floor pair at its new requirement
+    nxt = (c_other.distance, c_other.required) if c_other.margin <= d_floor - DIG_FLOOR_CLEARANCE else (d_floor, DIG_FLOOR_CLEARANCE)
+    check(dig.ok() and abs(dig.env_clear - nxt[0]) < 1e-9 and dig.limits()["env"] == nxt[1]
           and (dig.self_clear, dig.hand_clear) == (plain.self_clear, plain.hand_clear),
-          f"dig: with dig_relax({DIG_FLOOR_CLEARANCE}) it is allowed; the report then holds the next pair, "
+          f"dig: with dig_relax({DIG_FLOOR_CLEARANCE}) it is allowed; the report then holds the pair with the least margin, "
           f"{dig.closest['env']} {dig.env_clear * 1e3:.1f} mm against {dig.limits()['env'] * 1e3:.0f} mm; self and "
           "scoop-to-scoop clearances are unchanged")
     tight = ik.dig_relax(d_floor + 0.005)
@@ -272,6 +278,365 @@ def check_dig_exemption(g2_model, ik, tag: str) -> None:
     g2_model.build_model()      # leave build/g2_workcell.xml as this configuration's own model
 
 
+def _winding(tris: np.ndarray, P: np.ndarray) -> np.ndarray:
+    """Winding number of a closed triangle mesh about each point (1 inside, 0 outside)."""
+    out = np.zeros(len(P))
+    for k in range(0, len(P), 200):
+        p = P[k:k + 200, None, :]
+        a, b, c = tris[None, :, 0] - p, tris[None, :, 1] - p, tris[None, :, 2] - p
+        la, lb, lc = (np.linalg.norm(v, axis=2) for v in (a, b, c))
+        num = np.einsum("ijk,ijk->ij", a, np.cross(b, c))
+        den = (la * lb * lc + np.einsum("ijk,ijk->ij", a, b) * lc + np.einsum("ijk,ijk->ij", b, c) * la
+               + np.einsum("ijk,ijk->ij", c, a) * lb)
+        out[k:k + 200] = (2 * np.arctan2(num, den)).sum(axis=1) / (4 * np.pi)
+    return out
+
+
+class Solids:
+    """A union of closed meshes: how far points are outside it (0 inside), to the spacing of the surface samples."""
+
+    def __init__(self, meshes: list, samples: int = 150000) -> None:
+        import trimesh
+        from scipy.spatial import cKDTree
+
+        self.tris = [np.asarray(mesh.triangles, float) for mesh in meshes]
+        self.tree = cKDTree(np.vstack([np.vstack([trimesh.sample.sample_surface(mesh, samples, seed=0)[0], mesh.vertices])
+                                       for mesh in meshes]))
+
+    def outside(self, P: np.ndarray) -> np.ndarray:
+        dist = self.tree.query(P)[0]
+        inside = np.zeros(len(P), bool)
+        for tris in self.tris:
+            inside |= np.abs(_winding(tris, P)) > 0.5
+        return np.where(inside, 0.0, dist)
+
+
+class Hulls:
+    """A union of convex hulls of point sets: how far points are outside it (0 inside)."""
+
+    def __init__(self, pieces: list[np.ndarray], samples: int = 2000) -> None:
+        import trimesh
+        from scipy.spatial import ConvexHull, cKDTree
+
+        self.eq = [ConvexHull(V).equations for V in pieces]
+        pts = []
+        for V in pieces:
+            hull = trimesh.convex.convex_hull(V)
+            pts += [trimesh.sample.sample_surface(hull, samples, seed=0)[0], hull.vertices]
+        self.tree = cKDTree(np.vstack(pts))
+
+    def gap(self, P: np.ndarray) -> np.ndarray:
+        """Largest plane distance to the nearest hull: at most 0 for a point inside one of them."""
+        return np.min([(P @ eq[:, :3].T + eq[:, 3]).max(axis=1) for eq in self.eq], axis=0)
+
+    def outside(self, P: np.ndarray) -> np.ndarray:
+        return np.where(self.gap(P) <= 1e-9, 0.0, self.tree.query(P)[0])
+
+
+def hull_surface(V: np.ndarray, n: int = 3000) -> np.ndarray:
+    """Points spread over the surface of the convex hull of V, with its corners."""
+    import trimesh
+
+    hull = trimesh.convex.convex_hull(V)
+    return np.vstack([trimesh.sample.sample_surface(hull, n, seed=1)[0], hull.vertices])
+
+
+def check_flange_mount(g2_model, ik, chk, tool: dict, mount: dict, docs: dict) -> None:
+    """G2_CAMERA=flange: the stacked camera mount against its CAD outputs, its pairs and the wrist bound."""
+    import trimesh
+
+    m, d = chk.model, chk.data
+    gname = lambda g: m.geom(g).name                      # noqa: E731
+    bname = lambda g: m.body(m.geom_bodyid[g]).name       # noqa: E731
+    fm = g2_model.flange_mount()
+    parts, man = fm["folder"] / "parts", fm["manifest"]
+    t = fm["plate_t_m"]
+    z = np.array([0.0, 0.0, 1.0])
+    print(f"  flange mount: {fm['folder']}")
+    load = lambda name: trimesh.load(parts / f"{name}.stl", force="mesh")   # noqa: E731
+
+    # ---- the plate thickness, and what it moves
+    check("plate_t" in man.get("stack", {}) and abs(man["stack"]["plate_t"] * 1e-3 - t) < 1e-12
+          and abs(fm["plate_t_measured_mm"] * 1e-3 - t) < 5e-5 and 0.002 < t < 0.03,
+          f"plate thickness {t * 1e3:g} mm is the CAD manifest's stack.plate_t, and the mast's own clamped faces are "
+          f"{fm['plate_t_measured_mm']:.3f} mm apart")
+    q, _ = carry_posture(chk, ik, g2_model)
+    chk.set_q(q)
+    for s in "rl":
+        raw = json.loads(g2_model.tool_proxy_path(s).read_text())      # the scoop file itself: no plate
+        S = g2_model.tool_side_map(raw, s)
+        end = m.body(f"arm_{s}_end_link").id
+        at = lambda key: S @ np.array(raw["tcp"][key]["xyz_m"])       # noqa: E731
+        want = {"tcp_": at("lip_centre"), "bowl_centre_": at("bowl_centre"), "bowl_front_": at("ramp_start_centre"),
+                "bowl_rear_": 2 * at("bowl_centre") - at("ramp_start_centre")}
+        moved = {n: np.array(m.site(f"{n}{s}").pos) - p for n, p in want.items()}
+        frame = g2_model.bowl_frame(s)
+        by_call = [g2_model.tool_tcp(g2_model.load_tool_proxy(s), s)[0] - want["tcp_"], frame["lip_centre"] - want["tcp_"],
+                   frame["floor_centre"] - want["bowl_centre_"], frame["floor_front"] - want["bowl_front_"],
+                   frame["floor_rear"] - want["bowl_rear_"]]
+        pay = raw["payload_for_the_sim"]
+        com = np.array(m.body(f"tool_{s}").ipos) - S @ np.array(pay["tool_com_m"])
+        struck = S @ (np.array(docs[s]["payload_for_the_sim"]["struck_centroid_m"]) - np.array(pay["struck_centroid_m"]))
+        pieces = all(same_hull(local_vertices(m, g), np.array(p["vertices_m"]) @ S.T + t * z)
+                     for g, p in zip(tool[s], raw["pieces"]))
+        Rw = d.xmat[end].reshape(3, 3)
+        world = d.site_xpos[m.site(f"tcp_{s}").id] - (d.xpos[end] + Rw @ want["tcp_"])
+        check(all(np.allclose(v, t * z, atol=1e-9) for v in list(moved.values()) + by_call + [com, struck]) and pieces
+              and np.allclose(world, t * Rw[:, 2], atol=1e-9) and abs(np.linalg.norm(world) - t) < 1e-9
+              and docs[s]["camera_plate"]["thickness_m"] == t
+              and abs(m.body(f"tool_{s}").mass[0] - pay["tool_mass_kg"]) < 1e-9,
+              f"{s}: against the scoop file without the plate, tcp_{s} and the three bowl sites, tool_tcp() and "
+              f"bowl_frame(), the scoop's {len(tool[s])} pieces, its centre of mass and the struck centroid are all "
+              f"{t * 1e3:g} mm further along the tool axis, and nowhere else (in the world: "
+              f"{np.linalg.norm(world) * 1e3:.4f} mm along the flange axis); mass and inertia as the file")
+
+    # ---- geometry against the CAD files, in the world pose
+    kinds = {k: [g for g in mount["r"] if chk.mount_kind(g) == k] for k in ik.MOUNT_KINDS}
+    check(all(sorted(gname(g) for g in mount[s]) == sorted(f"{ik.MOUNT_GEOM}{s}_{k}_{i}" for k in kinds for i in range(len(kinds[k])))
+              and all(m.geom_bodyid[g] == m.body(f"arm_{s}_end_link").id for g in mount[s]) for s in "rl")
+          and all(kinds[k] for k in kinds) and tuple(kinds) == g2_model.MOUNT_PIECES,
+          "mount pieces on both arm_*_end_link, named by kind: " + ", ".join(f"{len(v)} {k}" for k, v in kinds.items()))
+    zoff = (man["camera_centre_E"][2] - man["camera_centre_G"][2]) * 1e-3
+    to_end = lambda P: np.c_[-P[:, 1], P[:, 0], P[:, 2]] * 1e-3 + [0.0, 0.0, zoff]     # noqa: E731  G (mm) -> end link (m)
+    cad = {"plate": [load("mast")], "head": [load(n) for n in g2_model.FLANGE_MOUNT["head_parts"]]}
+    plug_pts = np.load(parts / g2_model.FLANGE_MOUNT["plug_points"][0])[g2_model.FLANGE_MOUNT["plug_points"][1]]
+    samples = {k: np.vstack([np.vstack([trimesh.sample.sample_surface(mesh, 20000, seed=2)[0], mesh.vertices]) for mesh in v])
+               for k, v in cad.items()}
+    samples["plug"] = plug_pts
+    for s in "rl":
+        end = m.body(f"arm_{s}_end_link").id
+        Rw, pw = d.xmat[end].reshape(3, 3), d.xpos[end]
+        turn = np.eye(3) if s == "r" else HALF_TURN
+        gaps = {}
+        for k in kinds:
+            hulls = Hulls([world_vertices(m, d, g) for g in mount[s] if chk.mount_kind(g) == k], samples=10)
+            gaps[k] = float(hulls.gap((to_end(samples[k]) @ turn.T) @ Rw.T + pw).max())
+        check(max(gaps.values()) < 2e-5,
+              f"{s}: in the world (carry posture) every point of the CAD parts lies inside the model's pieces"
+              + ("" if s == "r" else ", the CAD turned half a turn about the tool axis")
+              + ": mast, cradle + cap + housing, plug (" + ", ".join(f"{k} {len(samples[k])} points, worst "
+                                                                      f"{v * 1e6:+.0f} um" for k, v in gaps.items()) + ")")
+    # how far the pieces stand outside the real parts (right arm, end-link frame)
+    in_cad = lambda mesh: trimesh.Trimesh(to_end(np.asarray(mesh.vertices)), mesh.faces, process=False)   # noqa: E731
+    real = {k: Solids([in_cad(mesh) for mesh in v]) for k, v in cad.items()}
+    surf = {k: np.vstack([hull_surface(local_vertices(m, g)) for g in kinds[k]]) for k in kinds}
+    out = {k: real[k].outside(surf[k]) for k in ("plate", "head")}
+    ext = np.asarray(cad["plate"][0].vertices)[:, 0]
+    slices = Hulls([to_end(V * 1e3) for V in g2_model._slabs(parts / "mast.stl", axis=0,
+                                                              cuts_mm=tuple(np.arange(ext.min() + 1.0, ext.max(), 1.0)))])
+    bridge = slices.outside(surf["plate"])
+    i, j = int(out["plate"].argmax()), int(bridge.argmax())
+    behind = (surf["plate"][:, 2] < -1e-4) & (surf["plate"][:, 1] > g2_model.FLANGE_MOUNT["cuts_mm"][1] * 1e-3)
+    check(bridge.max() <= MOUNT_PLATE_BRIDGE and out["head"].max() <= MOUNT_HEAD_EXCESS,
+          f"how far the hulls stand outside the real parts: plate with mast at most {bridge.max() * 1e3:.1f} mm outside "
+          f"its own cross-sections (limit {MOUNT_PLATE_BRIDGE * 1e3:g}; at {np.round(surf['plate'][j] * 1e3).tolist()} mm "
+          f"in the end link) and {out['plate'].max() * 1e3:.1f} mm outside the solid, which is where a piece closes "
+          f"over a hole or a channel (at {np.round(surf['plate'][i] * 1e3).tolist()}: the centre bore inside the stack; on "
+          f"the mast behind the flange face, toward the wrist, {out['plate'][behind].max() * 1e3:.1f} mm); head at most "
+          f"{out['head'].max() * 1e3:.1f} mm outside cradle, cap and housing (limit {MOUNT_HEAD_EXCESS * 1e3:g})")
+    # the plug: two boxes with no point outside the CAD's L
+    plug_end = to_end(plug_pts)
+    seg = [(a, b) for a in plug_end for b in plug_end]
+
+    def off_shape(c: np.ndarray) -> float:
+        best = np.inf
+        for a, b in seg:
+            ab = b - a
+            u = 0.0 if not ab.any() else np.clip((c - a) @ ab / (ab @ ab), 0.0, 1.0)
+            best = min(best, float(np.linalg.norm(c - a - u * ab)))
+        return best
+
+    corners = np.vstack([hull_corners(local_vertices(m, g)) for g in kinds["plug"]])
+    vol = sum(float(trimesh.convex.convex_hull(local_vertices(m, g)).volume) for g in kinds["plug"])
+    worst = max(off_shape(c) for c in corners)
+    check(len(kinds["plug"]) == 2 and worst < 2e-6,
+          f"plug room: the right-angle plug's L as {len(kinds['plug'])} boxes; every box corner is a corner or on an "
+          f"edge of the CAD's shape (worst {worst * 1e6:.1f} um), so nothing is filled in ({vol * 1e9:.0f} mm3)")
+    # the other cradle version and the camera body inside the head
+    head = Hulls([local_vertices(m, g) for g in kinds["head"]], samples=10)
+    alt = {n: float(head.gap(to_end(np.asarray(load(n).vertices))).max()) for n in ("cradle_b", "ref_camera_body")
+           if (parts / f"{n}.stl").exists()}
+    check(all(v < 1e-4 for v in alt.values()),
+          "head: the larger outline of the two cradle versions; the other one and the camera body lie inside it ("
+          + ", ".join(f"{k} {v * 1e3:+.2f} mm" for k, v in alt.items()) + ")")
+    # the spaces that must stay open
+    ft = np.zeros(6)
+    for s in "rl":
+        body = [g for g in tool[s] if not gname(g).endswith("_mount")]
+        bar = [g for g in mount[s] if chk.mount_kind(g) != "plate"
+               or np.hypot(*local_vertices(m, g)[:, :2].T).min() > g2_model.FLANGE_MOUNT["cuts_mm"][1] * 1e-3 - 1e-6]
+        to_scoop, ga, gb = min((mujoco.mj_geomDistance(m, d, a, b, 1.0, ft), a, b) for a in mount[s] for b in body)
+        l7 = [g for g in chk.robot_geoms if bname(g) == f"arm_{s}_link7"]
+        l6 = [g for g in chk.robot_geoms if bname(g) == f"arm_{s}_link6"]
+        to_l7 = min(mujoco.mj_geomDistance(m, d, a, b, 1.0, ft) for a in bar for b in l7)
+        arm = ik.ARM_R if s == "r" else ik.ARM_L
+        lo6, hi6 = m.jnt_range[m.joint(arm[5]).id]
+        to_l6 = 1.0
+        for a6 in np.linspace(lo6, hi6, 13):
+            for a7 in np.linspace(-ik.FLANGE_CAMERA_J7_MAX, ik.FLANGE_CAMERA_J7_MAX, 13):
+                chk.set_q({arm[5]: float(a6), arm[6]: float(a7)})
+                to_l6 = min(to_l6, min(mujoco.mj_geomDistance(m, d, a, b, 1.0, ft) for a in mount[s] for b in l6))
+        chk.set_q(q)
+        check(to_scoop > 0.02 and to_l7 > 0.0 and to_l6 > ik.MOUNT_OWN_ARM_CLEARANCE,
+              f"{s}: the spaces stay open: mount to the scoop body {to_scoop * 1e3:.1f} mm ({gname(ga)} x {gname(gb)}), "
+              "mast beyond the neck, head "
+              f"and plug to the collision hull of link 7 {to_l7 * 1e3:.1f} mm (not a pair: bolted to it), mount to link 6 "
+              f"over the whole j6 range and |j7| up to the bound {to_l6 * 1e3:.1f} mm or more")
+
+    # ---- mass
+    inr = g2_model.flange_mount_inertial()
+    own = json.loads((fm["folder"] / "checks.json").read_text())["stack"]["mount_itself"]
+    com_cad = to_end(np.array([own["centre_of_mass_G"]], float))[0]
+    rest = next((r for r in inr["parts"] if r["name"].startswith("screws")), None)
+    for s in "rl":
+        b = m.body(f"{ik.MOUNT_BODY}{s}")
+        turn = np.eye(3) if s == "r" else HALF_TURN
+        Im = body_inertia(m, b.id)
+        check(b.parentid[0] == m.body(f"arm_{s}_end_link").id and abs(b.mass[0] - own["total_kg"]) < 1e-9
+              and np.allclose(b.ipos, turn @ com_cad, atol=1e-9) and np.all(b.inertia > 0)
+              and np.abs(Im - turn @ inr["inertia"] @ turn.T).max() < 1e-9
+              and abs(sum(r["mass"] for r in inr["parts"]) - own["total_kg"]) < 1e-9
+              and all(abs(r["mass"] - own["mass_kg"][r["name"]]) < 1e-9 for r in inr["parts"] if r is not rest),
+              f"{s}: mount with camera {b.mass[0]:.3f} kg at {np.round(b.ipos, 4).tolist()} m in the end link (the CAD's "
+              f"total and centre of mass), principal inertia {np.round(b.inertia, 6).tolist()} kg m2")
+    print("  mount mass by part: " + ", ".join(f"{r['name']} {r['mass'] * 1e3:.0f} g" for r in inr["parts"])
+          + "; ASSUMED: the camera's mass is the CAD's estimate and it is spread evenly over the housing box (not "
+          "weighed, not measured)" + (f"; the rest is a point mass at {np.round(rest['com'] * 1e3).tolist()} mm, the "
+                                      "place that gives the CAD's centre of mass" if rest else ""))
+
+    # ---- the clearance pairs and their requirements
+    pairs = {frozenset(p): chk.required[p] for p in chk.self_pairs}
+    hand = {frozenset(p) for p in chk.hand_pairs}
+    envp = {p: chk.required[p] for p in chk.env_pairs()}
+    body_geoms = [g for g in chk.robot_geoms if ik._side(bname(g)) == "B"]
+    check((ik.MOUNT_ENV_CLEARANCE, ik.MOUNT_OTHER_CLEARANCE, ik.MOUNT_OWN_ARM_CLEARANCE) == (0.05, 0.02, 0.01),
+          "requirements of the mount's pairs: 50 mm to the workcell, 20 mm to the other arm, its scoop, its mount and the "
+          "body, 10 mm to its own arm's links")
+    for s in "rl":
+        o = "l" if s == "r" else "r"
+        link = {k: [g for g in chk.robot_geoms if bname(g) == f"arm_{s}_link{k}"] for k in range(1, 8)}
+        own_links = [g for k in range(1, 7) for g in link[k]]
+        other = [g for g in chk.robot_geoms if bname(g).startswith(f"arm_{o}")]      # links 1 to 7, scoop and mount
+        need = lambda A, B, v: all(pairs.get(frozenset((a, b))) == v for a in A for b in B)   # noqa: E731
+        check(set(mount[s]) <= set(chk.robot_geoms) and all(chk.attachment(g) == "mount" and chk.hand_side(g) is None
+                                                             for g in mount[s])
+              and all(envp.get((a, b)) == ik.MOUNT_ENV_CLEARANCE for a in mount[s] for b in chk.env_geoms)
+              and need(mount[s], own_links, ik.MOUNT_OWN_ARM_CLEARANCE)
+              and need(mount[s], other + body_geoms, ik.MOUNT_OTHER_CLEARANCE)
+              and set(tool[o] + mount[o]) <= set(other) and all(link[k] for k in link),
+              f"{s}: each of the {len(mount[s])} mount pieces (plate, head, plug) is paired with every workcell geom "
+              f"({len(chk.env_geoms)}) at 50 mm, its own links 1 to 6 ({len(own_links)}) at 10 mm, and the other arm with "
+              f"its scoop and its mount ({len(other)}) and the body ({len(body_geoms)}) at 20 mm")
+        check(not any(frozenset((a, b)) in set(pairs) | hand for a in mount[s] for b in tool[s] + link[7] + mount[s])
+              and all(m.body_weldid[m.geom_bodyid[g]] == m.body(f"arm_{s}_link7").id for g in mount[s]),
+              f"{s}: not paired with its own scoop, with link 7 or with itself: bolted together, in contact by design")
+
+    # really in force: postures that only the mount's pairs refuse
+    for s in "rl":
+        arm = ik.ARM_R if s == "r" else ik.ARM_L
+        own_pairs = [p for p in chk.self_pairs if chk.mount_requirement(*p) == ik.MOUNT_OWN_ARM_CLEARANCE
+                     and set(p) & set(mount[s])]
+        rng = np.array([m.jnt_range[m.joint(n).id] for n in arm])
+        scan = {}
+        seen = dict(allowed=None, refused=None)
+        for j4 in WRIST_SCAN_J4_DEG:
+            for j7 in (0, 20, 40, 60, 72, 76, 80, 84, 88):
+                low = (1.0, None, "")
+                for sign in ((1,) if j7 == 0 else (1, -1)):
+                    for j5 in np.linspace(rng[4, 0], rng[4, 1], 9):
+                        for j6 in np.linspace(rng[5, 0], rng[5, 1], 7):
+                            qq = {**{n: 0.0 for n in arm}, arm[3]: float(np.deg2rad(j4)), arm[4]: float(j5),
+                                  arm[5]: float(j6), arm[6]: float(np.deg2rad(sign * j7))}
+                            chk.set_q(qq)
+                            if chk.coupled_violation() > 0:
+                                continue
+                            dist, pair = chk.min_distance(own_pairs, 1.0)
+                            if dist < low[0]:
+                                low = (dist, qq, chk.pair_names(pair))
+                            if seen["allowed"] is None and ik.MOUNT_OWN_ARM_CLEARANCE + 5e-4 < dist < ik.SELF_CLEARANCE - 5e-4:
+                                seen["allowed"] = qq
+                            if seen["refused"] is None and 5e-4 < dist < ik.MOUNT_OWN_ARM_CLEARANCE - 5e-4:
+                                seen["refused"] = qq
+                scan[(j4, j7)] = low
+        chk.set_q({n: 0.0 for n in arm})
+        for j4 in WRIST_SCAN_J4_DEG:
+            print(f"  {s}: mount to its own arm, elbow j4 {j4:g} deg, least over j5 x j6 (9 x 7, other joints 0), by |j7|: "
+                  + ", ".join(f"{j7} deg {scan[(j4, j7)][0] * 1e3:+.1f} mm" for j7 in (0, 20, 40, 60, 72, 76, 80, 84, 88))
+                  + f"; at 72: {scan[(j4, 72)][2]}")
+        results = {}
+        for label, qq in seen.items():
+            if qq is None:
+                continue
+            chk.set_q(qq)
+            c = chk.clearance(own_pairs, 1.0)
+            results[label] = (c.distance, c.required, c.ok(), abs(c.distance - chk.min_distance(own_pairs, 1.0)[0]) < 1e-12)
+        chk.set_q({n: 0.0 for n in arm})
+        check(set(results) == {"allowed", "refused"} and results["allowed"][2] and not results["refused"][2]
+              and all(r[1] == ik.MOUNT_OWN_ARM_CLEARANCE and r[3] for r in results.values()),
+              f"{s}: own arm: the mount " + (f"{results['allowed'][0] * 1e3:.1f} mm from its own arm's links is allowed "
+              f"(above 10, under the general 20 mm) and {results['refused'][0] * 1e3:.1f} mm is refused, both reported as "
+              "the true distance against 10 mm" if len(results) == 2 else "postures not found in the scan"))
+        beyond = scan[(WRIST_SCAN_J4_DEG[0], 88)][0]
+        check(beyond < 0.0, f"{s}: elbow folded ({WRIST_SCAN_J4_DEG[0]:g} deg) and the wrist at the joint's own limit: the "
+                            f"mount is {beyond * 1e3:.1f} mm into its own arm ({scan[(WRIST_SCAN_J4_DEG[0], 88)][2]}): what "
+                            "the wrist bound keeps the solvers away from")
+    chk.set_q(q)
+    cross = [p for p in chk.self_pairs if chk.mount_requirement(*p) == ik.MOUNT_OTHER_CLEARANCE
+             and "B" not in (ik._side(bname(p[0])), ik._side(bname(p[1])))]
+    rest_pairs = sorted(set(chk.self_pairs) - set(cross))
+    qc, turned, c = dict(q), 0, chk.clearance(cross, 1.0)
+    while c.distance >= ik.MOUNT_OTHER_CLEARANCE - 0.001 and turned < 72:
+        turned += 1
+        for j in (3, 5):          # elbow and wrist pitch together bring the two camera heads toward each other
+            qc[ik.ARM_R[j]] = q[ik.ARM_R[j]] + np.deg2rad(turned)
+            qc[ik.ARM_L[j]] = q[ik.ARM_L[j]] + MIRROR_SIGNS[j] * np.deg2rad(turned)
+        chk.set_q(qc)
+        c = chk.clearance(cross, 1.0)
+    rep = ik.evaluate_multi(chk, qc)
+    check(0.0 < c.distance < ik.MOUNT_OTHER_CLEARANCE and c.required == ik.MOUNT_OTHER_CLEARANCE
+          and chk.clearance(rest_pairs, 1.0).ok() and rep.hand_clear >= rep.limits()["hand"] and rep.coupled == 0.0
+          and not rep.ok() and abs(rep.self_clear - c.distance) < 1e-9 and ik.MOUNT_GEOM in rep.closest["self"],
+          f"other arm: joints 4 and 6 of both arms turned {turned} deg from carry: {chk.pair_names(c.pair)} {c.distance * 1e3:.1f} mm "
+          f"is refused at 20 mm, and it is the only thing wrong (every other self pair and the scoops are clear)")
+    # the reset pose beside the hopper: only a camera head is within 50 mm of the workcell
+    qe = {**q, **{n: 0.0 for n in ik.BODY}, **ik.RESET_POSE, "base_x": MOUNT_ENV_BASE_IN[0] * g2_model.IN,
+          "base_y": MOUNT_ENV_BASE_IN[1] * g2_model.IN, "base_yaw": 0.0}
+    rep = ik.evaluate_multi(chk, qe)
+    allm = set(mount["r"] + mount["l"])
+    c_mount = chk.clearance([p for p in chk.env_pairs() if p[0] in allm], 1.0)
+    c_rest = chk.clearance([p for p in chk.env_pairs() if p[0] not in allm], 1.0)
+    check(0.0 < c_mount.distance < ik.MOUNT_ENV_CLEARANCE and c_mount.required == ik.MOUNT_ENV_CLEARANCE and c_rest.ok()
+          and rep.self_clear >= rep.limits()["self"] and rep.hand_clear >= rep.limits()["hand"] and not rep.ok()
+          and abs(rep.env_clear - c_mount.distance) < 1e-9 and ik.MOUNT_GEOM in rep.closest["env"],
+          f"workcell: reset pose with the chassis at {MOUNT_ENV_BASE_IN} in: {chk.pair_names(c_mount.pair)} "
+          f"{c_mount.distance * 1e3:.1f} mm is refused at 50 mm, and it is the only thing wrong (every other workcell pair "
+          f"has {c_rest.distance * 1e3:.0f} mm or more)")
+    chk.set_q(q)
+
+    # ---- the wrist bound
+    names = ik.BODY + ik.ARM_R + ik.ARM_L
+    lo, hi = ik.bounds(m, names)
+    rng = np.array([m.jnt_range[m.joint(n).id] for n in names])
+    w = np.array([n in ik.WRIST_J7 for n in names])
+    plain_hi = np.array([min(h, ik.SHOULDER_J2_MAX) if n in ik.SHOULDER_J2 else h
+                         for n, h in zip(names, rng[:, 1] - ik.LIMIT_MARGIN)])
+    j7 = float(np.deg2rad(72.0))
+    qx = {**q, ik.ARM_R[6]: float(np.deg2rad(80.0)), ik.ARM_L[6]: float(np.deg2rad(-85.0))}
+    solved = ik.solve_multi(chk, {}, qx, {n: q[n] for n in q if n not in ik.ARM_R + ik.ARM_L},
+                            joints=ik.ARM_R + ik.ARM_L, max_nfev=2)
+    chk.set_q(q)
+    check(ik.has_flange_camera(m) and w.sum() == 2 and ik.FLANGE_CAMERA_J7_MAX == j7
+          and np.allclose(hi[w], j7, atol=1e-12) and np.allclose(lo[w], -j7, atol=1e-12)
+          and np.all(rng[w, 1] - ik.LIMIT_MARGIN > j7) and np.all(rng[w, 0] + ik.LIMIT_MARGIN < -j7)
+          and np.allclose(lo[~w], rng[~w, 0] + ik.LIMIT_MARGIN) and np.allclose(hi[~w], plain_hi[~w])
+          and all(abs(solved[n]) <= j7 + 1e-12 for n in ik.WRIST_J7)
+          and abs(ik.wrist_excess(m, qx) - np.deg2rad(13.0)) < 1e-12 and ik.wrist_excess(m, q) == 0.0,
+          f"wrist bound: ik.bounds() gives both arms' joint 7 exactly -72 .. +72 deg (the joint itself: "
+          f"{np.rad2deg(rng[w][0, 0]):.1f} .. {np.rad2deg(rng[w][0, 1]):.1f}) and leaves every other bound as it was; a "
+          f"solve seeded at 80 / -85 deg returns {np.rad2deg(solved[ik.ARM_R[6]]):.1f} / "
+          f"{np.rad2deg(solved[ik.ARM_L[6]]):.1f} deg; wrist_excess() reports the 13 deg of that seed")
+
+
 def render(model, data, tag: str, lookat: np.ndarray) -> list[Path]:
     import imageio.v3 as iio
 
@@ -303,7 +668,7 @@ def run_one() -> bool:
     bname = lambda g: m.body(m.geom_bodyid[g]).name       # noqa: E731
     tool = {s: [g for g in range(m.ngeom) if gname(g).startswith(f"{ik.TOOL_GEOM}{s}_")] for s in "rl"}
     cam = {s: [g for g in range(m.ngeom) if gname(g).startswith(f"{ik.CAMERA_GEOM}{s}_")] for s in "rl"}
-    mount = {s: [g for g in range(m.ngeom) if gname(g).startswith(f"{ik.MOUNT_GEOM}{s}_")] for s in "rl"}
+    fmount = {s: [g for g in range(m.ngeom) if gname(g).startswith(f"{ik.MOUNT_GEOM}{s}_")] for s in "rl"}
     flange = g2_model.CAMERA == "flange"
     mount_mass = g2_model.flange_mount_inertial()["mass"] if flange else 0.0
     robot, env = set(chk.robot_geoms), set(chk.env_geoms)
@@ -318,7 +683,7 @@ def run_one() -> bool:
 
     if g2_model.HAS_GRIPPER:
         grip = {s: [g for g in chk.robot_geoms if bname(g).startswith(f"gripper_{s}")] for s in "rl"}
-        check(not tool["r"] and not tool["l"] and not cam["r"] and not cam["l"] and not mount["r"] and not mount["l"]
+        check(not tool["r"] and not tool["l"] and not cam["r"] and not cam["l"] and not fmount["r"] and not fmount["l"]
               and not ik.has_flange_camera(m), "no scoop, forearm camera or flange mount geoms")
         check(all(chk.hand_side(g) == s.upper() for s in "rl" for g in grip[s]) and
               len(hand) == len(grip["r"]) * len(grip["l"]) > 0,
@@ -356,8 +721,8 @@ def run_one() -> bool:
         other_arm = [g for g in chk.robot_geoms if bname(g).startswith(f"arm_{o}") and g not in tool[o]]
         own = {k: [g for g in chk.robot_geoms if bname(g) == f"arm_{s}_link{k}" and g not in cam[s]]
                for k in range(1, 8)}
-        check(not any(frozenset((a, b)) in pairs | hand for a in tool[s] for b in mount[s]),
-              f"{s}: the scoop is not paired with the camera mount of its own flange ({len(mount[s])} pieces: "
+        check(not any(frozenset((a, b)) in pairs | hand for a in tool[s] for b in fmount[s]),
+              f"{s}: the scoop is not paired with the camera mount of its own flange ({len(fmount[s])} pieces: "
               + ("bolted together, the adapter lies on the plate)" if flange else "none in this model)"))
         held = [g for k in range(1, 7) for g in own[k]] + cam[s]
         groups = own_arm_groups(chk, ik, s)
@@ -455,13 +820,13 @@ def run_one() -> bool:
           f"{ik.SELF_CLEARANCE * 1e3:.0f} mm, {len(wrist_all)} camera x own wrist pairs "
           f"{ik.CAMERA_WRIST_CLEARANCE * 1e3:.0f} mm, {len(own_mount)} flange mount x own arm pairs "
           f"{ik.MOUNT_OWN_ARM_CLEARANCE * 1e3:.0f} mm")
-    check(all(m.geom_contype[g] == 1 and m.geom_conaffinity[g] == 2 for s in "rl" for g in tool[s] + cam[s] + mount[s]),
+    check(all(m.geom_contype[g] == 1 and m.geom_conaffinity[g] == 2 for s in "rl" for g in tool[s] + cam[s] + fmount[s]),
           "scoop and camera pieces collide with the workcell in the physics replay (contype 1, conaffinity 2)")
     if not flange:
         lo, hi = ik.bounds(m, ik.ARM_R + ik.ARM_L)
         rng = np.array([m.jnt_range[m.joint(n).id] for n in ik.ARM_R + ik.ARM_L])
         w = [i for i, n in enumerate(ik.ARM_R + ik.ARM_L) if n in ik.WRIST_J7]
-        check(not mount["r"] and not mount["l"] and not ik.has_flange_camera(m) and len(w) == 2
+        check(not fmount["r"] and not fmount["l"] and not ik.has_flange_camera(m) and len(w) == 2
               and np.allclose(lo[w], rng[w, 0] + ik.LIMIT_MARGIN) and np.allclose(hi[w], rng[w, 1] - ik.LIMIT_MARGIN)
               and ik.wrist_excess(m, {n: 1.5 for n in ik.WRIST_J7}) == 0.0 and "camera_plate" not in docs["r"],
               f"no flange camera mount without G2_CAMERA=flange: no fmnt_ geoms, the scoop file is used as it is, the "
@@ -469,7 +834,7 @@ def run_one() -> bool:
 
     if flange:
         check(not cam["r"] and not cam["l"], "no forearm camera geoms with G2_CAMERA=flange")
-        check_flange_mount(g2_model, ik, chk, tool, mount, docs)
+        check_flange_mount(g2_model, ik, chk, tool, fmount, docs)
     elif g2_model.CAMERA:
         man, parts = g2_model.load_camera_parts()
         for s in "rl":
@@ -561,16 +926,16 @@ def run_one() -> bool:
     check(worst < 1e-3, "left scoop pieces are the mirror image, across the robot's mid-plane, of "
                         + ("the right ones" if same else "the left file's scoop on the right flange")
                         + f" (worst {worst * 1e3:.3f} mm)")
-    if mount["r"]:
+    if fmount["r"]:
         # half a turn with the flange, not a mirror: the mirror image of the right mount, carried by the right
         # flange, differs from the left one exactly in the pieces that are not symmetric (the plug)
         end_l = m.body("arm_l_end_link").id
         in_end = lambda g, e: (world_vertices(m, d, g) - d.xpos[e]) @ d.xmat[e].reshape(3, 3)   # noqa: E731
         turned = max(float(np.abs(np.sort(in_end(a, end_r) @ HALF_TURN, axis=0) - np.sort(in_end(b, end_l), axis=0)).max())
-                     for a, b in zip(mount["r"], mount["l"]))
+                     for a, b in zip(fmount["r"], fmount["l"]))
         mirrored = {gname(a).split("_")[2]: float(np.abs(np.sort(in_end(a, end_r) @ np.diag([1.0, -1.0, 1.0]), axis=0)
                                                          - np.sort(in_end(b, end_l), axis=0)).max())
-                    for a, b in zip(mount["r"], mount["l"]) if gname(a).split("_")[2] != "plate"}
+                    for a, b in zip(fmount["r"], fmount["l"]) if gname(a).split("_")[2] != "plate"}
         check(turned < 1e-6 and mirrored["plug"] > 0.02,
               f"left camera mount = the right one turned half a turn about the tool axis (worst {turned * 1e3:.4f} mm); "
               f"it is not the scoop file's mirror (x, -y, z), which would put the plug {mirrored['plug'] * 1e3:.0f} mm off")
@@ -719,7 +1084,8 @@ def main() -> int:
         ok = run_one()
         print("TOOL_MODEL_OK", ok)
         return 0 if ok else 1
-    configs = [("omnipicker", "")] + [(t, c) for t in scoop_tools() for c in ("", "forearm")]
+    configs = [("omnipicker", "")] + [(t, c) for t in scoop_tools() for c in
+                                      ("", "forearm") + (("flange",) if t in REVF2 else ())]
     results = []
     for tool, cam in configs:                    # one process at a time: the tool is fixed when g2_model is imported
         env = {**os.environ, "G2_TOOL": tool, "G2_CAMERA": cam}
