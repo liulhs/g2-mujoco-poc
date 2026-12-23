@@ -34,6 +34,11 @@ GRIPPER_TIME = 1.0      # s per open/close
 SETTLE_TIME = 0.15      # s hold at each waypoint
 KP, KV = 30000.0, 2500.0  # waist/leg servo gains (stiff high-ratio actuators)
 MOTION_OUT = os.environ.get("MOTION_OUT", "")
+# SIMULATION ONLY, off by default: lead the arm servos' targets by kv / kp times the planned joint speed. Together
+# with MAX_JOINT_SPEED above 0.5 rad/s it is for studies in this replay; the GDK runner keeps its own 0.5 rad/s.
+ARM_VELOCITY_FF = os.environ.get("ARM_VELOCITY_FF", "0") == "1"
+MAX_JOINT_ACCEL = float(os.environ.get("MAX_JOINT_ACCEL", "3.0"))   # rad/s^2, smooth runs (plans with timing.smooth)
+CORNER = 0.4                    # share of the shorter neighbouring leg over which a waypoint corner is rounded
 VIDEO_FPS = 30
 # kg of product in each scoop of a scoop plan, held from the start to the end (the worst case: the real load
 # is there only between the dig and the dump). It sits at the centroid of a struck-full bowl and, unlike the
@@ -104,7 +109,7 @@ def _smooth_inv(y: float) -> float:
     return 0.5 * (lo + hi)
 
 
-def schedule(wps: list[dict], joints: list[str]) -> list[tuple]:
+def schedule(wps: list[dict], joints: list[str], smooth: bool = False) -> list[tuple]:
     """Piecewise timing: duration of each move = max joint travel / speed (min MIN_MOVE_TIME).
 
     Waypoints sharing a ``combo_group`` (arms moving during a chassis leg) form ONE smooth move:
@@ -148,15 +153,34 @@ def schedule(wps: list[dict], joints: list[str]) -> list[tuple]:
             dur = max(MIN_MOVE_TIME, 1.5 * busy)   # 1.5: smoothstep peak-speed factor
         dur /= min(float(w.get("speed_scale", 1.0)) for w in wps[i:j])   # a plan may slow a move (scoop dig)
         if len(qs) == 1:
+            if smooth:       # ease-in / ease-out peak acceleration 6 dq / T^2 stays under the limit
+                dur = max(dur, float(np.sqrt(6.0 * np.max(np.abs(qs[0] - q_prev)) / MAX_JOINT_ACCEL)))
             t += dur
             keys.append((t, qs[0], wps[i]["name"]))
         else:
             t0, total = t, sum(arm_t) or 1.0
-            s0 = 0.0
-            for k, (q, w) in enumerate(zip(qs, wps[i:j])):
-                s1 = 1.0 if k == len(qs) - 1 else s0 + arm_t[k] / total
-                keys.append((t0 + dur * _smooth_inv(s1), q, w["name"], (t0, t0 + dur, s0, s1)))
-                s0 = s1
+
+            def group_keys(dur: float) -> list[tuple]:
+                out, s0 = [], 0.0
+                for k, (q, w) in enumerate(zip(qs, wps[i:j])):
+                    s1 = 1.0 if k == len(qs) - 1 else s0 + arm_t[k] / total
+                    key = (t0 + dur * _smooth_inv(s1), q, w["name"], (t0, t0 + dur, s0, s1))
+                    out.append(key + (True,) if smooth else key)
+                    s0 = s1
+                return out
+
+            gk = group_keys(dur)
+            if smooth:       # rounded corners (target_at): measure the joint acceleration and stretch the run to the limit
+                for _ in range(2):
+                    probe = [(t0, q_prev, "")] + gk
+                    ts = np.arange(t0, t0 + dur + 1e-9, 0.004)
+                    qq = np.array([target_at(probe, float(x))[0] for x in ts])
+                    acc = float(np.max(np.abs(qq[2:] - 2 * qq[1:-1] + qq[:-2])) / 0.004 ** 2) if len(qq) > 2 else 0.0
+                    if acc <= MAX_JOINT_ACCEL:
+                        break
+                    dur *= float(np.sqrt(acc / MAX_JOINT_ACCEL)) * 1.02
+                    gk = group_keys(dur)
+            keys.extend(gk)
             t = t0 + dur
         t += SETTLE_TIME
         keys.append((t, qs[-1], wps[j - 1]["name"]))
@@ -188,13 +212,44 @@ def scoop_views(model, wps: list[dict], cam) -> tuple[dict, dict, list, float]:
     return views, view_of, [], 0.0
 
 
+def _corner_q(keys: list, i: int, sg: float) -> np.ndarray:
+    """Posture at path parameter sg on the leg into keys[i] of a smooth run: the straight joint line between
+    the two waypoints, with the corner at each inner waypoint rounded by a parabola over CORNER of the shorter
+    neighbouring leg, so that the joint velocity has no step there. The rounded path stays inside the triangle
+    of the three waypoints."""
+    k0, k1 = keys[i - 1], keys[i]
+    g, q0, q1 = k1[3], k0[1], k1[1]
+    s0, s1 = g[2], g[3]
+    ds = s1 - s0
+    if ds < 1e-9:
+        return q1
+    sg = min(max(sg, s0), s1)
+    v = (q1 - q0) / ds
+    if i + 1 < len(keys) and len(keys[i + 1]) > 4 and keys[i + 1][3][:2] == g[:2]:      # corner at the leg's end
+        ds2 = keys[i + 1][3][3] - s1
+        b, u = CORNER * min(ds, ds2), sg - s1
+        if b > 1e-9 and u > -b:
+            return q1 + v * u + ((keys[i + 1][1] - q1) / ds2 - v) * (u + b) ** 2 / (4 * b)
+    if len(k0) > 4 and k0[3][:2] == g[:2] and i >= 2:                                   # corner at its start
+        dsp = s0 - k0[3][2]
+        b, u = CORNER * min(dsp, ds), sg - s0
+        if b > 1e-9 and u < b:
+            vp = (q0 - keys[i - 2][1]) / dsp
+            return q0 + vp * u + (v - vp) * (u + b) ** 2 / (4 * b)
+    return q0 + v * (sg - s0)
+
+
 def target_at(keys: list, t: float) -> tuple[np.ndarray, str]:
-    for k0, k1 in zip(keys[:-1], keys[1:]):
+    for i in range(1, len(keys)):
+        k0, k1 = keys[i - 1], keys[i]
         t0, q0, t1, q1, n1 = k0[0], k0[1], k1[0], k1[1], k1[2]
         if t0 <= t <= t1:
             if len(k1) > 3:   # inside a combined arm+chassis move: global smoothstep over the group
                 g0, g1, s0, s1 = k1[3]
-                s = (_smooth((t - g0) / (g1 - g0)) - s0) / max(s1 - s0, 1e-9)
+                sg = _smooth((t - g0) / (g1 - g0))
+                if len(k1) > 4:
+                    return _corner_q(keys, i, sg), n1
+                s = (sg - s0) / max(s1 - s0, 1e-9)
                 s = min(1.0, max(0.0, s))
             else:
                 s = 0.0 if t1 == t0 else _smooth((t - t0) / (t1 - t0))
@@ -232,17 +287,24 @@ def main() -> int:
     data.ctrl[:] = data.qpos[qadr]
     mujoco.mj_forward(model, data)
 
-    keys = schedule(wps, joints)
+    smooth = bool(doc.get("timing", {}).get("smooth"))     # a plan asks for it (plan_scoop.py --fast)
+    keys = schedule(wps, joints, smooth)
     t_end = keys[-1][0] + 1.0
     env_geoms = {g for g in range(model.ngeom) if model.geom_bodyid[g] == 0}
     robot_col = {g for g in range(model.ngeom) if model.geom_bodyid[g] != 0 and model.geom_contype[g] != 0}
     arm_idx = [i for i, n in enumerate(joints) if "gripper" not in n and n not in ik.BASE]
     base_idx = [i for i, n in enumerate(joints) if n in ik.BASE]
     max_base_err = 0.0
+    # ARM_VELOCITY_FF=1: velocity feed-forward for the arm servos (kv / kp of each, times the planned joint speed)
+    ff_idx = np.array([i for i, n in enumerate(joints) if "arm_" in n and "gripper" not in n], dtype=int)
+    ff_gain = np.array([-model.actuator_biasprm[i, 2] / -model.actuator_biasprm[i, 1] for i in ff_idx])
 
     contacts_env, contacts_self = {}, {}
     max_err, max_err_at = 0.0, ""
-    frames, next_frame = [], 0.0
+    next_frame = 0.0
+    video = OUT / f"poc_replay_{tag}.mp4"
+    OUT.mkdir(exist_ok=True)
+    writer = imageio.get_writer(video, fps=VIDEO_FPS, macro_block_size=8)   # frames go to the encoder as they come
     renderer = mujoco.Renderer(model, height=540, width=960)
     cam = render.make_camera("overview")
     cam.lookat[:] = (2.4, 2.2, 0.8)
@@ -250,17 +312,24 @@ def main() -> int:
     views, view_of, path_rows, next_path = scoop_views(model, wps, cam) if scoop else ({}, {}, [], 0.0)
     # MOTION_OUT=<file.npz>: the replayed motion for other simulations: t, qpos and the world pose of every moving
     # body at each physics step, the body names, the joint names of qpos and the phases (name, t_start, t_end)
-    motion = dict(t=[], qpos=[], pos=[], quat=[]) if MOTION_OUT else None
     moving = np.arange(1, model.nbody)
+    n_max = int(np.ceil(t_end / model.opt.timestep)) + 2
+    motion = (dict(n=0, t=np.zeros(n_max), qpos=np.zeros((n_max, model.nq), np.float32),
+                   pos=np.zeros((n_max, len(moving), 3), np.float32), quat=np.zeros((n_max, len(moving), 4), np.float32))
+              if MOTION_OUT else None)
     while data.time < t_end:
         q_ref, seg = target_at(keys, data.time)
         data.ctrl[:] = q_ref
+        if ARM_VELOCITY_FF:      # the servo's damping term acts against the planned speed too: lead the target by it
+            q_next, _ = target_at(keys, data.time + model.opt.timestep)
+            data.ctrl[ff_idx] += ff_gain * (q_next[ff_idx] - q_ref[ff_idx]) / model.opt.timestep
         mujoco.mj_step(model, data)
         if motion is not None:                                    # every physics step: 500 Hz
-            motion["t"].append(data.time)
-            motion["qpos"].append(data.qpos.astype(np.float32))
-            motion["pos"].append(data.xpos[moving].astype(np.float32))
-            motion["quat"].append(data.xquat[moving].astype(np.float32))
+            k = motion["n"]
+            if k < n_max:
+                motion["t"][k], motion["qpos"][k] = data.time, data.qpos
+                motion["pos"][k], motion["quat"][k] = data.xpos[moving], data.xquat[moving]
+                motion["n"] = k + 1
         err = float(np.max(np.abs(data.qpos[qadr][arm_idx] - q_ref[arm_idx])))
         max_base_err = max(max_base_err, float(np.max(np.abs(data.qpos[qadr][base_idx] - q_ref[base_idx]))))
         if err > max_err:
@@ -302,7 +371,7 @@ def main() -> int:
                 lookat, cam.distance, cam.azimuth, cam.elevation = views[view_of.get(seg, "overview")]
                 cam.lookat[:] = lookat
             renderer.update_scene(data, camera=cam)
-            frames.append(renderer.render().copy())
+            writer.append_data(renderer.render())
             next_frame += 1.0 / VIDEO_FPS
     renderer.close()
 
@@ -313,8 +382,8 @@ def main() -> int:
         for j in range(model.njnt):
             jn[model.jnt_qposadr[j]] = model.joint(j).name
         np.savez_compressed(
-            out, t=np.array(motion["t"]), qpos=np.array(motion["qpos"]), body_pos=np.array(motion["pos"]),
-            body_quat=np.array(motion["quat"]), body_names=np.array([model.body(int(b)).name for b in moving]),
+            out, t=motion["t"][:motion["n"]], qpos=motion["qpos"][:motion["n"]], body_pos=motion["pos"][:motion["n"]],
+            body_quat=motion["quat"][:motion["n"]], body_names=np.array([model.body(int(b)).name for b in moving]),
             qpos_names=np.array(jn), phase_names=np.array([k[2] for k in keys[1:]]),
             phase_t_start=np.array([k[0] for k in keys[:-1]]), phase_t_end=np.array([k[0] for k in keys[1:]]),
             timestep=model.opt.timestep, plan=plan.name)
@@ -323,13 +392,14 @@ def main() -> int:
         except Exception as e:                                    # the build command rebuilds it as well
             print("model xml not saved:", e)
         print("motion ->", out)
-    video = OUT / f"poc_replay_{tag}.mp4"
-    imageio.mimsave(video, frames, fps=VIDEO_FPS, macro_block_size=8)
+    writer.close()
     result = dict(duration_s=round(keys[-1][0], 1), max_joint_speed_rad_s=MAX_JOINT_SPEED, body_joint_speed_rad_s=BODY_JOINT_SPEED,
                   max_tracking_error_rad=round(max_err, 4), max_tracking_error_at=max_err_at,
                   max_chassis_tracking_error=round(max_base_err, 4),
                   chassis_speed=dict(linear_m_s=BASE_LIN_SPEED, yaw_rad_s=BASE_YAW_SPEED,
                                      linear_accel_m_s2=BASE_LIN_ACCEL, yaw_accel_rad_s2=BASE_YAW_ACCEL),
+                  arm_velocity_feed_forward=bool(ARM_VELOCITY_FF),
+                  smooth_timing=dict(on=smooth, max_joint_accel_rad_s2=MAX_JOINT_ACCEL, corner=CORNER) if smooth else False,
                   plan=plan.name, arm=g2_model.ARM, frame_beam_in=g2_model.FRAME_SLAB_IN,
                   robot_workcell_contacts=contacts_env, robot_self_contacts=contacts_self,
                   min_env_clearance_m=round(low["env"]["distance"], 4), min_env_at=low["env"]["at"],

@@ -63,6 +63,9 @@ DUMP_PITCHES = (-67.0, -66.0, -65.3)   # deg, tried in this order
 DUMP_ENDS = ((0.22, 0.06), (0.22, 0.03), (0.22, 0.0), (0.28, 0.0), (0.28, 0.08), (0.16, 0.06), (0.16, 0.0), (0.16, -0.03),
              (0.22, -0.03))   # m: (past the near rim, above the rim)
 DIG_SPEED = 1.0                # set by --dig-speed
+LIFT_SPEED = 1.0               # set by --lift-speed
+FAST = False                   # set by --fast
+RULE_OVERRIDES: dict = {}      # set by --camera-above / --arm-above
 UNFOLD_MAX_Z = 1.9             # m, the scoops stay below this on the way out of the reset pose when a path allows
 POUR = os.environ.get("POUR", "auto")       # auto, together, one
 POUR_MARGIN = 0.02             # m, between a scoop's side and the inside of the opening when pouring
@@ -346,6 +349,23 @@ class Planner:
             return
         self.add(name, note, "arm", q, ctx, tg, loaded, pitch_free=pitch_free)
 
+    def combo(self, name: str, note: str, pose_q: dict, ctx: Ctx, arms: dict, arms_name: str, loaded: bool = False) -> bool:
+        """A chassis leg with the arms going straight to the joint posture `arms` during it, added only when it
+        passes for every combination of chassis and arm progress. False: nothing added, the caller does the
+        two one after the other."""
+        a = self.wps[-1]
+        prev = a["joints"]
+        q_end = {**prev, **arms, **{n: pose_q[n] for n in ik.BASE}}
+        probe = dict(_ctx=ctx, loaded=loaded, _pitch_free=False, floor_pitch_deg=self._pitch(q_end))
+        pc = self.leg(prev, q_end, "combo", self.move_ctx(a, probe), name)
+        if not pc["ok"]:
+            print(f"      combo {name} + {arms_name} rejected ({pc.get('failed')})", flush=True)
+            return False
+        self.add(name, f"{note} [{arms_name} during the leg]", "drive", q_end, ctx, None, loaded,
+                 dict(combo_group=name, leg_check=pc, relative_move=relative_move(prev, q_end), arms_during_drive=arms_name))
+        print(f"      combo {name} + {arms_name} ok: env {pc['min_env_clearance_m']:.3f} {pc['closest']}", flush=True)
+        return True
+
     def drive(self, name: str, note: str, pose_q: dict, ctx: Ctx = Ctx(), arms: dict | None = None,
               arms_name: str = "", arms_tg: dict | None = None, loaded: bool = False) -> None:
         """A chassis leg. With `arms` (joint posture at the end) the arms move during the leg, if that passes
@@ -482,6 +502,36 @@ def arm_path(rig: Rig, qa: dict, qb: dict, side: str, pad: float = 0.012, step: 
     return [full(x) for x in out]
 
 
+def blend(wps: list[dict]) -> int:
+    """Mark runs of arm waypoints to be driven as ONE smooth move through all of them (no stop at the inner ones):
+    they get a common `combo_group`, which replay.py times with a single ease-in / ease-out over the run, at the
+    same joint speed limits. A run ends at a chassis leg, where the digging flag or the speed scale changes, and
+    at the end of a dump (the pour gets its pause). The joint path itself, straight from waypoint to waypoint,
+    is the one the plan checked. Returns the number of runs."""
+    runs, run = 0, []
+
+    def close() -> None:
+        nonlocal runs, run
+        if len(run) > 1:
+            runs += 1
+            for w in run:
+                w["combo_group"] = f"blend{runs}"
+        run = []
+
+    for w in wps[1:]:
+        same = run and (run[-1].get("dig"), run[-1].get("speed_scale", 1.0)) == (w.get("dig"), w.get("speed_scale", 1.0))
+        if w["kind"] != "arm" or w.get("combo_group"):
+            close()
+            continue
+        if run and not same:
+            close()
+        run.append(w)
+        if w["name"].split("~")[0].startswith("DUMP") and "~" not in w["name"]:
+            close()
+    close()
+    return runs
+
+
 def tool_top(rig: Rig, side: str) -> float:
     """Height of the highest point of a scoop in the posture the rig is in (bounding spheres of its geoms)."""
     return max(float(rig.data.geom_xpos[g][2] + rig.model.geom_rbound[g]) for g in rig.tool[side])
@@ -521,8 +571,9 @@ def pose_budget(rig: Rig, qa: dict, qb: dict, ctx: Ctx) -> dict:
 
 
 def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
-    rig = Rig(bin_height_in=bin_in, jib_corner="front_right")
-    other = Rig(bin_height_in=bin_in, jib_corner="rear_right") if rig.jib_corner else None    # the carton has no jib
+    rules = replace(ss.RULES, **RULE_OVERRIDES)
+    rig = Rig(bin_height_in=bin_in, jib_corner="front_right", rules=rules)
+    other = Rig(bin_height_in=bin_in, jib_corner="rear_right", rules=rules) if rig.jib_corner else None    # the carton has no jib
     wc = rig.wc
     active = {"both": ("r", "l"), "right": ("r",), "left": ("l",)}[params.arms]
     P = Planner(rig, other, active)
@@ -608,14 +659,20 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         P.add(w["name"], notes.get(stage, ""), "arm", w["q"], w["ctx"], w["targets"], w["loaded"], pitch_free=free_pitch)
 
     # 4. scoops back to the carry posture, back off, turn, slide to the hopper's front
-    to_carry = P.to_carry(clear["q"], station, clear["ctx"])
-    if P.chain_ok(P.q(), to_carry, station, clear["ctx"], True):
-        P.path("CARRY_LOADED", "scoops back to the carry posture, over the bin", to_carry, station, clear["ctx"], True)
+    over = replace(clear["ctx"], dig=False)          # above the rim again: the digging exemption has ended
+    to_carry = P.to_carry(clear["q"], station, over)
+    near_back = {**station, "base_x": station["base_x"] - BACKOFF}
+    if FAST and P.combo("BACK_OFF", "back away from the bin", near_back, over, carry_arms, "CARRY_LOADED", loaded=True):
+        back = near_back
+    elif FAST and P.combo("BACK_OFF", "back away from the bin", far, over, carry_arms, "CARRY_LOADED", loaded=True):
+        back = far
+    elif P.chain_ok(P.q(), to_carry, station, over, True):
+        P.path("CARRY_LOADED", "scoops back to the carry posture, over the bin", to_carry, station, over, True)
         back = {**station, "base_x": station["base_x"] - BACKOFF}
         P.drive("BACK_OFF", "back away from the bin", back, free, loaded=True)
     else:
         back = far
-        P.drive("BACK_OFF", "back away from the bin, scoops still", back, clear["ctx"], loaded=True)
+        P.drive("BACK_OFF", "back away from the bin, scoops still", back, over, loaded=True)
         P.path("CARRY_LOADED", "scoops back to the carry posture", to_carry, back, free, True)
     # the destination: the hopper (front dock, near half, nothing past the bail plane) or an open carton
     box = wc["dest_kind"] == "box"
@@ -637,8 +694,6 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     docks = [{"base_x": x, "base_y": dock_y, "base_yaw": np.pi / 2} for _, _, x in pours]
     standoff0 = {"base_x": docks[0]["base_x"], "base_y": standoff_y, "base_yaw": 0.0}
     standoff = {**standoff0, "base_yaw": np.pi / 2}
-    P.drive("SLIDE_TO_HOPPER", "slide across to the front of the destination, well short of it", standoff0, free, loaded=True)
-    P.drive("TURN_TO_HOPPER", "turn in place to face the destination", standoff, free, loaded=True)
 
     # 5. raise the scoops, dock, dump
     n_dump = 8
@@ -685,26 +740,38 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         return steps + [(n_dump, q_end, targets(1.0))], dict(end)
 
     dump_names, dump_ends = {}, {}
-    q_pre = None
+    q_pre, levelled = None, False
     for i, ((tag, sides, _), dock) in enumerate(zip(pours, docks)):
         steps, dump_ends[tag or "both"] = dump_chain(dock, sides)
         last_pour = i == len(pours) - 1
         if i == 0:
             q_pre = steps[0][1]
-            lower = P.to_carry(q_pre, standoff, free)           # level over the opening -> ... -> carry, at the standoff
-            P.path("OVER_HOPPER", "raise the scoops above the rim of the destination, level",
-                   list(reversed(lower))[1:] + [q_pre], standoff, free, True)
+            P.drive("SLIDE_TO_HOPPER", "slide across to the front of the destination, well short of it", standoff0, free,
+                    loaded=True)
+            if not (FAST and P.combo("TURN_TO_HOPPER", "turn in place to face the destination", standoff, free,
+                                     arms_of(q_pre), "OVER_HOPPER", loaded=True)):
+                P.drive("TURN_TO_HOPPER", "turn in place to face the destination", standoff, free, loaded=True)
+                lower = P.to_carry(q_pre, standoff, free)       # level over the opening -> ... -> carry, at the standoff
+                P.path("OVER_HOPPER", "raise the scoops above the rim of the destination, level",
+                       list(reversed(lower))[1:] + [q_pre], standoff, free, True)
             P.drive("DOCK", "move up to the destination, scoops over the opening", dock, plane_ctx, loaded=True)
         else:
             P.drive(f"SHIFT{tag}", "slide across: the other scoop over the opening, scoops still", dock, plane_ctx, loaded=True)
             P.goto(f"DUMP{tag}~0", "tipping", {**steps[0][1], **dock}, plane_ctx, steps[0][2], True, pitch_free=True)
-        for k, qd, tg in steps[1:]:
+        # --fast: straight to the end of the dump and straight back (the planner still splits a move that fails)
+        for k, qd, tg in (steps[-1:] if FAST else steps[1:]):
             last = k == n_dump
             P.goto(f"DUMP{tag}" if last else f"DUMP{tag}~{k}",
                    f"tip the {'scoops' if len(sides) == 2 else NAMES[sides[0]] + ' scoop'} nose down: dump" if last else "tipping",
                    qd, plane_ctx, tg, loaded=not (last and last_pour), pitch_free=True)
         for s in sides:
             dump_names[s] = f"DUMP{tag}"
+        if FAST and last_pour:
+            back_q = {**standoff, "base_x": dock["base_x"]}
+            levelled = P.combo("UNDOCK", "back off from the destination", back_q, plane_ctx, arms_of(q_pre), "LEVEL")
+            if not levelled:
+                P.goto("LEVEL", "level again", {**steps[0][1], **dock}, plane_ctx, steps[0][2], False)
+            continue
         for k, qd, tg in reversed(steps[:-1]):                  # the same way back
             P.goto(f"LEVEL{tag}" if k == 0 else f"LEVEL{tag}~{n_dump - k}", "level again" if k == 0 else "levelling",
                    qd, plane_ctx, tg, not last_pour, pitch_free=not last_pour)
@@ -714,10 +781,15 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
 
     # 6. back to the start
     standoff_back = {**standoff, "base_x": dock["base_x"]}
-    P.drive("UNDOCK", "back off from the destination, scoops still", standoff_back, plane_ctx)
-    P.path("CARRY_EMPTY", "lower the empty scoops to the carry posture", P.to_carry(P.q(), standoff_back, free),
-           standoff_back, free, False)
-    P.drive("RETURN", "slide back to the start", start)
+    if not (FAST and levelled):
+        P.drive("UNDOCK", "back off from the destination, scoops still", standoff_back, plane_ctx)
+    if not (FAST and P.combo("RETURN", "slide back to the start", start, free, carry_arms, "CARRY_EMPTY")):
+        P.path("CARRY_EMPTY", "lower the empty scoops to the carry posture", P.to_carry(P.q(), standoff_back, free),
+               standoff_back, free, False)
+        P.drive("RETURN", "slide back to the start", start)
+    # the cycle repeats from the first CARRY, which faces the bin: the turn back to it belongs to the cycle
+    P.drive("FACE_BIN", "turn in place to face the bin again: the pose of the first CARRY",
+            base_q((START[0], START[1], 0.0)))
 
     # ---- prune the dump chain, then every segment ------------------------------------------------------------------
     wps = _prune_named(P, ("ABOVE", "CARRY_LOADED", "OVER_HOPPER", "CARRY_EMPTY")
@@ -738,7 +810,8 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
             mc = P.move_ctx(a, b)
             pc = P.leg(a["joints"], b["joints"], "arm", mc, f"{a['name']} -> {b['name']}")
             if at_station(a["joints"]):
-                pc["pose_budget"] = pose_budget(rig, a["joints"], b["joints"], mc)     # reported, not gating
+                pbs = [pose_budget(r, a["joints"], b["joints"], mc) for r in (rig, other) if r is not None]   # both jib corners
+                pc["pose_budget"] = min(pbs, key=lambda p: p["min_env_clearance_m"] - p["env_required_m"])    # reported, not gating
         all_ok &= pc["ok"]
         segments.append(dict(frm=a["name"], to=b["name"], kind=b["kind"], **pc))
         if not pc["ok"]:
@@ -781,8 +854,12 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     rows = ss.bowl_path_rows(rig, [dict(name=w["name"], q=w["joints"], loaded=w["loaded"]) for w in wps])
     for w in wps:
         w.pop("_ctx"), w.pop("_pitch_free")
-        if w["dig"] and DIG_SPEED != 1.0:
-            w["speed_scale"] = DIG_SPEED
+        if w["dig"] and w["kind"] == "arm" and DIG_SPEED != 1.0 and w["name"].split("~")[0] in ("PLUNGE", "PUSH", "TURN"):
+            w["speed_scale"] = DIG_SPEED       # the quick, short moves in the product: the torso servo lags at full speed
+        if w["dig"] and w["kind"] == "arm" and LIFT_SPEED != 1.0 and w["name"].split("~")[0] in ("LIFT", "TURN_UP", "CLEAR"):
+            w["speed_scale"] = LIFT_SPEED      # the loaded lift out of the product: keeps the lip's acceleration down
+    if FAST:
+        print(f"      blended runs of arm waypoints: {blend(wps)}", flush=True)
     R = rig.rules
     doc = dict(
         task="scoop cycle: dig, lift out, drive, dump, return", robot=f"AgiBot G2, {g2_model.ARM} arms, Rev F2 scoops ({tool})",
@@ -818,6 +895,8 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         chassis_pose_budget=dict(m=POSE_BUDGET_M, deg=POSE_BUDGET_DEG,
                                  note="station arm moves are measured again with the chassis this far off (reported, "
                                       "not gating, as in plan_bimanual.py); the runner must verify the stop pose"),
+        **({"timing": dict(smooth=True, note="runs of waypoints with one combo_group are driven as one move with "
+                                            "rounded corners and bounded joint acceleration (replay.py)")} if FAST else {}),
         all_ok=bool(all_ok), waypoints=wps, segments=segments)
     OUT.mkdir(exist_ok=True)
     out.write_text(json.dumps(doc, indent=2))
@@ -858,6 +937,13 @@ def main() -> int:
     ap.add_argument("--arms", default="both", choices=("both", "right", "left"))
     for k, v in DEFAULT_DIG.items():
         ap.add_argument(f"--{k.replace('_', '-')}", type=float, default=v)
+    ap.add_argument("--fast", action="store_true",
+                    help="arms move during chassis legs where the combined check passes, and runs of arm waypoints "
+                         "are driven as one smooth move (combo_group, see blend())")
+    ap.add_argument("--camera-above", type=float, default=None, help="camera and bracket above the product, m (rule, default 0.05)")
+    ap.add_argument("--arm-above", type=float, default=None,
+                    help="arm links above the product, m (rule, default 0.01; negative lets the flange dip in)")
+    ap.add_argument("--lift-speed", type=float, default=1.0, help="speed of the loaded lift out of the product against the others")
     ap.add_argument("--dig-speed", type=float, default=1.0,
                     help="speed of the dig moves against the others (speed_scale of those waypoints, read by replay.py)")
     ap.add_argument("--out", default=os.environ.get("PLAN_OUT"))
@@ -869,8 +955,12 @@ def main() -> int:
     if out.name == "bimanual_plan.json":
         raise SystemExit("refusing to overwrite the tracked Omnipicker plan")
     inner = (a.bin - g2_model.SOURCE_BIN["wall"]) * IN
-    global DIG_SPEED
-    DIG_SPEED = a.dig_speed
+    global DIG_SPEED, FAST, LIFT_SPEED
+    DIG_SPEED, FAST, LIFT_SPEED = a.dig_speed, a.fast, a.lift_speed
+    if a.camera_above is not None:
+        RULE_OVERRIDES["food"] = a.camera_above
+    if a.arm_above is not None:
+        RULE_OVERRIDES["wrist"] = a.arm_above
     params = DigParams(surface_h=inner - a.below_rim, arms=a.arms, **{k: getattr(a, k) for k in DEFAULT_DIG})
     return plan(tool, a.bin, params, out)
 

@@ -50,7 +50,7 @@ def good(rig, inner):
 @pytest.mark.parametrize("change, word", [
     (dict(arms="three"), "arms"),
     (dict(entry_pitch_deg=-5.0), "entry pitch"),
-    (dict(exit_pitch_deg=5.0), "exit pitch"),
+    (dict(exit_pitch_deg=15.0), "exit pitch"),
     (dict(entry_pitch_deg=-15.0, exit_pitch_deg=-25.0), "nose down with its load"),
     (dict(depth=0.0), "depth"),
     (dict(push=0.6), "push"),
