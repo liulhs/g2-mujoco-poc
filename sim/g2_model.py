@@ -102,6 +102,9 @@ def plan_camera_error(doc: dict) -> str | None:
     here = CAMERA or "none"
     made = doc.get("camera")
     if made is None:
+        if "camera_plate_m" in doc:
+            return ("the plan names no camera option but carries a camera plate thickness (camera_plate_m "
+                    f"{doc['camera_plate_m']!r}): the two do not belong together")
         return (None if here != "flange" else
                 "the plan does not name a camera option, so it was made without the camera plate; the model is "
                 "built with G2_CAMERA=flange, where the scoops sit one plate thickness further out")

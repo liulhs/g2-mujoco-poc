@@ -215,6 +215,55 @@ def test_the_wrist_bound_belongs_to_the_flange_camera_only(rig):
         assert ik.wrist_excess(rig.model, {n: 1.5 for n in ik.WRIST_J7}) == 0.0
 
 
+def test_the_wide_wrist_bound_depends_on_the_elbow_and_is_held_along_a_move(rig):
+    """The explicit option: |j7| up to 80 deg while that arm's elbow is no deeper than -100 deg, 72 otherwise. Off by
+    default; with it a sample of a move with a deeper elbow and more than 72 deg is refused, in step and with
+    independent arrival. Without the flange camera it changes nothing."""
+    d = np.deg2rad
+    j7, j4 = ik.ARM_R[6], ik.ARM_R[3]
+    names = ik.ARM_R + ik.ARM_L
+    wrist = [names.index(n) for n in ik.WRIST_J7]
+    narrow = ik.bounds(rig.model, names)
+    assert not ik.WIDE_WRIST and ik.wrist_limit(d(-90.0)) == pytest.approx(d(72.0))
+    assert "wristroll" not in rig.report({**ss.seed_q("carry"), "base_x": 0.0, "base_y": 0.0, "base_yaw": 0.0})
+    ik.set_wide_wrist(True)
+    try:
+        lo, hi = ik.bounds(rig.model, names)
+        if not FLANGE:
+            assert np.array_equal(lo, narrow[0]) and np.array_equal(hi, narrow[1])
+            assert ik.wrist_excess(rig.model, {j7: 1.5, j4: -2.0}) == 0.0
+            return
+        assert hi[wrist] == pytest.approx(d(80.0)) and lo[wrist] == pytest.approx(-d(80.0))
+        assert ik.wrist_limit(d(-100.0)) == pytest.approx(d(80.0)) and ik.wrist_limit(d(-100.1)) == pytest.approx(d(72.0))
+        assert ik.wrist_limit(None) == pytest.approx(d(72.0))                     # elbow not known: the narrow bound
+        assert ik.wrist_limit(d(-100.0), soft=True) == pytest.approx(d(72.0))     # the solver's ramp is on the safe side
+        assert ik.wrist_limit(d(-95.0), soft=True) == pytest.approx(d(80.0))
+        for elbow, roll, over in ((-90.0, 79.0, 0.0), (-90.0, -81.0, 1.0), (-101.0, 79.0, 7.0), (-101.0, 71.0, 0.0),
+                                  (-120.0, -76.0, 4.0)):
+            assert ik.wrist_excess(rig.model, {j7: d(roll), j4: d(elbow)}) == pytest.approx(d(over), abs=1e-12)
+        assert ik.wrist_excess(rig.model, {ik.ARM_L[6]: d(79.0), ik.ARM_L[3]: d(-101.0), j7: 0.0, j4: 0.0}) == pytest.approx(d(7.0))
+        # a posture and a move: both ends inside the bound, the elbow folding past -100 deg on the way with 78 deg of roll
+        base = {**ss.seed_q("carry"), "base_x": 0.0, "base_y": 0.0, "base_yaw": 0.0, **{n: 0.0 for n in ik.HEAD}}
+        ok_a = {**base, j4: d(-95.0), j7: d(-78.0)}
+        bad = {**base, j4: d(-104.0), j7: d(-78.0)}
+        ok_b = {**base, j4: d(-104.0), j7: d(-70.0)}
+        assert rig.report(ok_a)["wristroll"] == 0.0
+        rep = rig.report(bad)
+        assert rep["wristroll"] == pytest.approx(d(6.0), abs=1e-4)
+        limits = []
+        for name, q in (("bad", bad), ("ok_a", ok_a), ("ok_b", ok_b)):
+            limits.append([k for k, v, lim in rig._state_limits_of(q) if k == "wristroll" and v > lim])
+        assert limits == [["wristroll"], [], []]
+        # in step: at half way the elbow is at -99.5 with 74 deg; a little further it is past -100 with over 72
+        seen = [ik.wrist_excess(rig.model, q) > 0 for _, q in ss.profiles(ok_a, ok_b, 25)]
+        assert any(seen[:25]) and any(seen[25:])                                   # in step and independent arrival
+        mv = rig.sweep(ok_a, ok_b, ss.profiles(ok_a, ok_b, 25))
+        assert mv["wristroll"] > 0
+    finally:
+        ik.set_wide_wrist(False)
+    assert ik.bounds(rig.model, names)[1][wrist] == pytest.approx(narrow[1][wrist])
+
+
 def test_the_camera_is_under_the_product_rule_wherever_it_is_mounted(rig):
     """Rules.food (camera and what holds it above the product) covers the forearm bracket or the flange mount."""
     prefix = ik.MOUNT_GEOM if FLANGE else ik.CAMERA_GEOM
