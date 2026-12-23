@@ -55,7 +55,7 @@ STEADY_ALL, STEADY_ONE = 0.003, 0.005     # rad: a healthy robot may show this m
 STEADY_SHARE = 0.6         # of the bound: what that steady error may use (the runner aborts at 0.8)
 NEAR = 0.020               # m: a pair the bound can bring this near its floor (first order) is tested for true
 PAD = 0.0005               # m over its floor that every tested true distance must keep
-CLOSE = 0.004              # m: a pair this near its floor at its worst deviation is also tested joint by joint
+CLOSE = 0.006              # m: a pair this near its floor at its worst deviation is also tested joint by joint
 RANDOM = 6                 # postures with random deviations per test round of a move
 ROUNDS = 40                # test rounds of a move at most
 
@@ -325,7 +325,7 @@ def bound(rig: Rig, qa: dict, qb: dict, ctx: Ctx, combo: bool = False, pose_erro
     f = np.ones(len(W))                              # factor on each pair's row
     rng = np.random.default_rng(len(W) + 7919 * len(qs))
     yaw = math.radians(pose_error[1])
-    tests, least, start = 0, None, {}
+    tests, least, start, more = 0, None, {}, []      # more: rows added to cut a deviation another row let through
 
     def note(q, off, e):
         nonlocal tests, least
@@ -338,7 +338,7 @@ def bound(rig: Rig, qa: dict, qb: dict, ctx: Ctx, combo: bool = False, pose_erro
         return got
 
     for _ in range(ROUNDS):
-        rows = _condense(W * f[:, None], cap) if len(W) else cap[None, :]
+        rows = _condense(np.vstack([W * f[:, None], *[m[None] for m in more]]), cap) if len(W) else cap[None, :]
         least, missed = None, 0
         # every pair and chassis offset that can come within NEAR of its floor: its two nearest postures
         pick: dict = {}
@@ -370,10 +370,24 @@ def bound(rig: Rig, qa: dict, qb: dict, ctx: Ctx, combo: bool = False, pose_erro
                             if dist < fl + PAD:
                                 d0 = max(start[key][grp][0], fl + PAD + 1e-4)
                                 worst = min(worst, (d0 - fl - PAD) / (d0 - dist))
-                    if worst < 1.0:                  # this pair's row must cut the deviation down to `worst` of it
+                    if worst < 1.0:                  # the deviation must be cut down to `worst` of it
+                        cut = 1.03 / max(worst, 0.5)
                         use = float((W[i] * f[i]) @ np.abs(e))
-                        grow = max(grow, min(1.03 / (max(worst, 0.5) * max(use, 0.05)), 4.0))
-                    if first and spare < CLOSE:      # near a floor at its corner: its steepest joints alone and in twos
+                        mine = W[i] * f[i] * min(cut / max(use, 0.05), 4.0)       # by this pair's own row, or
+                        held = rows[int(np.argmax(rows @ np.abs(e)))] * cut      # by the row that holds it now:
+                        if use > 0.95 or _score(mine[None])[0] <= _score(held[None])[0]:   # whichever costs less
+                            grow = max(grow, min(cut / max(use, 0.05), 4.0))
+                        else:
+                            more.append(held)
+                            missed += 1
+                    if first and spare < CLOSE:      # near a floor at its corner: other deviations that use this
+                        live = W[i] > 1e-9             # pair as much or nearly (the corner is one of several)
+                        for _n in range(3):
+                            u2, _use = _corner(W[i] * rng.uniform(0.8, 1.25, len(JOINTS)), rows)
+                            if u2 is not None:
+                                trials.append(-S[i] * u2)
+                        t = -S[i] * live
+                        trials.append(t / measure(rows, t))
                         steep = [k for k in np.argsort(-W[i])[:4] if W[i][k] > 1e-9]
                         for n_, k in enumerate(steep):
                             for k2 in [None, *steep[n_ + 1:]]:
