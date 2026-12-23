@@ -81,6 +81,7 @@ POUR_ONE_WAIT = (0.10, 0.30)   # m, where both scoops are level before a pour an
 DIG_SPEED = 1.0                # set by --dig-speed
 LIFT_SPEED = 1.0               # set by --lift-speed
 FAST = False                   # set by --fast
+DIRECT_POUR = False            # set by --direct-pour
 RULE_OVERRIDES: dict = {}      # set by --camera-above / --arm-above / --adapter-above
 UNFOLD_MAX_Z = 1.9             # m, the scoops stay below this on the way out of the reset pose when a path allows
 POUR = os.environ.get("POUR", "auto")       # auto, together, one
@@ -773,14 +774,19 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
 
         kw = {} if len(sides) == 2 else dict(lead=sides[0], mirror=False)
         q_end, found = None, False
-        for pitch in DUMP_PITCHES:
-            for inset, dz in DUMP_ENDS + (DUMP_ENDS_ONE if len(sides) == 1 else ()):
-                end.update(inset=inset, dz=dz, pitch=pitch)
-                for seed in (ss.seed_q("dump_max"), ss.seed_q("dump_40")):
-                    q_end = rig.solve_arms(dock, targets(1.0), seed, plane_ctx, mg=0.012, **kw)
-                    found = rig.report(q_end, targets(1.0), plane_ctx)["refusal"] is None
-                    rig.set(q_end)               # the pitch really reached counts, not the target within its tolerance
-                    found &= max(rig.pitch_deg(s) for s in sides) <= DUMP_MIN_PITCH - 0.3
+        # the solver's margin on the clearances: with the wide wrist bound a second pass with less to spare (the
+        # end side by side then exists only with the wrist at its bound and a few mm over the workcell clearance)
+        for mg_end in ((0.012, 0.004) if ik.WIDE_WRIST else (0.012,)):
+            for pitch in DUMP_PITCHES:
+                for inset, dz in DUMP_ENDS + (DUMP_ENDS_ONE if len(sides) == 1 else ()):
+                    end.update(inset=inset, dz=dz, pitch=pitch)
+                    for seed in (ss.seed_q("dump_max"), ss.seed_q("dump_40")):
+                        q_end = rig.solve_arms(dock, targets(1.0), seed, plane_ctx, mg=mg_end, **kw)
+                        found = rig.report(q_end, targets(1.0), plane_ctx)["refusal"] is None
+                        rig.set(q_end)               # the pitch really reached counts, not the target within its tolerance
+                        found &= max(rig.pitch_deg(s) for s in sides) <= DUMP_MIN_PITCH - 0.3
+                        if found:
+                            break
                     if found:
                         break
                 if found:
@@ -829,7 +835,7 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
             P.drive(f"SHIFT{tag}", "slide across: the other scoop over the opening, scoops still", dock, plane_ctx, loaded=True)
             P.goto(f"DUMP{tag}~0", "tipping", {**steps[0][1], **dock}, plane_ctx, steps[0][2], True, pitch_free=True)
         # --fast: straight to the end of the dump and straight back (the planner still splits a move that fails)
-        for k, qd, tg in (steps[-1:] if FAST else steps[1:]):
+        for k, qd, tg in (steps[-1:] if FAST or DIRECT_POUR else steps[1:]):
             last = k == n_dump
             P.goto(f"DUMP{tag}" if last else f"DUMP{tag}~{k}",
                    f"tip the {'scoops' if len(sides) == 2 else NAMES[sides[0]] + ' scoop'} nose down: dump" if last else "tipping",
@@ -843,7 +849,7 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
             if not levelled:
                 P.goto("LEVEL", "level again", {**steps[0][1], **dock}, plane_ctx, steps[0][2], False)
             continue
-        for k, qd, tg in reversed(steps[:-1]):                  # the same way back
+        for k, qd, tg in reversed(steps[:1] if DIRECT_POUR else steps[:-1]):     # the same way back
             P.goto(f"LEVEL{tag}" if k == 0 else f"LEVEL{tag}~{n_dump - k}", "level again" if k == 0 else "levelling",
                    qd, plane_ctx, tg if k == 0 else None, not last_pour, pitch_free=not last_pour)
         if not last_pour:
@@ -1085,6 +1091,9 @@ def main() -> int:
     ap.add_argument("--adapter-above", type=float, default=None,
                     help="the scoop's flange adapter above the product, m (rule; default 0 with G2_CAMERA=flange, "
                          "not checked otherwise)")
+    ap.add_argument("--direct-pour", action="store_true",
+                    help="tip straight to the end of the dump and straight back to level (the planner splits a move "
+                         "that fails) instead of through the eight steps of the dump chain: fewer stops")
     ap.add_argument("--wide-wrist", action="store_true",
                     help="G2_CAMERA=flange only: wrist roll up to 80 deg while that arm's elbow (j4) is no deeper than "
                          "-100 deg, 72 otherwise (default: 72 everywhere); the plan records it")
@@ -1100,8 +1109,8 @@ def main() -> int:
     if out.name == "bimanual_plan.json":
         raise SystemExit("refusing to overwrite the tracked Omnipicker plan")
     inner = (a.bin - g2_model.SOURCE_BIN["wall"]) * IN
-    global DIG_SPEED, FAST, LIFT_SPEED
-    DIG_SPEED, FAST, LIFT_SPEED = a.dig_speed, a.fast, a.lift_speed
+    global DIG_SPEED, FAST, LIFT_SPEED, DIRECT_POUR
+    DIG_SPEED, FAST, LIFT_SPEED, DIRECT_POUR = a.dig_speed, a.fast, a.lift_speed, a.direct_pour
     if a.camera_above is not None:
         RULE_OVERRIDES["food"] = a.camera_above
     if a.wide_wrist and g2_model.CAMERA != "flange":
