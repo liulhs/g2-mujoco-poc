@@ -282,11 +282,11 @@ def test_one_arm_with_the_other_tucked_reaches_further_sideways(ss, cut_rig):
 
 
 def test_find_chain_reaches_a_cell_only_a_later_seed_gives_and_counts_its_tries(ss, cut_rig):
-    """The low, sideways kind of cell that one seed alone calls out of reach."""
-    first = sm.find_chain(cut_rig, 0.60, 0.55, 0.06, seeds=ss.seed_names(cut_rig)[:1], max_tries=1)
-    full = sm.find_chain(cut_rig, 0.60, 0.55, 0.06, max_tries=sm.QUICK_TRIES)
-    assert full["state"] == "reached" and 1 <= full["tries"] <= sm.QUICK_TRIES and full["lip_h"] == pytest.approx(0.54, abs=1e-3)
-    assert first["state"] in ("reached", "not_found") and first["tries"] == 1
+    """A cell close behind the sill: the first start is refused, a later one gives a complete chain."""
+    first = sm.find_chain(cut_rig, 0.60, 0.45, 0.0, max_tries=1)
+    assert first["state"] == "not_found" and first["tries"] == 1 and first["limit"]
+    full = sm.find_chain(cut_rig, 0.60, 0.45, 0.0, max_tries=sm.QUICK_TRIES)
+    assert full["state"] == "reached" and 1 < full["tries"] <= sm.QUICK_TRIES and full["lip_h"] == pytest.approx(0.54, abs=1e-3)
     assert cut_rig.solve_spare == (0.0, 0.0)
     far = sm.find_chain(cut_rig, 0.60, 0.90, 0.0, max_tries=6)                # allowed by the wall margin, beyond reach
     assert far["state"] == "not_found" and far["tries"] == 6 and far["limit"]

@@ -330,8 +330,9 @@ def zone(rig, surface_h: float, end_us, ys, arms: str = "both", log=print, idle:
        next to it, then the stored seeds, then `start_seeds` (e.g. the postures reached one level up);
     2. every cell not found that touches a reached one, or that was reached one level up (`reached_above`:
        (end_u, entry_y) pairs), is on the edge of the zone and gets up to `edge_tries` more, from
-       its neighbours' postures and `extra_seeds` (leaning and random starts) first; this repeats while the zone
-       grows.
+       its neighbours' postures and `extra_seeds` (leaning and random starts) first. A cell that becomes an edge
+       cell through a chain found in this step gets its retry too; no cell is retried twice, also not when
+       another of its neighbours is reached later.
 
     One cell per grid point: end_u, entry_y, state ("reached", "not_found", "not_tried"), ok (reached), tries
     (how many starts were tried in all), edge (not found, next to a reached cell), and for a chain the strip

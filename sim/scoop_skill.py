@@ -96,6 +96,15 @@ class DigParams:
     def key(self) -> str:
         return json.dumps(asdict(self), sort_keys=True)
 
+    def written(self) -> dict:
+        """The parameters as a plan file records them: `idle` only when it is not the default, so a plan made
+        with both arms or the default idle arm is byte for byte what it was before `idle` existed. A reader
+        takes a missing `idle` as "above"."""
+        d = asdict(self)
+        if d["idle"] == "above":
+            del d["idle"]
+        return d
+
 
 STANDOFFS = (0.445, 0.50, 0.56)      # tried in this order when DigParams.standoff is None
 

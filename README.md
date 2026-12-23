@@ -223,8 +223,8 @@ G2_CAMERA=forearm .venv/bin/python -m pytest -q test_scoop_map.py           # an
   `not_tried`, when the skill refuses the stroke itself (e.g. the scoop would be beside the bin). A try is one
   starting posture at one chassis standoff for one entry and exit pitch. Every cell gets `--quick-tries` (30) from
   the postures of reached neighbours and the stored seeds; a cell next to a reached one, or reached one level up,
-  gets `--edge-tries` (60) more from neighbours, leaning seeds and random starts (`--rng-seed`), and this repeats
-  while the zone grows. `not_found` is therefore "no chain in N tries", not a proof. Beside the remainder the tool
+  gets `--edge-tries` (60) more, once, from neighbours, leaning seeds and random starts (`--rng-seed`); cells that
+  become edge cells through a chain found that way get theirs too. `not_found` is therefore "no chain in N tries", not a proof. Beside the remainder the tool
   prints what it would be if every edge cell not found were reached: the true figure for that grid lies between the
   two. The grid step (`--u-step`, `--y-step`) is the resolution of the reach.
 - A cap is checked with the skill's tolerance: the torso tilt may pass its cap by 0.5 deg and the waist shift by
