@@ -192,7 +192,7 @@ class Rig:
             getattr(g2_model, n).clear()
             getattr(g2_model, n).update(copy.deepcopy(d))
         if g2_model.HAS_GRIPPER:
-            raise ValueError("scoop_skill needs a scoop tool: set G2_TOOL (and G2_CAMERA=forearm)")
+            raise ValueError("scoop_skill needs a scoop tool: set G2_TOOL (and G2_CAMERA=forearm or flange)")
         if bin_height_in is not None:
             g2_model.SOURCE_BIN["h"] = float(bin_height_in)
         if bin_size_in is not None:
@@ -213,7 +213,9 @@ class Rig:
         self.gname = lambda g: name(g) or m.body(m.geom_bodyid[g]).name    # noqa: E731
         robot, env = chk.robot_geoms, chk.env_geoms
         self.tool = {s: [g for g in robot if name(g).startswith(f"{ik.TOOL_GEOM}{s}_")] for s in "rl"}
-        self.cam = {s: [g for g in robot if name(g).startswith(f"{ik.CAMERA_GEOM}{s}_")] for s in "rl"}
+        # the camera with what holds it, on the forearm or on the flange: under the product rule Rules.food
+        self.cam = {s: [g for g in robot if name(g).startswith((f"{ik.CAMERA_GEOM}{s}_", f"{ik.MOUNT_GEOM}{s}_"))]
+                    for s in "rl"}
         tools = set(self.tool["r"] + self.tool["l"])
         self.bail_geoms = [g for g in env if name(g).startswith(g2_model.BAIL_GEOM_PREFIX)]
         # the arm links proper: under the product rule (Rules.wrist), as the camera is under Rules.food

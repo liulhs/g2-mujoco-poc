@@ -266,6 +266,9 @@ def main() -> int:
     if doc.get("expected_end_effector", "omnipicker") != g2_model.TOOL:
         raise SystemExit(f"{plan.name} was planned for {doc.get('expected_end_effector')}, the model is built for "
                          f"{g2_model.TOOL}: set G2_TOOL (and G2_CAMERA) as for the planner")
+    camera_error = g2_model.plan_camera_error(doc)
+    if camera_error:
+        raise SystemExit(f"{plan.name}: {camera_error}")
     cell = doc.get("workcell")
     if cell:      # a scoop plan names the workcell variant it was planned in; build the same one
         g2_model.SOURCE_BIN["h"] = float(cell["bin_height_in"])

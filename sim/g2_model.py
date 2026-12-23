@@ -13,6 +13,10 @@ End effector, by environment variable:
                               (G2/cad/broccoli_scoop/revf2/out/proxy/<A|B>_m10/collision_proxy.json)
     G2_CAMERA=forearm         also attach the forearm camera and its bracket to arm_*_link5
                               (G2/cad/camera_forearm/out/bracket); only with a scoop
+    G2_CAMERA=flange          the stacked camera mount instead: arm flange -> camera plate with mast and
+                              camera -> scoop adapter -> scoop, on both arms (G2/cad/camera_mount/revc1/out).
+                              The scoop, its mass, tcp_* and bowl_* sit one plate thickness further along
+                              the tool axis; only with a scoop. See FLANGE_MOUNT below
     G2_CAD_DIR=<path>         where G2/cad is, when it is not next to sim/ (a git worktree finds
                               the main checkout's through the sim/official link)
 The scoop and camera shapes, poses and masses are read from those CAD outputs at build time.
@@ -49,6 +53,7 @@ the hopper and the carton; layout_options() lists what is not at its default, fo
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -78,10 +83,35 @@ if TOOL != "omnipicker" and TOOL not in REVF2_TOOLS and not _TOOL_RE:
                      f"reve_s125, got {TOOL!r}")
 HAS_GRIPPER = TOOL == "omnipicker"
 CAMERA = os.environ.get("G2_CAMERA", "")
-if CAMERA not in ("", "forearm"):
-    raise ValueError(f"G2_CAMERA must be unset or forearm, got {CAMERA!r}")
+if CAMERA not in ("", "forearm", "flange"):
+    raise ValueError(f"G2_CAMERA must be unset, forearm or flange, got {CAMERA!r}")
 if CAMERA and HAS_GRIPPER:
-    raise ValueError("G2_CAMERA=forearm needs a scoop tool (G2_TOOL=reve_...): the Omnipicker model keeps its own camera")
+    raise ValueError(f"G2_CAMERA={CAMERA} needs a scoop tool (G2_TOOL=reve_...): the Omnipicker model keeps its own camera")
+CAMERA_OPTIONS = ("none", "forearm", "flange")     # what a plan's "camera" field may say; "none" = G2_CAMERA unset
+
+
+def plan_camera_error(doc: dict) -> str | None:
+    """Why a plan cannot be used in this model as far as the camera option goes, or None when it can.
+
+    A plan is made for one G2_CAMERA and says so in its `camera` field. With the flange mount the scoop
+    sits one plate thickness further out, so a plan made without it reaches that much too far in a model
+    (or on a robot) that has it, and the other way round. A plan with no `camera` field (the Omnipicker
+    plan, earlier scoop plans) was made without the plate and is taken as such: it is used with G2_CAMERA
+    unset or forearm, and refused with flange."""
+    here = CAMERA or "none"
+    made = doc.get("camera")
+    if made is None:
+        return (None if here != "flange" else
+                "the plan does not name a camera option, so it was made without the camera plate; the model is "
+                "built with G2_CAMERA=flange, where the scoops sit one plate thickness further out")
+    if made not in CAMERA_OPTIONS:
+        return f"the plan names an unknown camera option {made!r}"
+    if made != here:
+        return (f"the plan was made with G2_CAMERA={made}, the model is built with G2_CAMERA={here}: set G2_CAMERA "
+                "as for the planner")
+    return None
+
+
 # official top-level xacro: with the Omnipicker, or the arm alone (no gripper, no wrist camera)
 XACRO_VARIANT = "omnipicker" if HAS_GRIPPER else "no_gripper"
 URDF_SRC = BUILD / "official" / f"g2_{ARM}_{XACRO_VARIANT}_fine.urdf"
@@ -89,6 +119,23 @@ URDF_SRC = BUILD / "official" / f"g2_{ARM}_{XACRO_VARIANT}_fine.urdf"
 TOOL_GEOM_PREFIX = "tool_"
 CAMERA_GEOM_PREFIX = "fcam_"
 CAMERA_SLAB_M = 0.035      # the bracket is cut into convex slabs this long along the forearm
+# G2_CAMERA=flange: the camera mount stacked between the arm flange and the scoop adapter. Its collision
+# pieces are fmnt_<side>_<piece>_<i> on arm_<side>_end_link, in three separately named kinds:
+#   plate  the printed camera plate with its mast (one part), cut into convex slabs along the mast
+#   head   the cradle with the camera in it: the slide-on cradle with its cap around the housing box,
+#          the larger of the two cradle versions (the camera is not measured yet)
+#   plug   the room a right-angle plug needs behind the camera (two boxes: the plug, then the cable going down)
+MOUNT_GEOM_PREFIX = "fmnt_"
+MOUNT_PIECES = ("plate", "head", "plug")
+FLANGE_MOUNT = dict(
+    rev="revc1",                  # folder under G2/cad/camera_mount; its out/ is read at build time
+    # the plate with mast is cut into convex pieces at these distances from the tool axis along the mast
+    # (mm): the disc, the neck, the foot of the bar, the straight bar, and six for the head seat. Each
+    # piece's hull then stands at most 2 mm outside the part's own cross-sections (check_tool_model.py)
+    cuts_mm=(34.0, 43.0, 64.0, 172.0, 178.0, 184.0, 190.0, 196.0, 202.0),
+    head_parts=("cradle", "cap", "ref_housing"),     # STLs whose common hull is the head
+    plug_points=("gate_cable_ra_r.npz", "plug_body"),  # the right-angle plug body, points in the mount's frame
+)
 # Official TCP note: the URDF no longer has a gripper centre link and asks downstream
 # code to offset from gripper_<side>_base_link; Genie Sim configs place the grasp
 # centre ~0.13 m past the end-effector mount, i.e. ~0.131 m from gripper_r_base_link.
@@ -501,14 +548,45 @@ def tool_proxy_path(side: str = "r") -> Path:
 
 def load_tool_proxy(side: str = "r") -> dict:
     """The proxy file of the scoop on arm `side`, checked for the frame and units this module assumes.
-    Every file is written for the right arm; tool_left_map() carries it to the left one."""
+    Every file is written for the right arm; tool_left_map() carries it to the left one.
+
+    With G2_CAMERA=flange the document returned is the scoop where it sits on the camera plate: every
+    position in it (collision pieces, the tcp block, the centres of mass) is one plate thickness further
+    along the tool axis than in the file, and `camera_plate` says so. tool_tcp(), bowl_frame() and every
+    other reader of the document therefore get the moved values."""
     path = tool_proxy_path(side)
     if not path.exists():
         raise FileNotFoundError(f"G2_TOOL={TOOL}: {path} not found")
     doc = json.loads(path.read_text())
     if doc.get("frame") != "arm_r_end_link" or doc.get("units") != "m":
         raise ValueError(f"{path}: expected frame arm_r_end_link in m, got {doc.get('frame')!r} in {doc.get('units')!r}")
+    if CAMERA == "flange":
+        _move_tool_doc(doc, flange_mount()["plate_t_m"])
     return doc
+
+
+def _move_tool_doc(doc: dict, t: float) -> None:
+    """Move every position of a scoop proxy document t metres along the tool axis (+z of the end link, the
+    file's frame): the scoop on a camera plate of thickness t. The flange face and the wrist centre are
+    the robot's and stay."""
+    if "+z out of the flange along the tool axis" not in doc.get("frame_note", ""):
+        raise ValueError(f"cannot move the scoop along the tool axis: frame_note = {doc.get('frame_note')!r}")
+    shift = np.array([0.0, 0.0, float(t)])
+    move = lambda v: (np.asarray(v, float) + shift).round(9).tolist()  # noqa: E731
+    for piece in doc["pieces"]:
+        for key in ("vertices_m", "aabb_min_m", "aabb_max_m", "centroid_m"):
+            if key in piece:
+                piece[key] = move(piece[key])
+    for value in doc["tcp"].values():
+        if isinstance(value, dict) and "xyz_m" in value:
+            value["xyz_m"] = move(value["xyz_m"])
+    pay = doc["payload_for_the_sim"]
+    for key in ("tool_com_m", "struck_centroid_m"):
+        if key in pay:
+            pay[key] = move(pay[key])
+    pay.pop("tool_com_G_mm", None)          # the scoop CAD's own frame: not moved, so not passed on
+    doc["camera_plate"] = dict(thickness_m=float(t), note="every position in this document is moved this far along "
+                               "the tool axis (+z) from the file: the scoop sits on the camera plate")
 
 
 def tool_left_map(doc: dict) -> np.ndarray:
@@ -704,9 +782,9 @@ def load_camera_parts() -> tuple[dict, list[tuple[dict, np.ndarray]]]:
                  for p in man["parts"]]
 
 
-def _clip_z(poly: np.ndarray, z: float, keep_above: bool) -> np.ndarray:
-    """Clip a convex polygon (n x 3) by the plane z = const, keeping one side."""
-    d = (poly[:, 2] - z) * (1.0 if keep_above else -1.0)
+def _clip_z(poly: np.ndarray, z: float, keep_above: bool, axis: int = 2) -> np.ndarray:
+    """Clip a convex polygon (n x 3) by the plane z = const (or that of another axis), keeping one side."""
+    d = (poly[:, axis] - z) * (1.0 if keep_above else -1.0)
     out = []
     for i in range(len(poly)):
         j = (i + 1) % len(poly)
@@ -717,19 +795,23 @@ def _clip_z(poly: np.ndarray, z: float, keep_above: bool) -> np.ndarray:
     return np.array(out).reshape(-1, 3)
 
 
-def _slabs(stl: Path) -> list[np.ndarray]:
+def _slabs(stl: Path, axis: int = 2, cuts_mm: tuple[float, ...] | None = None) -> list[np.ndarray]:
     """Cut a mesh (mm) into slabs along z (the forearm axis); returns each slab's points in metres.
-    Their hulls together cover the part, and follow an L-shaped bracket far closer than one hull."""
+    Their hulls together cover the part, and follow an L-shaped bracket far closer than one hull.
+    `axis` and `cuts_mm`: cut along another axis of the file, at these places instead of evenly."""
     import trimesh
 
     tris = np.asarray(trimesh.load(stl, force="mesh").triangles, float)
-    z0, z1 = tris[:, :, 2].min(), tris[:, :, 2].max()
-    n = max(1, int(np.ceil((z1 - z0) / (CAMERA_SLAB_M * 1e3) - 1e-9)))
-    edges = np.linspace(z0, z1, n + 1)
+    z0, z1 = tris[:, :, axis].min(), tris[:, :, axis].max()
+    if cuts_mm is None:
+        n = max(1, int(np.ceil((z1 - z0) / (CAMERA_SLAB_M * 1e3) - 1e-9)))
+        edges = np.linspace(z0, z1, n + 1)
+    else:
+        edges = np.array([z0, *sorted(c for c in cuts_mm if z0 < c < z1), z1])
     out = []
     for a, b in zip(edges[:-1], edges[1:]):
-        pts = [_clip_z(_clip_z(t, a, True), b, False) for t in tris
-               if t[:, 2].max() >= a and t[:, 2].min() <= b]
+        pts = [_clip_z(_clip_z(t, a, True, axis), b, False, axis) for t in tris
+               if t[:, axis].max() >= a and t[:, axis].min() <= b]
         V = np.unique(np.round(np.vstack([p for p in pts if len(p)]), 6), axis=0) if pts else np.zeros((0, 3))
         if len(V) >= 4 and np.ptp(V, axis=0).min() > 1e-6:
             out.append(V * 1e-3)
@@ -754,6 +836,187 @@ def _add_forearm_cameras(spec: mujoco.MjSpec) -> None:
             com, unit_inertia = _solid_inertia(pieces)
             mass = float(part["mass_g"]) * 1e-3
             _add_inertial(l5, f"fcam_{side}_{part['name']}", mass, com, mass * unit_inertia)
+
+
+# ---- G2_CAMERA=flange: the camera mount stacked on the flange (read from the CAD outputs) --------------
+def flange_mount_dir() -> Path:
+    """The out/ folder of the camera mount revision the model uses."""
+    return cad_dir() / "camera_mount" / FLANGE_MOUNT["rev"] / "out"
+
+
+def plate_thickness_from_mast(stl: Path, flange_z_mm: float) -> float:
+    """Thickness (mm) of the camera plate measured on the part itself: between the flat face that lies on
+    the arm flange and the flat face the scoop adapter lies on. Both are normal to the tool axis (z of the
+    file) and are searched inside the bolt circle's neighbourhood (within 27 mm of the tool axis); the
+    rear one is the face at the flange plane, the front one the largest flat area that looks forward."""
+    import trimesh
+
+    mesh = trimesh.load(stl, force="mesh")
+    tri, normal, area = np.asarray(mesh.triangles), np.asarray(mesh.face_normals), np.asarray(mesh.area_faces)
+    centre = tri.mean(axis=1)
+    near = np.hypot(centre[:, 0], centre[:, 1]) < 27.0
+    back = near & (normal[:, 2] < -0.999) & (np.abs(centre[:, 2] - flange_z_mm) < 1e-3)
+    if area[back].sum() < 500.0:
+        raise ValueError(f"{stl}: no flat face on the flange plane z = {flange_z_mm}")
+    front = near & (normal[:, 2] > 0.999)
+    levels = np.round(centre[front, 2], 3)
+    best = max(np.unique(levels), key=lambda z: area[front][levels == z].sum())
+    return float(best - flange_z_mm)
+
+
+@functools.lru_cache(maxsize=None)
+def _flange_mount(folder: str) -> dict:
+    out = Path(folder)
+    man = json.loads((out / "parts" / "manifest.json").read_text())
+    frame = man.get("frame", "")
+    m = re.search(r"flange face z = (-?\d+(?:\.\d+)?)", frame)
+    if not m or "+z tool axis" not in frame or "+x bowl opening side" not in frame or not man.get("units", "").startswith("mm"):
+        raise ValueError(f"{out / 'parts' / 'manifest.json'}: expected the scoop CAD frame G (+z tool axis, +x bowl "
+                         f"opening side, flange face z = ...) in mm, got frame {frame!r}, units {man.get('units')!r}")
+    flange_z = float(m.group(1))
+    if not np.allclose(_mount_to_end_link(np.array([man["camera_centre_G"]], float), flange_z)[0],
+                       np.array(man["camera_centre_E"], float) * 1e-3, atol=1e-6):
+        raise ValueError(f"{out}: the manifest's camera centre in G and in E do not agree with p_E = (-y_G, x_G, z_G - flange z)")
+    measured = plate_thickness_from_mast(out / "parts" / "mast.stl", flange_z)
+    stated = man.get("stack", {}).get("plate_t")
+    if stated is not None and abs(float(stated) - measured) > 0.05:
+        raise ValueError(f"{out}: the manifest says a {stated} mm plate, the mast's own faces are {measured:.3f} mm apart")
+    return dict(folder=out, manifest=man, flange_z_mm=flange_z, plate_t_measured_mm=measured,
+                plate_t_m=(float(stated) if stated is not None else measured) * 1e-3)
+
+
+def flange_mount() -> dict:
+    """The camera mount's CAD outputs: its manifest, the flange plane of its frame, and the plate thickness
+    (plate_t_m: the manifest's stack.plate_t, or, for a manifest without it, the distance between the
+    part's two clamped faces; when both exist they must agree within 0.05 mm)."""
+    return _flange_mount(str(flange_mount_dir()))
+
+
+def _mount_to_end_link(P: np.ndarray, flange_z_mm: float) -> np.ndarray:
+    """Points in the mount's CAD frame G (mm) -> arm_r_end_link (m): p_E = (-y_G, x_G, z_G - flange z)."""
+    P = np.asarray(P, float)
+    return np.c_[-P[:, 1], P[:, 0], P[:, 2] - flange_z_mm] * 1e-3
+
+
+_MOUNT_AXES = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])   # the rotation part of that map
+
+
+def mount_side_map(doc: dict, side: str) -> np.ndarray:
+    """Map of the camera mount from arm_r_end_link to arm_<side>_end_link: on the left arm the whole stack
+    is turned half a turn about the tool axis with the flange, as the scoop is. The scoop's own left map
+    is written as a mirror, which is the same thing for a scoop (it is symmetric about its mid plane) but
+    not for the mount, whose plug is off-centre. So the mirror is completed to the turn it stands for:
+    the scoop's map times the mirror in the scoop's mid plane (x of the end link)."""
+    S = tool_side_map(doc, side)
+    if np.linalg.det(S) < 0:
+        S = S @ np.diag([-1.0, 1.0, 1.0])
+    if not np.allclose(S @ [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]) or not np.isclose(np.linalg.det(S), 1.0):
+        raise ValueError(f"the scoop's left-arm map {np.diag(tool_side_map(doc, side))} is not a turn about the tool axis")
+    return S
+
+
+def _plug_boxes(P: np.ndarray, axis: np.ndarray) -> list[np.ndarray]:
+    """The plug room as convex pieces. P: the corner points of a prism that is a box, or an L of two boxes
+    (a right-angle plug: the plug body, then the cable going down), in the mount's frame; `axis`: the
+    camera's optical axis there. The L is cut at its inside corner, so no piece fills the corner."""
+    a = np.asarray(axis, float) / np.linalg.norm(axis)
+    w = np.cross([0.0, 0.0, 1.0], a)
+    w /= np.linalg.norm(w)                         # across: normal to the plane of the tool axis and the optical axis
+    F = np.c_[a, np.cross(w, a), w]                # columns: along the axis, up, across
+    Q = np.round(np.asarray(P, float) @ F, 4)
+    if len(np.unique(Q[:, 2])) != 2:
+        raise ValueError("the plug points are not a prism across the camera")
+    flat = np.unique(Q[:, :2], axis=0)
+    from scipy.spatial import ConvexHull
+
+    inside = np.setdiff1d(np.arange(len(flat)), ConvexHull(flat).vertices)
+    if len(inside) == 0:
+        groups = [Q]
+    elif len(inside) == 1:
+        # the L's inside corner: one leg lies above it, the other below; each leg is as long (along the axis)
+        # as its own points away from the corner's level, and ends at that level
+        corner = flat[inside[0]]
+        level = np.array([[corner[0], corner[1], Q[0, 2]]])
+        groups = [np.vstack([leg, np.c_[leg[:, :1], np.full(len(leg), corner[1]), leg[:, 2:]], level])
+                  for leg in (Q[Q[:, 1] > corner[1] + 1e-3], Q[Q[:, 1] < corner[1] - 1e-3])]
+    else:
+        raise ValueError("the plug points are neither a box nor an L of two boxes")
+    out = []
+    for G in groups:
+        lo, hi = G.min(axis=0), G.max(axis=0)
+        corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+        out.append(corners @ F.T)
+    return out
+
+
+def flange_mount_pieces() -> dict[str, list[np.ndarray]]:
+    """The mount's convex collision pieces in arm_r_end_link (m), by kind (MOUNT_PIECES):
+    plate: the camera plate with mast, cut along the mast at FLANGE_MOUNT["cuts_mm"];
+    head:  one hull round the slide-on cradle, its cap and the camera housing box;
+    plug:  the right-angle plug room, one box per leg of the L."""
+    import trimesh
+
+    fm = flange_mount()
+    parts, fz = fm["folder"] / "parts", fm["flange_z_mm"]
+    to_E = lambda V_mm: _mount_to_end_link(V_mm, fz)  # noqa: E731
+    plate = [to_E(V * 1e3) for V in _slabs(parts / "mast.stl", axis=0, cuts_mm=FLANGE_MOUNT["cuts_mm"])]
+    head = [to_E(np.vstack([np.asarray(trimesh.load(parts / f"{n}.stl", force="mesh").vertices, float)
+                            for n in FLANGE_MOUNT["head_parts"]]))]
+    file, key = FLANGE_MOUNT["plug_points"]
+    plug = [to_E(V) for V in _plug_boxes(np.load(parts / file)[key], fm["manifest"]["optical_axis_G"])]
+    return dict(plate=plate, head=head, plug=plug)
+
+
+def flange_mount_inertial() -> dict:
+    """Mass (kg), centre of mass and inertia tensor about it (kg m2) of the mount with camera, in
+    arm_r_end_link, and how they are made up (`parts`).
+
+    Total mass and centre of mass are the CAD's (out/checks.json, stack.mount_itself: printed parts as
+    sliced, the camera, and screws, plug and cable on the mast). The inertia is the sum of: the plate
+    with mast, the cradle and the cap as solids of their own shape at their sliced mass; the camera as a
+    uniform block the size of the housing box at the CAD's camera mass (ASSUMED: the camera has not been
+    weighed or measured); and the rest (screws, plug, cable) as a point mass at the one place that gives
+    the CAD's total centre of mass."""
+    import trimesh
+
+    fm = flange_mount()
+    parts, fz = fm["folder"] / "parts", fm["flange_z_mm"]
+    own = json.loads((fm["folder"] / "checks.json").read_text())["stack"]["mount_itself"]
+    total = float(own["total_kg"])
+    com = _mount_to_end_link(np.array([own["centre_of_mass_G"]], float), fz)[0]
+    rows = []
+    for name, stl in (("mast", "mast"), ("cradle", "cradle"), ("cap", "cap"), ("camera", "ref_housing")):
+        mesh = trimesh.load(parts / f"{stl}.stl", force="mesh")
+        mass = float(own["mass_kg"][name])
+        unit = np.asarray(mesh.moment_inertia, float) / mesh.volume * 1e-6        # per kg, about its own centre, G axes
+        rows.append((name, mass, _mount_to_end_link(np.array([mesh.center_mass]), fz)[0], mass * _MOUNT_AXES @ unit @ _MOUNT_AXES.T))
+    rest = total - sum(r[1] for r in rows)
+    if rest < -1e-9:
+        raise ValueError(f"{fm['folder'] / 'checks.json'}: the parts weigh more than the stated total")
+    if rest > 1e-6:
+        rows.append(("screws, plug, cable", rest, (total * com - sum(r[1] * r[2] for r in rows)) / rest, np.zeros((3, 3))))
+    inertia = np.zeros((3, 3))
+    for _, mass, c, I in rows:
+        d = c - com
+        inertia += I + mass * (d @ d * np.eye(3) - np.outer(d, d))
+    return dict(mass=total, com=com, inertia=inertia, parts=[dict(name=n, mass=m, com=c) for n, m, c, _ in rows])
+
+
+MOUNT_COLOURS = dict(plate=[0.95, 0.45, 0.10, 1], head=[0.20, 0.45, 0.85, 1], plug=[0.10, 0.60, 0.55, 1])
+
+
+def _add_flange_mounts(spec: mujoco.MjSpec) -> None:
+    """The stacked camera mount on both arm_*_end_link: collision pieces fmnt_<side>_<plate|head|plug>_<i>
+    and one body fmnt_<side> with its mass. The left one is the right one turned half a turn about the
+    tool axis (mount_side_map)."""
+    pieces, inr = flange_mount_pieces(), flange_mount_inertial()
+    for side in ("r", "l"):
+        R = mount_side_map(load_tool_proxy(side), side)
+        end = spec.body(f"arm_{side}_end_link")
+        for kind in MOUNT_PIECES:
+            for i, V in enumerate(pieces[kind]):
+                _add_convex(spec, end, f"{MOUNT_GEOM_PREFIX}{side}_{kind}_{i}", V @ R.T, MOUNT_COLOURS[kind])
+        _add_inertial(end, f"{MOUNT_GEOM_PREFIX}{side}".rstrip("_"), inr["mass"], R @ inr["com"], R @ inr["inertia"] @ R.T)
 
 
 def _box(body, name, center, half, rgba, group=1):
@@ -1025,6 +1288,8 @@ def build_model() -> mujoco.MjModel:
         _add_scoops(spec)
         if CAMERA == "forearm":
             _add_forearm_cameras(spec)
+        elif CAMERA == "flange":
+            _add_flange_mounts(spec)
     # put the wheels on the floor (base_link origin sits above the wheel contact point)
     probe = spec.compile()
     base.pos = [0.0, 0.0, -_lowest_robot_point(probe)]

@@ -286,12 +286,15 @@ def _install(monkeypatch: pytest.MonkeyPatch, robot: SimRobot, operator: Operato
 
 
 def _run(monkeypatch: pytest.MonkeyPatch, plan: Path, robot: SimRobot, *extra: str, operator: Operator | None = None,
-         scoops: str | None = "A", report: bool = True, pnc_lag: int = 3, pnc_state: int = 9) -> int:
+         scoops: str | None = "A", report: bool = True, pnc_lag: int = 3, pnc_state: int = 9,
+         camera: str | None = "none") -> int:
     operator = operator or Operator()
     _install(monkeypatch, robot, operator, pnc_lag, pnc_state)
     args = ["--plan", str(plan), "--execute", "--control-mode", str(SERVO_MODE), *extra]
     if scoops:
         args += ["--scoops", scoops]
+    if camera:
+        args += ["--camera", camera]
     if report and "--replay-report" not in extra:
         args += ["--replay-report", str(_report(plan))]
     robot.operator = operator
@@ -335,6 +338,48 @@ def test_stated_scoops_must_be_the_plans(tmp_path: Path, monkeypatch: pytest.Mon
     robot = SimRobot()
     assert _run(monkeypatch, plan, robot, "--until", "CARRY", scoops=stated) == (0 if ok else 2)
     assert bool(robot.log) == ok and not robot.gripper_calls
+
+
+@pytest.mark.parametrize("made, stated, ok", [
+    (None, "none", True), ("none", "none", True), ("forearm", "forearm", True), ("flange", "flange", True),
+    (None, "flange", False), ("none", "flange", False), ("forearm", "flange", False),     # a plate the plan lacks
+    ("flange", "none", False), ("flange", "forearm", False),                              # a plan with a plate, none on
+    (None, "forearm", False), ("forearm", "none", False)])                                # another camera's clearances
+def test_stated_camera_must_be_the_plans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                         caplog: pytest.LogCaptureFixture, made: str | None, stated: str,
+                                         ok: bool) -> None:
+    """The camera plate moves the scoop out by its thickness: a plan runs only on what it was made with."""
+    edit = None if made is None else (lambda d: d.update(camera=made, **({"camera_plate_m": 0.01} if made == "flange" else {})))
+    plan = _doc(tmp_path, edit=edit)
+    assert ("camera" in json.loads(plan.read_text())) == (made is not None)
+    assert rs.main(["--plan", str(plan), "--camera", stated]) == (0 if ok else 2)      # dry run too
+    robot = SimRobot()
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--until", "CARRY", camera=stated) == (0 if ok else 2)
+    assert bool(robot.log) == ok
+    assert ok or "--camera" in caplog.text
+
+
+@pytest.mark.parametrize("made", [None, "none", "forearm", "flange"])
+def test_execute_needs_the_camera_stated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                         caplog: pytest.LogCaptureFixture, made: str | None) -> None:
+    plan = _doc(tmp_path, edit=None if made is None else (lambda d: d.update(camera=made)))
+    robot = SimRobot()
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, camera=None) == 2
+    assert robot.log == [] and "--camera" in caplog.text
+    assert rs.main(["--plan", str(plan)]) == 0                      # a dry run does not need it
+
+
+def test_a_plan_with_an_unknown_camera_option_is_refused(tmp_path: Path) -> None:
+    for bad in ("mast", "", 0, ["flange"]):
+        assert rs.main(["--plan", str(_doc(tmp_path, edit=lambda d, b=bad: d.update(camera=b)))]) == 2
+
+
+def test_the_dry_run_names_the_camera_mount(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("INFO", logger="g2_scoop"):
+        assert rs.main(["--plan", str(_doc(tmp_path, edit=lambda d: d.update(camera="flange", camera_plate_m=0.01)))]) == 0
+    assert "flange" in caplog.text and "10 mm further out" in caplog.text
 
 
 def test_execute_needs_the_scoops_stated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -393,7 +438,7 @@ def test_keeps_the_gates_of_the_omnipicker_runner(tmp_path: Path, monkeypatch: p
         assert robot.log == []
     robot = SimRobot()
     _install(monkeypatch, robot, Operator())
-    assert rs.main(["--plan", str(_doc(tmp_path)), "--execute", "--scoops", "A", "--replay-report",
+    assert rs.main(["--plan", str(_doc(tmp_path)), "--execute", "--scoops", "A", "--camera", "none", "--replay-report",
                     str(_report(_doc(tmp_path)))]) == 2                       # no --control-mode
     assert robot.log == []
     assert _run(monkeypatch, assumed, SimRobot(), "--accept-assumed-layout", "--until", "UNFOLD") == 0
@@ -1053,7 +1098,7 @@ def test_a_stop_with_a_smaller_accepted_pose_error_is_checked_against_it(tmp_pat
     monkey_input = lambda prompt="": (asked.append(prompt), op(prompt))[1]      # noqa: E731
     _install(monkeypatch, robot, op)
     monkeypatch.setattr("builtins.input", monkey_input)
-    assert rs.main(["--plan", str(plan), "--execute", "--control-mode", str(SERVO_MODE), "--scoops", "A",
+    assert rs.main(["--plan", str(plan), "--execute", "--control-mode", str(SERVO_MODE), "--scoops", "A", "--camera", "none",
                     "--replay-report", str(_report(plan))]) == 0
     assert [("within 1.5 cm and 1 deg" in p) for p in asked if rs.POSE_PHRASE in p] == [False, True, False]
     caplog.clear()
