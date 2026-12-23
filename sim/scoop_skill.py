@@ -637,8 +637,8 @@ def check_params(p: DigParams, rig: Rig) -> Refusal | None:
         return bad(f"idle must be above or tucked, not {p.idle!r}")
     if not -45.0 <= p.entry_pitch_deg <= -10.0:
         return bad("entry pitch must be -45 to -10 deg (nose down)", p.entry_pitch_deg, -10.0)
-    if not -30.0 <= p.exit_pitch_deg <= 0.0:
-        return bad("exit pitch must be -30 to 0 deg", p.exit_pitch_deg, 0.0)
+    if not -30.0 <= p.exit_pitch_deg <= 10.0:       # above 0: the scoop curls up past level while still in the product
+        return bad("exit pitch must be -30 to 10 deg", p.exit_pitch_deg, 10.0)
     if p.exit_pitch_deg < p.entry_pitch_deg:
         return bad("exit pitch below the entry pitch: the scoop would turn nose down with its load",
                    p.exit_pitch_deg, p.entry_pitch_deg)
