@@ -67,7 +67,7 @@ DUMP_ENDS = ((0.22, 0.06), (0.22, 0.03), (0.22, 0.0), (0.28, 0.0), (0.28, 0.08),
 DIG_SPEED = 1.0                # set by --dig-speed
 LIFT_SPEED = 1.0               # set by --lift-speed
 FAST = False                   # set by --fast
-RULE_OVERRIDES: dict = {}      # set by --camera-above / --arm-above
+RULE_OVERRIDES: dict = {}      # set by --camera-above / --arm-above / --adapter-above
 UNFOLD_MAX_Z = 1.9             # m, the scoops stay below this on the way out of the reset pose when a path allows
 POUR = os.environ.get("POUR", "auto")       # auto, together, one
 POUR_MARGIN = 0.02             # m, between a scoop's side and the inside of the opening when pouring
@@ -78,15 +78,7 @@ DUMP_MIN_PITCH = -65.0         # the task's requirement
 DUMP_INSET = (0.36, 0.22)      # m, lip inside the near rim: level, and at the end of the dump
 DUMP_DZ = (0.16, 0.06)         # m, lip above the rim: level, and at the end of the dump
 
-# The default dig, one for all three tool sets. Why these numbers:
-# - entry at -28 deg: the peanut runs lift more the flatter the scoop enters (B at -19 lifts 81, at -25 56), but
-#   the arm link behind the bowl must stay 10 mm above the product (Rules.wrist). With an 80 mm deep lip -20 breaks
-#   that at once and -25 by 1 to 2 mm when the joints do not arrive together; -28 is the flattest pitch tried
-#   that keeps it in both arrival profiles;
-# - depth 80 mm: about 2.5 pieces more per mm, limited by the same wrist rule;
-# - push 140 mm: the long push of the best peanut stroke (U20b);
-# - exit at -20 deg: leaving at -20 keeps most of the load (A 51 of 65, B 40 of 55), -30 loses more.
-DEFAULT_DIG = dict(entry_x=0.45, entry_y=0.0, entry_pitch_deg=-28.0, depth=0.08, push=0.14, exit_pitch_deg=-20.0)
+DEFAULT_DIG = ss.DEFAULT_DIG      # the default dig and why: scoop_skill.py
 DEFAULT_BELOW_RIM = 0.10       # m, product surface below the rim for the default plan
 
 
@@ -135,6 +127,7 @@ class Planner:
                       jib_post=rig.jib_corner, ok=sw["refusal"] is None,
                       **({"min_camera_above_product_m": sw["food_m"], "min_arm_above_product_m": sw["wrist_m"]}
                          if "food_m" in sw else {}),
+                      **({"min_adapter_above_product_m": sw["adapter_m"]} if "adapter_m" in sw else {}),
                       **({"min_behind_bail_plane_m": sw["plane_m"]} if "plane_m" in sw else {}),
                       **({"failed": str(sw["refusal"])} if sw["refusal"] is not None else {}))
             if out is None:
@@ -932,7 +925,8 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
                         wc["bin_rim_z"] - wc["bin_floor_z"] - params.surface_h, 3)),
                     hopper_overhead_in=rig.overhead),
         clearance_required_m=dict(env=R.env, self=R.self_, scoops=R.scoops, scoop_to_bin_floor_digging=R.floor,
-                                  camera_above_product=R.food, arm_above_product=R.wrist),
+                                  camera_above_product=R.food, arm_above_product=R.wrist,
+                                  **({"adapter_above_product": R.adapter} if R.adapter is not None else {})),
         setup=dict(note="RESET to the first CARRY is a one-time setup leg; the cycle repeats from CARRY",
                    highest_scoop_point_m=round(setup_peak, 3), preferred_below_m=UNFOLD_MAX_Z),
         dig=dict(params=params.written(), floor_clearance_m=R.floor, standoff_m=res.summary["standoff"],
@@ -1006,6 +1000,9 @@ def main() -> int:
     ap.add_argument("--camera-above", type=float, default=None, help="camera and bracket above the product, m (rule, default 0.05)")
     ap.add_argument("--arm-above", type=float, default=None,
                     help="arm links above the product, m (rule, default 0.01; negative lets the flange dip in)")
+    ap.add_argument("--adapter-above", type=float, default=None,
+                    help="the scoop's flange adapter above the product, m (rule; default 0 with G2_CAMERA=flange, "
+                         "not checked otherwise)")
     ap.add_argument("--lift-speed", type=float, default=1.0, help="speed of the loaded lift out of the product against the others")
     ap.add_argument("--dig-speed", type=float, default=1.0,
                     help="speed of the dig moves against the others (speed_scale of those waypoints, read by replay.py)")
@@ -1022,6 +1019,8 @@ def main() -> int:
     DIG_SPEED, FAST, LIFT_SPEED = a.dig_speed, a.fast, a.lift_speed
     if a.camera_above is not None:
         RULE_OVERRIDES["food"] = a.camera_above
+    if a.adapter_above is not None:
+        RULE_OVERRIDES["adapter"] = a.adapter_above
     if a.arm_above is not None:
         RULE_OVERRIDES["wrist"] = a.arm_above
     params = DigParams(surface_h=inner - a.below_rim, arms=a.arms, **{k: getattr(a, k) for k in DEFAULT_DIG})

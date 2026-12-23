@@ -427,11 +427,11 @@ def limit_of(refusal: str) -> str:
     import re
     head = refusal.split(":")[0]
     held = re.findall(r"(torso tilt [\d.]+ deg|waist shift \d+ mm|com [\d.]+ m|joint \w+ at its limit|coupled joint limit|"
-                      r"(?:env|self|wrist|food|scoops|plane) -?\d+ mm \([^)]*\))", refusal)
+                      r"(?:env|self|wrist|food|adapter|scoops|plane) -?\d+ mm \([^)]*\))", refusal)
     m = re.match(r"[^:]*: (\w+) (-?[\d.e-]+) \(needs ([\d.e-]+)\) ([^\[;]*)", refusal)
     if m and m.group(1) != "ik":
         return f"{head}: {m.group(1)} {float(m.group(2)) * 1e3:.0f} mm, needs {float(m.group(3)) * 1e3:.0f} ({m.group(4).strip()})" \
-            if m.group(1) in ("env", "self", "wrist", "food", "scoops", "plane") else f"{head}: {m.group(1)} {m.group(2)} (cap {m.group(3)})"
+            if m.group(1) in ("env", "self", "wrist", "food", "adapter", "scoops", "plane") else f"{head}: {m.group(1)} {m.group(2)} (cap {m.group(3)})"
     return f"{head}: " + ("; ".join(dict.fromkeys(held)) or "reach")
 
 

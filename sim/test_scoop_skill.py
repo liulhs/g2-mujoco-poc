@@ -27,7 +27,7 @@ import scoop_skill as ss  # noqa: E402
 from scoop_skill import DigParams  # noqa: E402
 
 LIMITS = {"parameters", "ik", "env", "self", "scoops", "food", "wrist", "coupled", "tilt", "shift", "pitch", "path",
-          "joint", "plane", "idle", "com", "floor"}
+          "joint", "plane", "idle", "com", "floor", "adapter"}
 
 
 @pytest.fixture(scope="module")
@@ -42,9 +42,8 @@ def inner(rig):
 
 @pytest.fixture(scope="module")
 def good(rig, inner):
-    """The default dig of the planner, near the top of a 30 in bin."""
-    return ss.dig(rig, DigParams(surface_h=inner - 0.10, entry_x=0.45, entry_pitch_deg=-28, depth=0.08, push=0.14,
-                                 exit_pitch_deg=-20))
+    """The default dig of the planner (ss.DEFAULT_DIG: by camera option), near the top of a 30 in bin."""
+    return ss.dig(rig, DigParams(surface_h=inner - 0.10, **ss.DEFAULT_DIG))
 
 
 @pytest.mark.parametrize("change, word", [

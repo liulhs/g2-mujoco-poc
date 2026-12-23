@@ -22,7 +22,7 @@ The chassis does not move during the chain; its station is part of the result.
 Rules checked at every waypoint and along every straight joint-space move between two of them:
 robot to workcell 50 mm (bin walls included, always); scoop to bin floor `Rules.floor` (the scoop is in the
 product there); camera and bracket `Rules.food` and arm links `Rules.wrist` above the product surface (only the
-scoop touches product); self clearance and
+scoop touches product), and with `Rules.adapter` set the scoop's flange adapter that far above it too; self clearance and
 coupled joint limits of ik.py; scoop to scoop 20 mm; torso tilt and waist shift; joint limits with ik.py's
 margin and shoulder j2 < 0 (by the solver's bounds); and, while loaded, the pitch inside the band of the move.
 
@@ -74,9 +74,13 @@ class Rules:
     wall_margin: float = 0.12            # lip centre to a bin wall, by the parameters alone
     com_forward: float | None = None     # cap on the centre of mass ahead of the wheel-base centre (None: not checked)
     load_kg: float = 0.0                 # product in each scoop, counted in the centre of mass
+    adapter: float | None = None         # the scoop's flange adapter above the product surface (None: not checked)
 
 
-RULES = Rules()
+# With the camera mount stacked on the flange the adapter is the lowest piece next to the plate, and the dig is
+# chosen so that it stays out of the product: checked like the camera, at 0 mm. Without the plate it is not checked
+# (the plans made that way let the bare adapter dip in by up to 11 mm when the joints do not arrive together).
+RULES = Rules(adapter=0.0) if g2_model.CAMERA == "flange" else Rules()
 
 
 @dataclass(frozen=True)
@@ -106,7 +110,29 @@ class DigParams:
         return d
 
 
+# The default dig, one for all three tool sets. Why these numbers:
+# - entry at -28 deg: the peanut runs lift more the flatter the scoop enters (B at -19 lifts 81, at -25 56), but
+#   the arm link behind the bowl must stay 10 mm above the product (Rules.wrist). With an 80 mm deep lip -20 breaks
+#   that at once and -25 by 1 to 2 mm when the joints do not arrive together; -28 is the flattest pitch tried
+#   that keeps it in both arrival profiles;
+# - depth 80 mm: about 2.5 pieces more per mm, limited by the same wrist rule;
+# - push 140 mm: the long push of the best peanut stroke (U20b);
+# - exit at -20 deg: leaving at -20 keeps most of the load (A 51 of 65, B 40 of 55), -30 loses more.
+DEFAULT_DIG = dict(entry_x=0.45, entry_y=0.0, entry_pitch_deg=-28.0, depth=0.08, push=0.14, exit_pitch_deg=-20.0)
+if g2_model.CAMERA == "flange":
+    # With the camera mount stacked on the flange the plate is the lowest part behind the bowl: at -28 deg and
+    # 80 mm it is 49.7 mm above the product in the push when the joints do not arrive together (50 needed), and the
+    # adapter under it dips in. The plate rises about 6 mm and the adapter 4.5 mm per degree of entry pitch. -40 is
+    # the flattest entry of those tried (-28 to -40, depth 50 to 100 mm) that keeps the full depth with the plate
+    # 60 mm and the adapter 1 mm above the product in both arrival profiles; estimated cost about a quarter of
+    # the load (entry pitch is worth about 3 pieces per degree, depth 2.5 per mm in the peanut runs).
+    DEFAULT_DIG["entry_pitch_deg"] = -40.0
+
 STANDOFFS = (0.445, 0.50, 0.56)      # tried in this order when DigParams.standoff is None
+# How often a move of the dig that breaks a rule is halved. With the camera mount on the flange once more: the plate
+# and the adapter ride low over the product in the push, where the torso joints move far, and a move must be short
+# for them to stay up when the joints do not arrive together.
+REFINE_DEPTH = 3 if g2_model.CAMERA == "flange" else 2
 
 
 @dataclass(frozen=True)
@@ -216,6 +242,7 @@ class Rig:
         # the camera with what holds it, on the forearm or on the flange: under the product rule Rules.food
         self.cam = {s: [g for g in robot if name(g).startswith((f"{ik.CAMERA_GEOM}{s}_", f"{ik.MOUNT_GEOM}{s}_"))]
                     for s in "rl"}
+        self.adapter = [g for s in "rl" for g in self.tool[s] if name(g) == f"{ik.TOOL_GEOM}{s}_mount"]
         tools = set(self.tool["r"] + self.tool["l"])
         self.bail_geoms = [g for g in env if name(g).startswith(g2_model.BAIL_GEOM_PREFIX)]
         # the arm links proper: under the product rule (Rules.wrist), as the camera is under Rules.food
@@ -372,6 +399,9 @@ class Rig:
                            "camera or bracket above the product surface")
             out["wrist"] = (min(cutoff, self.low_point(self.link_geoms, box) - ctx.surface_z), R.wrist,
                             "arm link above the product surface")
+            if R.adapter is not None:
+                out["adapter"] = (min(cutoff, self.low_point(self.adapter, box) - ctx.surface_z), R.adapter,
+                                  "scoop adapter above the product surface")
         if ctx.surface_z is not None and ctx.idle:
             wc = self.wc
             low = self.low_point([g for s in ctx.idle for g in self.tool[s]], (*wc["bin_x"], *wc["bin_y"]))
@@ -870,7 +900,7 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
             return fail(ref)
     wps[-1]["name"] = "CLEAR"
 
-    # 4. every move between neighbours; a move that breaks a rule gets a waypoint in its middle (twice at most)
+    # 4. every move between neighbours; a move that breaks a rule gets a waypoint in its middle (REFINE_DEPTH times at most)
     def move_ctx(a: dict, b: dict) -> Ctx:
         pa, pb = ({s: w["targets"][s].pitch_deg for s in active} for w in (a, b))
         loaded = a["loaded"] and b["loaded"]
@@ -882,7 +912,7 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
         mv = rig.move(a["q"], b["q"], move_ctx(a, b), stage, moves_n)
         if mv["refusal"] is None:
             return [{**b, "move": {k: v for k, v in mv.items() if k != "refusal"}}], None
-        if depth >= 2:
+        if depth >= REFINE_DEPTH:
             return [], mv["refusal"]
         tg = {s: ArmTarget(tuple(0.5 * (np.array(a["targets"][s].lip) + np.array(b["targets"][s].lip))),
                            0.5 * (a["targets"][s].pitch_deg + b["targets"][s].pitch_deg), b["targets"][s].hold)
@@ -917,7 +947,8 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
             w["name"] = stage
             start = i + 1
     moves = [w["move"] for w in wps[1:]]
-    lows = {k: min(m[k] for m in moves if k in m) for k in ("env_m", "self_m", "scoops_m", "food_m", "wrist_m")}
+    lows = {k: min(m[k] for m in moves if k in m) for k in ("env_m", "self_m", "scoops_m", "food_m", "wrist_m")
+            + (("adapter_m",) if R.adapter is not None else ())}
     lip_end = {s: keys[s]["push"] for s in active}
     summary = dict(standoff=standoff, waypoints=len(wps), turn_up_lip_below_rim=round(rim - turn_up_z, 3),
                    deepest_lip_below_rim=round(rim - min(float(v[1]) for v in lip_end.values()), 3),
