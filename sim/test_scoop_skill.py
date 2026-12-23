@@ -290,6 +290,23 @@ def test_the_left_mount_is_turned_not_mirrored():
 def test_a_plan_is_used_only_with_the_camera_option_it_was_made_with(monkeypatch, made, here, ok):
     monkeypatch.setattr(g2_model, "CAMERA", here)
     doc = {} if made is None else {"camera": made}
+    if made == "flange":
+        doc["camera_plate_m"] = g2_model.flange_mount()["plate_t_m"]
+    assert (g2_model.plan_camera_error(doc) is None) == ok
+
+
+@pytest.mark.parametrize("here, camera, plate, ok", [
+    ("flange", "flange", "model", True), ("flange", "flange", "absent", False), ("flange", "flange", None, False),
+    ("flange", "flange", 0.012, False), ("flange", "flange", 0.0, False), ("flange", "flange", float("nan"), False),
+    ("flange", "flange", "0.01", False), ("flange", "flange", True, False),
+    ("forearm", "forearm", "absent", True), ("forearm", "forearm", "model", False), ("", "none", "model", False),
+    ("", None, "model", False), ("", None, "absent", True)])
+def test_a_flange_plan_must_carry_the_models_plate(monkeypatch, here, camera, plate, ok):
+    """The scoops sit one plate thickness further out: the plan's plate is the model's, and only a flange plan has one."""
+    monkeypatch.setattr(g2_model, "CAMERA", here)
+    doc = {} if camera is None else {"camera": camera}
+    if plate != "absent":
+        doc["camera_plate_m"] = g2_model.flange_mount()["plate_t_m"] if plate == "model" else plate
     assert (g2_model.plan_camera_error(doc) is None) == ok
 
 
@@ -308,3 +325,7 @@ def test_replay_refuses_a_plan_made_with_another_camera_option(monkeypatch, tmp_
     if FLANGE:
         with pytest.raises(SystemExit, match="camera plate"):
             replay.main()
+        for bad in ({}, {"camera_plate_m": g2_model.flange_mount()["plate_t_m"] + 0.002}, {"camera_plate_m": None}):
+            plan.write_text(json.dumps(dict(expected_end_effector=g2_model.TOOL, camera="flange", waypoints=[], **bad)))
+            with pytest.raises(SystemExit, match="camera_plate_m"):
+                replay.main()

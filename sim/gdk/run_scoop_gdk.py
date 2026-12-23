@@ -249,6 +249,16 @@ def load_scoop_plan(path: Path) -> ScoopPlan:
     if doc.get("camera", "none") not in CAMERAS:
         raise Abort(f"{path.name} names a camera option this runner does not know ({doc.get('camera')!r}; it knows "
                     f"{', '.join(CAMERAS)}): where its scoops sit on the flange is not known")
+    plate = doc.get("camera_plate_m")
+    if doc.get("camera", "none") == "flange":
+        if not _finite(plate) or plate <= 0:
+            raise Abort(f"{path.name} was made with the camera plate on the flange but does not say how thick the "
+                        f"plate is (camera_plate_m {plate!r}, needs a length above 0): how far out its scoops sit "
+                        "is not known. Plan it again with the present plan_scoop.py")
+    elif "camera_plate_m" in doc:
+        raise Abort(f"{path.name} carries a camera plate thickness (camera_plate_m {plate!r}) but was made with "
+                    f"camera {doc.get('camera', 'none')!r}, which has no plate: the two do not belong together, so "
+                    "where its scoops sit on the flange is not known")
     fitted = tuple((doc.get("tools") or {}).get(s, {}).get("option") for s in "rl")
     if fitted != OPTIONS[tool]:
         raise Abort(f"{path.name}: its tools block says right {fitted[0]}, left {fitted[1]}, which is not {tool}")

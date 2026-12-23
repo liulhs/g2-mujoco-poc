@@ -363,7 +363,8 @@ def test_stated_camera_must_be_the_plans(tmp_path: Path, monkeypatch: pytest.Mon
 @pytest.mark.parametrize("made", [None, "none", "forearm", "flange"])
 def test_execute_needs_the_camera_stated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                          caplog: pytest.LogCaptureFixture, made: str | None) -> None:
-    plan = _doc(tmp_path, edit=None if made is None else (lambda d: d.update(camera=made)))
+    plan = _doc(tmp_path, edit=None if made is None else (
+        lambda d: d.update(camera=made, **({"camera_plate_m": 0.01} if made == "flange" else {}))))
     robot = SimRobot()
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, camera=None) == 2
@@ -374,6 +375,30 @@ def test_execute_needs_the_camera_stated(tmp_path: Path, monkeypatch: pytest.Mon
 def test_a_plan_with_an_unknown_camera_option_is_refused(tmp_path: Path) -> None:
     for bad in ("mast", "", 0, ["flange"]):
         assert rs.main(["--plan", str(_doc(tmp_path, edit=lambda d, b=bad: d.update(camera=b)))]) == 2
+
+
+@pytest.mark.parametrize("camera, plate, ok", [
+    ("flange", 0.01, True), ("flange", "absent", False), ("flange", None, False), ("flange", 0.0, False),
+    ("flange", -0.01, False), ("flange", float("nan"), False), ("flange", float("inf"), False), ("flange", "0.01", False),
+    ("flange", True, False),
+    ("none", "absent", True), ("forearm", "absent", True), ("absent", "absent", True),
+    ("none", 0.01, False), ("forearm", 0.01, False), ("absent", 0.01, False), ("none", None, False), ("forearm", 0.0, False)])
+def test_camera_and_plate_thickness_must_belong_together(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                         caplog: pytest.LogCaptureFixture, camera, plate, ok) -> None:
+    """A flange plan says how thick its plate is (a finite length above 0); a plan without the plate carries none."""
+    def edit(d: dict) -> None:
+        if camera != "absent":
+            d["camera"] = camera
+        if plate != "absent":
+            d["camera_plate_m"] = plate
+
+    plan = _doc(tmp_path, edit=edit)
+    stated = "none" if camera == "absent" else camera
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert rs.main(["--plan", str(plan)]) == (0 if ok else 2)                       # the dry run refuses it too
+        robot = SimRobot()
+        assert _run(monkeypatch, plan, robot, "--until", "CARRY", camera=stated) == (0 if ok else 2)
+    assert ok or (robot.log == [] and "camera_plate_m" in caplog.text)
 
 
 def test_the_dry_run_names_the_camera_mount(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
