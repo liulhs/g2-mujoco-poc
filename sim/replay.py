@@ -20,6 +20,7 @@ import numpy as np
 import g2_model
 import ik
 import render
+from gdk.plan_hash import plan_hash
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "out"
@@ -400,7 +401,7 @@ def main() -> int:
                                      linear_accel_m_s2=BASE_LIN_ACCEL, yaw_accel_rad_s2=BASE_YAW_ACCEL),
                   arm_velocity_feed_forward=bool(ARM_VELOCITY_FF),
                   smooth_timing=dict(on=smooth, max_joint_accel_rad_s2=MAX_JOINT_ACCEL, corner=CORNER) if smooth else False,
-                  plan=plan.name, arm=g2_model.ARM, frame_beam_in=g2_model.FRAME_SLAB_IN,
+                  plan=plan.name, plan_sha256=plan_hash(doc), arm=g2_model.ARM, frame_beam_in=g2_model.FRAME_SLAB_IN,
                   robot_workcell_contacts=contacts_env, robot_self_contacts=contacts_self,
                   min_env_clearance_m=round(low["env"]["distance"], 4), min_env_at=low["env"]["at"],
                   min_self_clearance_m=round(low["self"]["distance"], 4), min_self_at=low["self"]["at"],
