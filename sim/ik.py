@@ -62,12 +62,46 @@ RESET_POSE = {
 SHOULDER_J2 = (ARM_L[1], ARM_R[1])
 SHOULDER_J2_MAX = -0.05    # rad, also keeps the IK off the j2 = 0 shoulder singularity
 
+# Wrist roll with the camera mount stacked on the flange (G2_CAMERA=flange): |j7| at most 72 deg on both
+# arms. The mast turns with j7 and carries the camera head and its right-angle plug past the forearm:
+# beyond this angle the plug comes within 10 mm of the upper arm (link 3) when the elbow is folded, and
+# near the joint's own 88 deg limit the head and the plug meet links 3 and 4 (camera mount Rev C.1,
+# independent check). 72 deg holds for an elbow (j4) down to FLANGE_CAMERA_J4_VALID = -114 deg, which is as
+# far as the scoop plans fold it; at -120 deg the figure is 70. It is a bound, not a clearance pair: the
+# clearance pairs below still judge every posture, this only keeps the solvers out of the range where
+# they must fail. It is the whole bound (no LIMIT_MARGIN is taken off it: the 10 mm is its margin).
+WRIST_J7 = (ARM_L[6], ARM_R[6])
+FLANGE_CAMERA_J7_MAX = np.deg2rad(72.0)
+FLANGE_CAMERA_J4_VALID = np.deg2rad(-114.0)
+ELBOW_J4 = (ARM_L[3], ARM_R[3])
+MOUNT_BODY = "fmnt_"       # g2_model names the mount's mass body fmnt_<side>: present only with G2_CAMERA=flange
+
+
+def has_flange_camera(model: mujoco.MjModel) -> bool:
+    """Whether the model carries the camera mount stacked on the arm flanges (G2_CAMERA=flange)."""
+    return mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{MOUNT_BODY}r") >= 0
+
 
 def bounds(model: mujoco.MjModel, names: list[str]) -> tuple[np.ndarray, np.ndarray]:
+    """Joint bounds for the solvers and planners: the model's ranges less LIMIT_MARGIN, the shoulder
+    branch (SHOULDER_J2_MAX), and with the flange camera mount the wrist roll (FLANGE_CAMERA_J7_MAX)."""
     lo = np.array([model.jnt_range[model.joint(n).id][0] for n in names]) + LIMIT_MARGIN
     hi = np.array([model.jnt_range[model.joint(n).id][1] for n in names]) - LIMIT_MARGIN
     hi = np.array([min(h, SHOULDER_J2_MAX) if n in SHOULDER_J2 else h for n, h in zip(names, hi)])
+    if has_flange_camera(model):
+        wrist = np.array([n in WRIST_J7 for n in names])
+        lo = np.where(wrist, np.maximum(lo, -FLANGE_CAMERA_J7_MAX), lo)
+        hi = np.where(wrist, np.minimum(hi, FLANGE_CAMERA_J7_MAX), hi)
     return lo, hi
+
+
+def wrist_excess(model: mujoco.MjModel, q: dict[str, float]) -> float:
+    """How far (rad) the wrist roll of posture q is beyond FLANGE_CAMERA_J7_MAX, the worse arm; 0 when it is
+    inside, and always 0 for a model without the flange camera mount. For checking a posture or a plan
+    that did not come out of a solver."""
+    if not has_flange_camera(model):
+        return 0.0
+    return max(0.0, *(abs(q[n]) - FLANGE_CAMERA_J7_MAX for n in WRIST_J7 if n in q))
 
 
 def on_robot_branch(q: dict[str, float]) -> bool:
@@ -80,6 +114,19 @@ def on_robot_branch(q: dict[str, float]) -> bool:
 TOOL_GEOM = "tool_"
 CAMERA_GEOM = "fcam_"
 CAMERA_WRIST_LINKS = ("_link6", "_link7")   # own-arm links the camera is held to at CAMERA_WRIST_CLEARANCE
+
+# The camera mount stacked on the flange (G2_CAMERA=flange): pieces fmnt_<side>_<kind>_<i> on
+# arm_<side>_end_link, kinds plate (the camera plate with its mast), head (cradle with the camera) and
+# plug (the room of a right-angle plug). Every piece of every kind is held to:
+MOUNT_GEOM = "fmnt_"
+MOUNT_KINDS = ("plate", "head", "plug")
+MOUNT_ENV_CLEARANCE = ENV_CLEARANCE      # m, to the workcell (the bin, the hopper, bail and jib)
+MOUNT_OTHER_CLEARANCE = SELF_CLEARANCE   # m, to the other arm, its scoop and its mount, and to the robot's body
+MOUNT_OWN_ARM_CLEARANCE = 0.01           # m, to the links of its own arm (1 to 6): the mast is designed to pass
+#                                          the wrist and forearm at 15 mm or more, and the wrist bound
+#                                          FLANGE_CAMERA_J7_MAX is where head and plug still keep 10 mm
+# Not pairs at all, because they are bolted together and touch by design: the mount against its own scoop
+# (the adapter lies on the plate) and against link 7 of its own arm, which carries the flange.
 
 
 @dataclass(frozen=True)
@@ -176,9 +223,10 @@ class Checker:
         self.self_pairs = [(a, b) for a, b in pairs if not is_hand_pair(a, b)]
         # Required distance of every checked pair: robot to workcell, self pairs (the camera against
         # its own wrist links has its own), and the two hands (scoops or Omnipickers).
-        self.required = {p: ENV_CLEARANCE for p in self.env_pairs()}
-        self.required.update({p: CAMERA_WRIST_CLEARANCE if self.camera_wrist_pair(*p) else SELF_CLEARANCE
-                              for p in self.self_pairs})
+        self.required = {p: MOUNT_ENV_CLEARANCE if self.attachment(p[0]) == "mount" else ENV_CLEARANCE
+                         for p in self.env_pairs()}
+        self.required.update({p: CAMERA_WRIST_CLEARANCE if self.camera_wrist_pair(*p) else
+                              self.mount_requirement(*p) or SELF_CLEARANCE for p in self.self_pairs})
         self.required.update({p: SCOOP_CLEARANCE if self.attachment(p[0]) == self.attachment(p[1]) == "tool"
                               else HAND_CLEARANCE for p in self.hand_pairs})
         mujoco.mj_forward(m, self.data)
@@ -201,9 +249,27 @@ class Checker:
 
     def attachment(self, geom: int) -> str | None:
         """"tool" for a piece of a flange-mounted tool, "camera" for a forearm camera or bracket piece,
-        None for the robot's own geoms (arm links, Omnipicker, body)."""
+        "mount" for a piece of the camera mount stacked on the flange, None for the robot's own geoms
+        (arm links, Omnipicker, body)."""
         gname = self.model.geom(geom).name
-        return "tool" if gname.startswith(TOOL_GEOM) else "camera" if gname.startswith(CAMERA_GEOM) else None
+        return ("tool" if gname.startswith(TOOL_GEOM) else "camera" if gname.startswith(CAMERA_GEOM)
+                else "mount" if gname.startswith(MOUNT_GEOM) else None)
+
+    def mount_kind(self, geom: int) -> str | None:
+        """"plate", "head" or "plug" for a piece of the flange camera mount, else None."""
+        gname = self.model.geom(geom).name
+        return gname.split("_")[2] if gname.startswith(MOUNT_GEOM) else None
+
+    def mount_requirement(self, a: int, b: int) -> float | None:
+        """Required distance of a self pair with a flange camera mount piece in it (None for other pairs):
+        MOUNT_OWN_ARM_CLEARANCE against a link of the mount's own arm, MOUNT_OTHER_CLEARANCE against
+        everything else of the robot (the other arm with its scoop and mount, torso, head, chassis)."""
+        ka, kb = self.attachment(a), self.attachment(b)
+        if "mount" not in (ka, kb):
+            return None
+        m = self.model
+        sa, sb = (_side(m.body(m.geom_bodyid[g]).name) for g in (a, b))
+        return MOUNT_OWN_ARM_CLEARANCE if sa == sb and None in (ka, kb) else MOUNT_OTHER_CLEARANCE
 
     def same_arm_pair(self, a: int, b: int) -> bool:
         """Whether two geoms of one arm are checked against each other (at SELF_CLEARANCE, except
@@ -218,9 +284,12 @@ class Checker:
         - a piece vs. the link it is rigidly fixed to (scoop vs. link 7, which carries the flange;
           camera vs. link 5): their distance never changes, and the mount touches the link there
           by construction.
+        The camera mount stacked on the flange (G2_CAMERA=flange) is checked against links 1 to 6 of
+        its own arm (at MOUNT_OWN_ARM_CLEARANCE, see mount_requirement). Not against link 7, which it is
+        bolted to, and not against its own scoop, whose adapter lies on the plate.
         """
         ka, kb = self.attachment(a), self.attachment(b)
-        if ka == kb:
+        if ka == kb or {ka, kb} == {"mount", "tool"}:
             return False
         m = self.model
         return m.body_weldid[m.geom_bodyid[a]] != m.body_weldid[m.geom_bodyid[b]]

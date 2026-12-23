@@ -913,6 +913,9 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     doc = dict(
         task="scoop cycle: dig, lift out, drive, dump, return", robot=f"AgiBot G2, {g2_model.ARM} arms, Rev F2 scoops ({tool})",
         expected_arm=g2_model.ARM, expected_end_effector=tool, camera=g2_model.CAMERA or "none",
+        # the flange camera mount: the scoops sit this far further out, and the wrist roll is held to this
+        **({"camera_plate_m": g2_model.flange_mount()["plate_t_m"],
+            "wrist_j7_max_deg": round(float(np.rad2deg(ik.FLANGE_CAMERA_J7_MAX)), 3)} if g2_model.CAMERA == "flange" else {}),
         tools={s: dict(option=rig.tools[s]["option"], carry_pitch_deg=carry[s], mass_kg=rig.tools[s]["mass_kg"]) for s in "rl"},
         robot_reset_pose=ik.RESET_POSE,
         model_source=dict(repo="github.com/AgibotTech/genie_sim_robot_model", commit=g2_model.OFFICIAL_COMMIT,
@@ -1010,7 +1013,7 @@ def main() -> int:
     a = ap.parse_args()
     tool = g2_model.TOOL
     if g2_model.HAS_GRIPPER:
-        raise SystemExit("plan_scoop.py needs G2_TOOL=revf2_a, revf2_b or revf2_ab (and G2_CAMERA=forearm)")
+        raise SystemExit("plan_scoop.py needs G2_TOOL=revf2_a, revf2_b or revf2_ab (and G2_CAMERA=forearm or flange)")
     out = OUT / (a.out or f"scoop_plan_{tool}_bin{a.bin:g}.json")
     if out.name == "bimanual_plan.json":
         raise SystemExit("refusing to overwrite the tracked Omnipicker plan")

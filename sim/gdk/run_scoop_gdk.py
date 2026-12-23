@@ -44,6 +44,10 @@ Gates on --execute, besides those of run_poc_gdk.py (all_ok, layout measured or 
 type, control mode, ESTOP-READY, RELOCALIZED):
 - --scoops A, B or AB (AB: A on the right arm, B on the left) must name the plan's scoops, checked by eye
   on the robot; a gripper reported by GDK on either arm refuses the plan;
+- --camera none, forearm or flange must name what the plan was made with (its `camera` field; a plan without
+  the field was made without the camera plate: none), checked by eye on the robot. flange is the camera plate
+  stacked between the arm flange and the scoop adapter: it puts the scoop one plate thickness further out, so
+  a plan made without it digs that much too deep on a robot that has it;
 - --replay-report: the replay of this plan, without contact, at 0.5 rad/s or less;
 - the joints must be on the plan's first posture within the first move's bound; they are then brought onto it;
 - a plan that digs: the operator confirms the plan's bin height, cutout, sill and product level against the
@@ -79,6 +83,10 @@ LOG = logging.getLogger("g2_scoop")
 
 SCOOPS = {"A": "revf2_a", "B": "revf2_b", "AB": "revf2_ab"}                 # what the operator states -> G2_TOOL
 OPTIONS = {"revf2_a": ("A", "A"), "revf2_b": ("B", "B"), "revf2_ab": ("A", "B")}   # tool -> (right, left)
+# The camera option a plan was made with (its "camera" field; none when it has no such field) and what the
+# operator states with --camera. flange: the camera plate stacked between the arm flange and the scoop adapter.
+CAMERAS = {"none": "no camera mount", "forearm": "the camera on a bracket clamped to each forearm",
+           "flange": "the camera plate stacked between each arm flange and its scoop adapter"}
 SYNC_VERSION = 2
 DEFAULT_SPEED = 0.15       # rad/s
 JOINT_CAP = 0.05           # rad: no joint may be farther off the line than this, whatever the plan's rows say
@@ -183,6 +191,11 @@ class ScoopPlan:
     start_error: tuple[float, float]
 
     @property
+    def camera(self) -> str:
+        """The camera option the plan was made with; a plan that does not say was made without the plate."""
+        return self.doc.get("camera", "none")
+
+    @property
     def digs(self) -> bool:
         return any(s.dig for s in self.segs)
 
@@ -233,6 +246,9 @@ def load_scoop_plan(path: Path) -> ScoopPlan:
     if tool not in OPTIONS:
         raise Abort(f"{path.name} was made for {tool!r}: this runner takes plans of plan_scoop.py for "
                     f"{sorted(OPTIONS)} only (run_poc_gdk.py runs the Omnipicker plan)")
+    if doc.get("camera", "none") not in CAMERAS:
+        raise Abort(f"{path.name} names a camera option this runner does not know ({doc.get('camera')!r}; it knows "
+                    f"{', '.join(CAMERAS)}): where its scoops sit on the flange is not known")
     fitted = tuple((doc.get("tools") or {}).get(s, {}).get("option") for s in "rl")
     if fitted != OPTIONS[tool]:
         raise Abort(f"{path.name}: its tools block says right {fitted[0]}, left {fitted[1]}, which is not {tool}")
@@ -303,6 +319,24 @@ def load_scoop_plan(path: Path) -> ScoopPlan:
                         None if ab is None else (float(ab["pitch_deg"]), float(ab["lip_m"]))))
     return ScoopPlan(doc, segs, doc["expected_arm"], tool, bool(doc.get("layout", {}).get("measured")), path, sha,
                      _pose_error("the start", top.get("start_pose_error")))
+
+
+def check_camera(plan: ScoopPlan, stated: str | None, needed: bool) -> None:
+    """The operator states the camera mount on the robot; it must be the one the plan was made with."""
+    if stated is None:
+        if needed:
+            raise Abort(f"state the camera mount on the robot with --camera ({', '.join(CAMERAS)}): the plan was "
+                        f"made with {plan.camera} ({CAMERAS[plan.camera]}), and GDK cannot see a mount. The flange "
+                        "plate moves the scoop out by its thickness")
+        return
+    if stated != plan.camera:
+        plate = "flange" in (stated, plan.camera)
+        raise Abort(f"--camera {stated} is not what {plan.source.name} was made with: {plan.camera} "
+                    f"({CAMERAS[plan.camera]}). " + (
+                        "With the camera plate the scoop sits one plate thickness further out than without it: a plan "
+                        "made without the plate digs that much too deep on a robot that has it, and one made with it "
+                        "stops short without it. Plan again for what is bolted on" if plate else
+                        "Its clearances were checked with that camera, not with what is on the robot"))
 
 
 def check_scoops(plan: ScoopPlan, stated: str | None, needed: bool) -> None:
@@ -896,6 +930,8 @@ def dry_run(plan: ScoopPlan, steps: list[Step], vmax: float, every: list[Step]) 
     r, l = OPTIONS[plan.tool]
     LOG.info("DRY RUN: %s, %s (scoop %s on the right arm, %s on the left, no gripper), %s arm, layout measured: %s",
              plan.source.name, plan.tool, r, l, plan.expected_arm, plan.layout_measured)
+    LOG.info("Camera mount the plan was made with: %s (%s)%s", plan.camera, CAMERAS[plan.camera],
+             f", scoops {plan.doc['camera_plate_m'] * 1000:g} mm further out" if _finite(plan.doc.get("camera_plate_m")) else "")
     LOG.info("plan sha256 %s", plan.sha)
     LOG.info("Speed %.2f rad/s (cap %.1f). Arm moves are sent as in-step waypoints and watched against the line.",
              vmax, rp.MAX_SPEED)
@@ -987,6 +1023,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--plan", type=Path, required=True, help="a plan of plan_scoop.py")
     ap.add_argument("--scoops", choices=list(SCOOPS), help="the scoops on the robot: A, B, or AB (A right, B left)")
+    ap.add_argument("--camera", choices=list(CAMERAS),
+                    help="the camera mount on the robot: none, forearm, or flange (the plate stacked on the flange)")
     ap.add_argument("--execute", action="store_true", help="move the real robot")
     ap.add_argument("--speed", type=float, default=DEFAULT_SPEED, help="peak joint speed, rad/s (refused above 0.5)")
     ap.add_argument("--replay-report", type=Path, help="replay.py's report of this plan (required with --execute)")
@@ -1008,6 +1046,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         plan = load_scoop_plan(args.plan)
         check_scoops(plan, args.scoops, needed=args.execute)
+        check_camera(plan, args.camera, needed=args.execute)
         vmax = check_speed(args.speed)
         if args.replay_report is not None:
             check_replay_report(args.replay_report, plan)
