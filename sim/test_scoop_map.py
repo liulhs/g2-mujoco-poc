@@ -76,7 +76,7 @@ def test_peel_schedule_lowers_the_sill_only_when_it_must():
 
 
 def test_combine_joins_levels_and_never_leaves_more():
-    bin_ = dict(bin_size_in=[40, 48], inner_height=1.0, inner_length=1.0, inner_width=1.0, arms="both")
+    bin_ = dict(bin_size_in=[42, 50], inner_height=1.0, inner_length=1.0, inner_width=1.0, arms="both")
     a = dict(bin_, name="a", levels=[dict(surface_h=0.6, cells=[_cell(0.2, 0.6, 0.0, 0.5)])])
     b = dict(bin_, name="b", arms="right", levels=[dict(surface_h=0.2, cells=[_cell(0.2, 0.6, 0.3, 0.1, half=0.09)])])
     for c in (a, b):
@@ -98,11 +98,11 @@ def test_limit_of_names_the_pair_or_the_cap():
 
 
 def test_table_has_one_row_per_case_and_handles_no_chain():
-    ok = dict(name="a", tool="t", bin_size_in=[40, 48], cutout_w_in=0, arms="both", inner_height=1.2, next_step_down=[],
+    ok = dict(name="a", tool="t", bin_size_in=[42, 50], cutout_w_in=0, arms="both", inner_height=1.2, next_step_down=[],
               deepest=dict(surface_below_rim=0.3, lip_below_rim=0.36, lip_above_floor=0.84, level_share=0.7,
                            share={"30": 0.79, "35": 0.81}, cand=dict(entry_pitch_deg=-40, end_u=0.65), exit_pitch_deg=-20,
                            standoff=0.445, lip_below_sill=None))
-    none = dict(name="b", tool="t", bin_size_in=[40, 48], cutout_w_in=0, arms="both", inner_height=1.2)
+    none = dict(name="b", tool="t", bin_size_in=[42, 50], cutout_w_in=0, arms="both", inner_height=1.2)
     lines = sm.table([ok, none]).strip().split("\n")
     assert len(lines) == 4 and all(line.count("|") == lines[0].count("|") for line in lines)
     assert "| 360 |" in lines[2] and "79% to 81%" in lines[2] and "none" in lines[3]
@@ -122,15 +122,15 @@ def ss():
 
 @pytest.fixture(scope="module")
 def cut_rig(ss):
-    """A 48 in bin with a 30 in cutout whose sill is 0.70 m above the bin floor."""
-    return ss.Rig(bin_height_in=48, bin_size_in=(40, 48), cutout=dict(w=30.0, side="w", sill=28.0))
+    """A made-up bin: 46 in high, 42 x 50 in, with a 32 in cutout whose sill is 27.5 in above the room floor."""
+    return ss.Rig(bin_height_in=46, bin_size_in=(42, 50), cutout=dict(w=32.0, side="w", sill=27.5))
 
 
 def test_rig_reads_a_wall_with_a_cutout(ss, cut_rig):
     wc = cut_rig.wc
-    assert wc["cutout"]["side"] == "w" and wc["cutout"]["sill_z"] == pytest.approx(28.0 * ss.IN)
-    assert wc["cutout"]["span"][1] - wc["cutout"]["span"][0] == pytest.approx(30.0 * ss.IN)
-    assert wc["bin_x"][1] - wc["bin_x"][0] == pytest.approx(39.0 * ss.IN) and wc["bin_rim_z"] == pytest.approx(48 * ss.IN)
+    assert wc["cutout"]["side"] == "w" and wc["cutout"]["sill_z"] == pytest.approx(27.5 * ss.IN)
+    assert wc["cutout"]["span"][1] - wc["cutout"]["span"][0] == pytest.approx(32.0 * ss.IN)
+    assert wc["bin_x"][1] - wc["bin_x"][0] == pytest.approx(41.0 * ss.IN) and wc["bin_rim_z"] == pytest.approx(46 * ss.IN)
     names = [cut_rig.model.geom(g).name for g in cut_rig.chk.env_geoms]
     assert "bin_wall_w_sill" in names and "bin_wall_w" not in names
 
@@ -182,7 +182,7 @@ def test_centre_of_mass_moves_forward_with_the_lean_and_the_load(ss, cut_rig):
 
 def test_com_cap_refuses_a_posture_the_tilt_cap_would_pass(ss):
     from dataclasses import replace
-    rig = ss.Rig(bin_height_in=48, bin_size_in=(40, 48), cutout=dict(w=30.0, side="w", sill=28.0),
+    rig = ss.Rig(bin_height_in=46, bin_size_in=(42, 50), cutout=dict(w=32.0, side="w", sill=27.5),
                  rules=replace(ss.RULES, com_forward=0.0))
     r = ss.dig(rig, ss.DigParams(surface_h=0.60, entry_x=0.386, entry_pitch_deg=-30, depth=0.06, push=0.06,
                                  exit_pitch_deg=-20, standoff=0.445), push_only=True)
@@ -190,18 +190,18 @@ def test_com_cap_refuses_a_posture_the_tilt_cap_would_pass(ss):
 
 
 def test_raised_bin_bottom_moves_the_heights_and_keeps_the_scoop_above_it(ss):
-    rig = ss.Rig(bin_height_in=48, bin_size_in=(40, 48), cutout=dict(w=30.0, side="w", sill=28.0), bin_bottom_in=5.0)
+    rig = ss.Rig(bin_height_in=46, bin_size_in=(42, 50), cutout=dict(w=32.0, side="w", sill=27.5), bin_bottom_in=5.0)
     assert rig.wc["bin_floor_z"] == pytest.approx(5.0 * ss.IN)
     q = {**ss.seed_q("dig48_p-30"), **{n: 0.0 for n in rig.head}, "base_x": rig.wc["bin_x_out"] - 0.445,
          "base_y": 0.5 * sum(rig.wc["bin_y"]), "base_yaw": 0.0}
     rep = rig.report(q, None, ss.Ctx(dig=True))
     assert "floor_m" in rep and rep["floor_pair"] == "scoop above the raised bin bottom"
     with pytest.raises(ValueError):
-        ss.Rig(bin_height_in=48, bin_bottom_in=60.0)
+        ss.Rig(bin_height_in=46, bin_bottom_in=60.0)
 
 
 def test_zone_and_peel_tables():
-    zc = dict(name="z", bin_size_in=[40, 48], cutout_w_in=30, arms="both", share={"30": 0.21, "35": 0.23},
+    zc = dict(name="z", bin_size_in=[42, 50], cutout_w_in=32, arms="both", share={"30": 0.21, "35": 0.23},
               rules=dict(com_forward=None, tilt_deg=10.0, shift=0.13),
               levels=[dict(surface_h=0.6, cells=[dict(_cell(0.3, 0.5, 0.06, 0.54), end_u=0.5), dict(ok=False, end_u=0.6, entry_y=0.0)]),
                       dict(surface_h=0.2, cells=[dict(ok=False, end_u=0.5, entry_y=0.0)])])
