@@ -91,9 +91,19 @@ class DigParams:
     arms: str = "both"               # "both", "right" or "left"
     standoff: float | None = None    # chassis centre to the outside face of the near wall; None = try STANDOFFS
     clear_above_rim: float = 0.16    # lip above the rim at the end
+    idle: str = "above"              # one arm: the other waits "above" the bin, or "tucked": no target, from the reset pose
 
     def key(self) -> str:
         return json.dumps(asdict(self), sort_keys=True)
+
+    def written(self) -> dict:
+        """The parameters as a plan file records them: `idle` only when it is not the default, so a plan made
+        with both arms or the default idle arm is byte for byte what it was before `idle` existed. A reader
+        takes a missing `idle` as "above"."""
+        d = asdict(self)
+        if d["idle"] == "above":
+            del d["idle"]
+        return d
 
 
 STANDOFFS = (0.445, 0.50, 0.56)      # tried in this order when DigParams.standoff is None
@@ -138,6 +148,7 @@ class Ctx:
     plane: tuple | None = None           # ((nx, ny, nz), c): every robot point keeps Rules.env behind n . p <= c
     loaded: tuple[str, ...] = ()         # sides whose scoop carries product
     band: dict | None = None             # side -> (pitch_min, pitch_max) to keep along a move
+    idle: tuple[str, ...] = ()           # sides whose scoop does not dig: it stays Rules.food above the product
 
 
 def profiles(qa: dict, qb: dict, n: int):
@@ -361,6 +372,10 @@ class Rig:
                            "camera or bracket above the product surface")
             out["wrist"] = (min(cutoff, self.low_point(self.link_geoms, box) - ctx.surface_z), R.wrist,
                             "arm link above the product surface")
+        if ctx.surface_z is not None and ctx.idle:
+            wc = self.wc
+            low = self.low_point([g for s in ctx.idle for g in self.tool[s]], (*wc["bin_x"], *wc["bin_y"]))
+            out["idle"] = (min(cutoff, low - ctx.surface_z), R.food, "idle scoop above the product surface")
         if self.bin_bottom is not None:
             out["floor"] = (min(cutoff, self.low_point(self.tool["r"] + self.tool["l"]) - self.bin_bottom), R.floor,
                             "scoop above the raised bin bottom")
@@ -629,6 +644,8 @@ def check_params(p: DigParams, rig: Rig) -> Refusal | None:
     bad = lambda detail, v=None, req=None: Refusal("parameters", "parameters", detail, v, req)   # noqa: E731
     if p.arms not in ("both", "right", "left"):
         return bad(f"arms must be both, right or left, not {p.arms!r}")
+    if p.idle not in ("above", "tucked"):
+        return bad(f"idle must be above or tucked, not {p.idle!r}")
     if not -45.0 <= p.entry_pitch_deg <= -10.0:
         return bad("entry pitch must be -45 to -10 deg (nose down)", p.entry_pitch_deg, -10.0)
     if not -30.0 <= p.exit_pitch_deg <= 10.0:       # above 0: the scoop curls up past level while still in the product
@@ -712,12 +729,14 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
 
     def targets(pts: dict, pitch: dict) -> dict:
         tg = {s: ArmTarget(_world(rig, base, s, pts[s], y_bin, p.arms), pitch[s]) for s in active}
-        for s in idle:      # the idle arm waits above the bin at its carry pitch
+        for s in (idle if p.idle == "above" else ()):      # the idle arm waits above the bin at its carry pitch
             lat = LAT if s == "l" else -LAT
             tg[s] = ArmTarget((wc["bin_x"][0] + 0.35, base_y + lat, rim + 0.20), carry[s], hold=True)
         return tg
 
     def solve(tg: dict, seed: dict, ctx: Ctx) -> dict:
+        if idle and p.idle == "tucked":      # no target: it starts folded and moves only as the solver and rules take it
+            return rig.solve(base, tg, seed, active + idle, ctx)
         return rig.solve_arms(base, tg, seed, ctx, lead, mirror)
 
     wps: list[dict] = []
@@ -733,7 +752,7 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
     def band(pa: dict, pb: dict, sides) -> dict:
         return {s: (min(pa[s], pb[s]) - R.load_band_deg, max(pa[s], pb[s]) + R.load_band_deg) for s in sides}
 
-    dig_ctx = Ctx(dig=True, surface_z=zs)
+    dig_ctx = Ctx(dig=True, surface_z=zs, idle=idle)
     ep = {s: p.entry_pitch_deg for s in active}
     xp = {s: p.exit_pitch_deg for s in active}
 
@@ -744,7 +763,7 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
     for sd in (seeds or seed_names(rig)):
         seed = seed_q(sd) if isinstance(sd, str) else {**seed_q(f"lift{tag}"), **sd}
         for s in idle:
-            seed.update({n: seed_q(f"lift{tag}")[n] for n in ARMS[s]})
+            seed.update({n: (seed_q(f"lift{tag}") if p.idle == "above" else ik.RESET_POSE)[n] for n in ARMS[s]})
         q = solve(tg_push, seed, dig_ctx)
         rep = rig.report(q, tg_push, dig_ctx, "PUSH")
         if q_push is None or (rep["refusal"] is None and rep_push["refusal"] is not None):
@@ -816,7 +835,7 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
         if abs(p.exit_pitch_deg - max(cp.values())) < 1e-9 and level >= rim:
             turned_up = []
             break
-        ctx_up = Ctx(dig=True, surface_z=zs)
+        ctx_up = Ctx(dig=True, surface_z=zs, idle=idle)
         legs = [("TURN_UP", {s: _steps(np.array([u_now[s], z_now[s]]),
                                        _turned(np.array([u_now[s], z_now[s]]), rig.tools[s]["pivot"], xp[s], cp[s]),
                                        xp[s], cp[s], 0.10, 8.0) for s in active}, ctx_up, True)]
@@ -844,7 +863,7 @@ def _dig_at(rig: Rig, p: DigParams, standoff: float, moves_n: int, push_only: bo
     top = rim + p.clear_above_rim
     if min(v[1] for v in lip_now.values()) < top - 1e-6:
         legs = [("CLEAR", {s: _steps(lip_now[s], np.array([lip_now[s][0], top]), cp[s], cp[s], 0.10, 8.0)
-                           for s in active}, Ctx(dig=True, surface_z=zs), True)]
+                           for s in active}, Ctx(dig=True, surface_z=zs, idle=idle), True)]
         more, ref = chain(wps[-1]["q"], legs)
         wps += more
         if ref is not None:

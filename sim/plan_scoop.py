@@ -620,7 +620,7 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
             print("   ", t)
         OUT.mkdir(exist_ok=True)
         out.write_text(json.dumps(dict(task="scoop cycle", expected_end_effector=tool, all_ok=False,
-                                       dig=dict(params=vars(params), refused=str(res.refusal), tried=res.tried)), indent=2))
+                                       dig=dict(params=params.written(), refused=str(res.refusal), tried=res.tried)), indent=2))
         print("ALL_OK False ->", out.name)
         return 1
     chain = ss.prune(rig, res.waypoints, active)
@@ -935,7 +935,7 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
                                   camera_above_product=R.food, arm_above_product=R.wrist),
         setup=dict(note="RESET to the first CARRY is a one-time setup leg; the cycle repeats from CARRY",
                    highest_scoop_point_m=round(setup_peak, 3), preferred_below_m=UNFOLD_MAX_Z),
-        dig=dict(params=vars(params), floor_clearance_m=R.floor, standoff_m=res.summary["standoff"],
+        dig=dict(params=params.written(), floor_clearance_m=R.floor, standoff_m=res.summary["standoff"],
                  summary=res.summary, tried=res.tried),
         dump=dict(destination=wc["dest_kind"], pour="together" if together else "one after the other",
                   opening_across_m=round(clear_x, 4), two_scoops_side_by_side_need_m=round(span, 4),

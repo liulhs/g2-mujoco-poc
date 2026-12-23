@@ -194,6 +194,49 @@ The 48 in cases use a cutout matched to the product level of each case (set by e
 
 Open: the start pose, the bin and carton positions and the platform are assumptions; the load is a mass, not material (spill is not simulated here); the plans are not pruned for time.
 
+## How deep a loaded dig can go (`sim/scoop_map.py`)
+
+A search over the parametric dig of `sim/scoop_skill.py` (a checked waypoint chain from above the bin through the
+push to a loaded lift clear of the rim, or a refusal that names the limit). It answers, for the workcell the
+environment describes: how low the product surface can be with a complete loaded chain, what stops the next step
+down, and how much stays in the bin. The file holds no workcell dimension; pass them as for `g2_model.py`.
+
+```sh
+cd sim
+export G2_TOOL=revf2_a G2_CAMERA=forearm BIN_HEIGHT_IN=30 BIN_CUTOUT_SILL_IN=20   # example values
+.venv/bin/python scoop_map.py run  --out out/scoop_map --cutouts 0,20,28    # fixed sill: deepest level per cutout width
+.venv/bin/python scoop_map.py peel --out out/scoop_map --width 24           # sill lowered by hand as the bin empties
+.venv/bin/python scoop_map.py zone --out out/scoop_map --width 24 --levels 0.6,0.4,0.2   # reached zone and what stays (slow: about 20 min)
+.venv/bin/python scoop_map.py table out/scoop_map && .venv/bin/python scoop_map.py plot out/scoop_map
+.venv/bin/python scoop_map.py com --lean-deg 35 --crouch 0.08               # centre of mass of a leaning posture
+G2_CAMERA=forearm .venv/bin/python -m pytest -q test_scoop_map.py           # and test_scoop_skill.py, each on its own
+```
+
+- `run`: screens every level and candidate stroke by the posture at the end of the push, then builds full chains
+  from the deepest level up. `--thorough` builds each chain from every seed.
+- `peel` and `zone` assume the cutout's sill follows the product (a person lowers it): `peel` gives the highest sill
+  with a chain per level, `zone` the strips of the bin floor a chain reaches (far and sideways, chassis shifted) and
+  from them what stays, with the product resting at 30 and 35 deg from the reached strips up to the walls and
+  corners. That is a geometric estimate, not a product simulation; the angle is an assumption.
+- `zone` tries every cell of its grid (push end x sideways offset), never stopping a row at a failure, and gives each
+  cell one of three states: `reached`; `not_found` after N tries (N is in the log, the JSON and the table); or
+  `not_tried`, when the skill refuses the stroke itself (e.g. the scoop would be beside the bin). A try is one
+  starting posture at one chassis standoff for one entry and exit pitch. Every cell gets `--quick-tries` (30) from
+  the postures of reached neighbours and the stored seeds; a cell next to a reached one, or reached one level up,
+  gets `--edge-tries` (60) more, once, from neighbours, leaning seeds and random starts (`--rng-seed`); cells that
+  become edge cells through a chain found that way get theirs too. `not_found` is therefore "no chain in N tries", not a proof. Beside the remainder the tool
+  prints what it would be if every edge cell not found were reached: the true figure for that grid lies between the
+  two. The grid step (`--u-step`, `--y-step`) is the resolution of the reach.
+- A cap is checked with the skill's tolerance: the torso tilt may pass its cap by 0.5 deg and the waist shift by
+  10 mm, and near a limit the chains use that. For a hard cap pass it 0.5 deg lower (`--tilt-deg 9.5` for a hard
+  10.0 deg).
+- Limits: the defaults of `scoop_skill.Rules` (torso tilt 10 deg, waist shift 0.13 m, 50 mm to the workcell). With
+  `--com-forward <m> --tilt-deg <deg> --shift <m> --load-kg <kg>` the torso caps are replaced by a cap on the centre of
+  mass of the whole model (scoops, cameras and product) ahead of the centre of the wheel base. Where the robot's
+  controller puts its zero is not known; `com` shows what the model gives for a posture.
+- `--bin-bottom-in` raises the bin's inside bottom (a bin on a pallet) without changing the model's shapes.
+- `--arms right --idle tucked` digs with one arm; the other has no target and starts folded in the reset pose (the solver may still move it, it is checked like the rest). `combine` joins zone cases of one bin.
+
 ## Real robot (`sim/gdk/run_poc_gdk.py`)
 
 The runner does a dry run by default. Real motion needs `--execute` and passing the following safety gates:
