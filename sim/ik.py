@@ -76,31 +76,6 @@ WRIST_J7 = (ARM_L[6], ARM_R[6])
 FLANGE_CAMERA_J7_MAX = np.deg2rad(72.0)
 FLANGE_CAMERA_J4_VALID = np.deg2rad(-114.0)
 ELBOW_J4 = (ARM_L[3], ARM_R[3])
-# An explicit option of a planner, off by default (set_wide_wrist): the bound depends on the elbow. |j7| up to
-# FLANGE_CAMERA_J7_WIDE while that arm's elbow is no deeper than FLANGE_CAMERA_J4_WIDE, FLANGE_CAMERA_J7_MAX
-# otherwise. Basis: the sweep of this model keeps 10 mm on every own-arm pair up to 82 deg with j4 at -90 deg and
-# 78 at -105 (independent check of the model, note 1); the CAD check gives 84 down to -100. It is a rule for
-# every sample of a move (wrist_excess), not only for the solver's bounds, because it couples two joints.
-FLANGE_CAMERA_J7_WIDE = np.deg2rad(80.0)
-FLANGE_CAMERA_J4_WIDE = np.deg2rad(-100.0)
-WIDE_WRIST = False
-
-
-def set_wide_wrist(on: bool) -> None:
-    """Switch the elbow-dependent wrist bound on or off for everything that asks this module."""
-    global WIDE_WRIST
-    WIDE_WRIST = bool(on)
-
-
-def wrist_limit(j4: float | None, soft: bool = False) -> float:
-    """Largest |j7| (rad) of an arm whose elbow is at j4 (None: not known, the narrow bound). soft: for a solver,
-    the step at FLANGE_CAMERA_J4_WIDE replaced by a ramp over the 5 deg above it, on the safe side."""
-    if not WIDE_WRIST or j4 is None:
-        return float(FLANGE_CAMERA_J7_MAX)
-    if soft:
-        f = float(np.clip((j4 - FLANGE_CAMERA_J4_WIDE) / np.deg2rad(5.0), 0.0, 1.0))
-        return float(FLANGE_CAMERA_J7_MAX + f * (FLANGE_CAMERA_J7_WIDE - FLANGE_CAMERA_J7_MAX))
-    return float(FLANGE_CAMERA_J7_WIDE if j4 >= FLANGE_CAMERA_J4_WIDE else FLANGE_CAMERA_J7_MAX)
 MOUNT_BODY = "fmnt_"       # g2_model names the mount's mass body fmnt_<side>: present only with G2_CAMERA=flange
 
 
@@ -117,7 +92,7 @@ def bounds(model: mujoco.MjModel, names: list[str]) -> tuple[np.ndarray, np.ndar
     hi = np.array([min(h, SHOULDER_J2_MAX) if n in SHOULDER_J2 else h for n, h in zip(names, hi)])
     if has_flange_camera(model):
         wrist = np.array([n in WRIST_J7 for n in names])
-        most = FLANGE_CAMERA_J7_WIDE if WIDE_WRIST else FLANGE_CAMERA_J7_MAX      # wide: wrist_excess() has the rest
+        most = FLANGE_CAMERA_J7_MAX
         lo = np.where(wrist, np.maximum(lo, -most), lo)
         hi = np.where(wrist, np.minimum(hi, most), hi)
         # ... and the elbow stays where that wrist bound was measured (the joint itself folds to -141 deg, where
@@ -127,14 +102,13 @@ def bounds(model: mujoco.MjModel, names: list[str]) -> tuple[np.ndarray, np.ndar
     return lo, hi
 
 
-def wrist_excess(model: mujoco.MjModel, q: dict[str, float], soft: bool = False) -> float:
-    """How far (rad) the wrist roll of posture q is beyond its bound, the worse arm; 0 when it is inside, and
-    always 0 for a model without the flange camera mount. The bound is FLANGE_CAMERA_J7_MAX, or with the wide
-    option (set_wide_wrist) what that arm's elbow allows (wrist_limit). With `soft` the solver's ramp. For
-    checking a posture, every sample of a move, or a plan that did not come out of a solver."""
+def wrist_excess(model: mujoco.MjModel, q: dict[str, float]) -> float:
+    """How far (rad) the wrist roll of posture q is beyond FLANGE_CAMERA_J7_MAX, the worse arm; 0 when it is
+    inside, and always 0 for a model without the flange camera mount. For checking a posture, every sample of a
+    move, or a plan that did not come out of a solver."""
     if not has_flange_camera(model):
         return 0.0
-    return max(0.0, *(abs(q[j7]) - wrist_limit(q.get(j4), soft) for j7, j4 in zip(WRIST_J7, ELBOW_J4) if j7 in q))
+    return max(0.0, *(abs(q[j7]) - float(FLANGE_CAMERA_J7_MAX) for j7 in WRIST_J7 if j7 in q))
 
 
 def on_robot_branch(q: dict[str, float]) -> bool:

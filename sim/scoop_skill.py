@@ -423,17 +423,11 @@ class Rig:
                ("shift", shift, R.shift + 0.01)]
         if R.com_forward is not None:
             out.append(("com", self.com()["forward"], R.com_forward))
-        if self.flange and ik.WIDE_WRIST:        # the elbow-dependent wrist bound couples two joints: a rule of its own
-            out.append(("wristroll", self.wrist_excess(), 1e-9))
         return out
 
-    def _state_limits_of(self, q: dict) -> list[tuple[str, float, float]]:
-        self.set(q)
-        return self._state_limits()
-
-    def wrist_excess(self, soft: bool = False) -> float:
+    def wrist_excess(self) -> float:
         """rad the wrist roll of the posture last set is beyond what the camera mount allows (ik.wrist_excess)."""
-        return ik.wrist_excess(self.model, {n: float(self.data.qpos[a]) for n, a in self.wrist_adr.items()}, soft)
+        return ik.wrist_excess(self.model, {n: float(self.data.qpos[a]) for n, a in self.wrist_adr.items()})
 
     # ---- solve ------------------------------------------------------------------------------------------------
     def solve(self, base: dict, targets: dict[str, ArmTarget], seed: dict, free: tuple[str, ...], ctx: Ctx,
@@ -514,8 +508,6 @@ class Rig:
                ("shift", shift, R.shift - spare_shift)]
         if R.com_forward is not None:
             out.append(("com", self.com()["forward"], R.com_forward))
-        if self.flange and ik.WIDE_WRIST:
-            out.append(("wristroll", self.wrist_excess(soft=True), 0.003))
         return out
 
     # ---- check ------------------------------------------------------------------------------------------------
@@ -558,8 +550,7 @@ class Rig:
             rep[k] = round(v, 5)
             if v > lim:
                 refuse(k, {"coupled": "coupled joint limit", "tilt": "torso tilt, deg", "shift": "waist shift, m",
-                           "com": "centre of mass ahead of the wheel-base centre, m",
-                           "wristroll": "wrist roll beyond what the camera mount allows at this elbow angle, rad"}[k], v, lim)
+                           "com": "centre of mass ahead of the wheel-base centre, m"}[k], v, lim)
         if not ik.on_robot_branch(q):
             refuse("joint", "shoulder j2 >= 0")
         for k, (d, req, pair) in self._margins(ctx, 1.0).items():

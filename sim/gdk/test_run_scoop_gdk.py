@@ -406,7 +406,7 @@ WIDE = dict(max_deg=80.0, while_elbow_j4_not_deeper_than_deg=-100.0)
 
 
 def _wrist_plan(tmp_path: Path, j7_deg: float, j4_deg: float = -90.0, joint: str = R7, camera: str = "flange",
-                wide: dict | None = None, j4_before_deg: float | None = None, name: str = "scoop.json") -> Path:
+                wide: dict | None = None, name: str = "scoop.json") -> Path:
     """The small cycle with one arm's wrist roll (and elbow) set at the last arm waypoints."""
     def edit(d: dict) -> None:
         d["camera"] = camera
@@ -418,8 +418,6 @@ def _wrist_plan(tmp_path: Path, j7_deg: float, j4_deg: float = -90.0, joint: str
         for w in d["waypoints"]:
             if w["name"] in ("PUSH", "BACK_OFF"):
                 w["joints"][joint], w["joints"][elbow] = math.radians(j7_deg), math.radians(j4_deg)
-            elif w["name"] == "PLUNGE" and j4_before_deg is not None:
-                w["joints"][elbow] = math.radians(j4_before_deg)
 
     return _doc(tmp_path, edit=edit, name=name)
 
@@ -427,16 +425,10 @@ def _wrist_plan(tmp_path: Path, j7_deg: float, j4_deg: float = -90.0, joint: str
 @pytest.mark.parametrize("kw, ok", [
     (dict(j7_deg=72.0), True), (dict(j7_deg=-72.0, joint=L7), True),
     (dict(j7_deg=72.5), False), (dict(j7_deg=-73.0, joint=L7), False),
-    (dict(j7_deg=80.0), False),                                             # the wide bound is the plan's to state
+    (dict(j7_deg=80.0), False),
     (dict(j7_deg=120.0, camera="forearm"), True), (dict(j7_deg=120.0, camera="none"), True),   # no mount on the flange
-    (dict(j7_deg=80.0, wide=WIDE), True), (dict(j7_deg=-80.0, joint=L7, wide=WIDE), True),
-    (dict(j7_deg=80.5, wide=WIDE), False),
-    (dict(j7_deg=75.0, j4_deg=-101.0, wide=WIDE), False),                   # a deeper elbow: the narrow bound
-    (dict(j7_deg=72.0, j4_deg=-110.0, wide=WIDE), True),
-    (dict(j7_deg=80.0, j4_deg=-99.0, j4_before_deg=-140.0, wide=WIDE), False),      # held along the move, not at its end
-    (dict(j7_deg=84.0, wide=dict(WIDE, max_deg=84.0)), False),              # a plan cannot widen the runner's bound
-    (dict(j7_deg=75.0, j4_deg=-105.0, wide=dict(WIDE, while_elbow_j4_not_deeper_than_deg=-110.0)), False),
-    (dict(j7_deg=60.0, wide="yes"), False), (dict(j7_deg=60.0, wide={}), False),
+    (dict(j7_deg=80.0, wide=WIDE), False), (dict(j7_deg=-80.0, joint=L7, wide=WIDE), False),   # no wider bound, stated or not
+    (dict(j7_deg=60.0, wide=WIDE), False), (dict(j7_deg=60.0, wide="yes"), False), (dict(j7_deg=60.0, wide={}), False),
     (dict(j7_deg=60.0, camera="forearm", wide=WIDE), False)])
 def test_a_flange_plan_keeps_the_wrist_inside_the_mounts_bound(tmp_path: Path, caplog: pytest.LogCaptureFixture,
                                                                kw, ok) -> None:
@@ -445,19 +437,16 @@ def test_a_flange_plan_keeps_the_wrist_inside_the_mounts_bound(tmp_path: Path, c
     assert ok or "wrist" in caplog.text
 
 
-def test_a_wide_wrist_plan_runs_only_when_the_operator_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                                               caplog: pytest.LogCaptureFixture) -> None:
-    wide, narrow = _wrist_plan(tmp_path, 78.0, wide=WIDE), _wrist_plan(tmp_path, 60.0, name="narrow.json")
+def test_a_flange_plan_beyond_the_wrist_bound_moves_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                            caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level("ERROR", logger="g2_scoop"):
-        robot = SimRobot()
-        assert _run(monkeypatch, wide, robot, "--until", "CARRY", camera="flange") == 2
-        assert robot.log == [] and "--wide-wrist" in caplog.text
-        assert _run(monkeypatch, narrow, robot, "--until", "CARRY", "--wide-wrist", camera="flange") == 2
-        assert robot.log == []
-    assert rs.main(["--plan", str(narrow), "--wide-wrist"]) == 2            # the dry run refuses the mismatch too
-    assert rs.main(["--plan", str(wide)]) == 0                              # and shows a wide plan without the flag
-    assert _run(monkeypatch, wide, SimRobot(), "--until", "CARRY", "--wide-wrist", camera="flange") == 0
-    assert _run(monkeypatch, narrow, SimRobot(), "--until", "CARRY", camera="flange") == 0
+        for plan in (_wrist_plan(tmp_path, 78.0), _wrist_plan(tmp_path, 78.0, wide=WIDE, name="wide.json")):
+            robot = SimRobot()
+            assert _run(monkeypatch, plan, robot, "--until", "CARRY", camera="flange") == 2 and robot.log == []
+    assert "wrist" in caplog.text
+    assert _run(monkeypatch, _wrist_plan(tmp_path, 60.0, name="ok.json"), SimRobot(), "--until", "CARRY", camera="flange") == 0
+    with pytest.raises(SystemExit):
+        rs.main(["--plan", str(_wrist_plan(tmp_path, 60.0, name="ok.json")), "--wide-wrist"])      # no such option
 
 
 def test_the_dry_run_names_the_camera_mount(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

@@ -774,19 +774,14 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
 
         kw = {} if len(sides) == 2 else dict(lead=sides[0], mirror=False)
         q_end, found = None, False
-        # the solver's margin on the clearances: with the wide wrist bound a second pass with less to spare (the
-        # end side by side then exists only with the wrist at its bound and a few mm over the workcell clearance)
-        for mg_end in ((0.012, 0.004) if ik.WIDE_WRIST else (0.012,)):
-            for pitch in DUMP_PITCHES:
-                for inset, dz in DUMP_ENDS + (DUMP_ENDS_ONE if len(sides) == 1 else ()):
-                    end.update(inset=inset, dz=dz, pitch=pitch)
-                    for seed in (ss.seed_q("dump_max"), ss.seed_q("dump_40")):
-                        q_end = rig.solve_arms(dock, targets(1.0), seed, plane_ctx, mg=mg_end, **kw)
-                        found = rig.report(q_end, targets(1.0), plane_ctx)["refusal"] is None
-                        rig.set(q_end)               # the pitch really reached counts, not the target within its tolerance
-                        found &= max(rig.pitch_deg(s) for s in sides) <= DUMP_MIN_PITCH - 0.3
-                        if found:
-                            break
+        for pitch in DUMP_PITCHES:
+            for inset, dz in DUMP_ENDS + (DUMP_ENDS_ONE if len(sides) == 1 else ()):
+                end.update(inset=inset, dz=dz, pitch=pitch)
+                for seed in (ss.seed_q("dump_max"), ss.seed_q("dump_40")):
+                    q_end = rig.solve_arms(dock, targets(1.0), seed, plane_ctx, mg=0.012, **kw)
+                    found = rig.report(q_end, targets(1.0), plane_ctx)["refusal"] is None
+                    rig.set(q_end)               # the pitch really reached counts, not the target within its tolerance
+                    found &= max(rig.pitch_deg(s) for s in sides) <= DUMP_MIN_PITCH - 0.3
                     if found:
                         break
                 if found:
@@ -984,11 +979,6 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
                                  deepest_elbow_j4_deg=round(float(np.rad2deg(min(j4.values()))), 2),
                                  bound_measured_down_to_j4_deg=round(float(np.rad2deg(ik.FLANGE_CAMERA_J4_VALID)), 1),
                                  waypoints_with_a_deeper_elbow=deeper))
-        if ik.WIDE_WRIST:                    # the explicit option --wide-wrist: the bound depends on the elbow
-            flange["wrist_j7_wide"] = dict(max_deg=round(float(np.rad2deg(ik.FLANGE_CAMERA_J7_WIDE)), 3),
-                                           while_elbow_j4_not_deeper_than_deg=round(float(np.rad2deg(ik.FLANGE_CAMERA_J4_WIDE)), 3),
-                                           note="held at every sample of every move, in step and with independent arrival; "
-                                                "wrist_j7_max_deg applies with a deeper elbow")
         print(f"      wrist roll at most {flange['wrist']['largest_abs_j7_deg']} deg (bound {flange['wrist_j7_max_deg']:g}); "
               f"deepest elbow {flange['wrist']['deepest_elbow_j4_deg']} deg"
               + (f"; deeper than the {flange['wrist']['bound_measured_down_to_j4_deg']:g} deg the bound was measured for at "
@@ -1094,9 +1084,6 @@ def main() -> int:
     ap.add_argument("--direct-pour", action="store_true",
                     help="tip straight to the end of the dump and straight back to level (the planner splits a move "
                          "that fails) instead of through the eight steps of the dump chain: fewer stops")
-    ap.add_argument("--wide-wrist", action="store_true",
-                    help="G2_CAMERA=flange only: wrist roll up to 80 deg while that arm's elbow (j4) is no deeper than "
-                         "-100 deg, 72 otherwise (default: 72 everywhere); the plan records it")
     ap.add_argument("--lift-speed", type=float, default=1.0, help="speed of the loaded lift out of the product against the others")
     ap.add_argument("--dig-speed", type=float, default=1.0,
                     help="speed of the dig moves against the others (speed_scale of those waypoints, read by replay.py)")
@@ -1113,9 +1100,6 @@ def main() -> int:
     DIG_SPEED, FAST, LIFT_SPEED, DIRECT_POUR = a.dig_speed, a.fast, a.lift_speed, a.direct_pour
     if a.camera_above is not None:
         RULE_OVERRIDES["food"] = a.camera_above
-    if a.wide_wrist and g2_model.CAMERA != "flange":
-        raise SystemExit("--wide-wrist is the camera mount's wrist bound: it needs G2_CAMERA=flange")
-    ik.set_wide_wrist(a.wide_wrist)
     if a.adapter_above is not None:
         RULE_OVERRIDES["adapter"] = a.adapter_above
     if a.arm_above is not None:
