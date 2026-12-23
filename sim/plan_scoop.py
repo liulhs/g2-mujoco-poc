@@ -44,6 +44,7 @@ import g2_model
 import ik
 import scoop_skill as ss
 import sync_margin
+from gdk.plan_hash import plan_hash
 from plan_bimanual import (GRID, POSE_BUDGET_DEG, POSE_BUDGET_M, _arm_profiles, _combo_profile, _drive_profile,
                            _offset, relative_move)
 from scoop_skill import ArmTarget, Ctx, DigParams, Rig
@@ -260,6 +261,26 @@ class Planner:
                 print(f"      no path found for the {tag} arm; straight move with via-points", flush=True)
                 self.arm_to(name, note, q_goal, Ctx(), tg, False)
                 return
+            # more room where a move inside the path leaves the joints too little (the first move starts from a
+            # posture that is given): the carry posture has less to spare than the pad on one pair of the robot's
+            # own parts, which made the search above drop the pad for every pair, the two scoops too. Search again
+            # with the pad kept per kind of clearance, in a fixed order, and take the first path that mends it
+            def inner_tight(path: list) -> bool:
+                pts = [q] + path
+                return any(sync_margin.too_tight(sync_margin.as_plan(
+                    sync_margin.bound(self.rig, x, y, Ctx(), pose_error=sync_margin.POSE_ERRORS[-1]), sync_margin.POSE_ERRORS[-1]))
+                    for x, y in list(zip(pts[:-1], pts[1:]))[1:])
+
+            if inner_tight(way):
+                for pad in (0.025, 0.018, 0.012):
+                    wider = (arm_path(self.rig, q, target, side, pad=pad, check=check, max_z=UNFOLD_MAX_Z, tries=1500,
+                                      pad_by_group=True)
+                             or arm_path(self.rig, q, target, side, pad=pad, check=check, pad_by_group=True))
+                    if wider is not None and not inner_tight(wider):
+                        print(f"      {tag} arm: a path with {pad * 1e3:.0f} mm to spare, the first left too little room "
+                              "for the joints to be off the in-step line", flush=True)
+                        way = wider
+                        break
             for k, qq in enumerate(way):
                 last = side == "l" and k == len(way) - 1
                 self.add(name if last else f"UNFOLD~{side}{k + 1}", note if last else f"out of the reset pose: {tag} arm",
@@ -410,10 +431,13 @@ class Planner:
 
 
 def arm_path(rig: Rig, qa: dict, qb: dict, side: str, pad: float = 0.012, step: float = 0.35, tries: int = 4000,
-             seed: int = 0, check=None, max_z: float | None = None) -> list[dict] | None:
+             seed: int = 0, check=None, max_z: float | None = None, pad_by_group: bool = False) -> list[dict] | None:
     """Joint-space path for one arm from qa to qb (everything else as in qa): two trees grown toward each other
     from a fixed random sequence (so the result is the same every time), then shortened. Every posture keeps the
-    clearances with `pad` to spare and the coupled joint limits. Returns the postures after qa, qb last."""
+    clearances with `pad` to spare and the coupled joint limits. Returns the postures after qa, qb last.
+    An end posture with less to spare than the pad: the plain rules for the whole path, or with pad_by_group each
+    kind of clearance keeps what both ends have of the pad (so one near pair at an end does not cost the others
+    their room)."""
     names = ss.ARMS[side]
     lo, hi = ik.bounds(rig.model, names)
     rng = np.random.default_rng(seed)
@@ -426,15 +450,22 @@ def arm_path(rig: Rig, qa: dict, qb: dict, side: str, pad: float = 0.012, step: 
             return False
         if max_z is not None and tool_top(rig, side) > max_z:
             return False
-        return all(d >= req + pad for d, req, _ in rig._margins(Ctx(), 0.12).values())
+        return all(d >= req + pads.get(g, pad) for g, (d, req, _) in rig._margins(Ctx(), 0.12).items())
 
     def edge(x, y) -> bool:
         n = max(2, int(np.ceil(np.max(np.abs(y - x)) / 0.04)))
         return all(free(x + (y - x) * t) for t in np.linspace(0, 1, n + 1)[1:])
 
     a, b = vec(qa), vec(qb)
+    pads: dict = {}
     if not (free(a) and free(b)):
-        pad = 0.0                                # an end posture has less to spare than the pad: plain rules then
+        if pad_by_group:
+            for x in (a, b):
+                rig.set(full(x))
+                for g, (d, req, _) in rig._margins(Ctx(), 0.12).items():
+                    pads[g] = max(0.0, min(pads.get(g, pad), d - req))
+        else:
+            pad = 0.0                            # an end posture has less to spare than the pad: plain rules then
     trees = [([a], [-1]), ([b], [-1])]
 
     def extend(tree, x):
@@ -814,27 +845,30 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
                 pbs = [pose_budget(r, a["joints"], b["joints"], mc) for r in (rig, other) if r is not None]   # both jib corners
                 pc["pose_budget"] = min(pbs, key=lambda p: p["min_env_clearance_m"] - p["env_required_m"])    # reported, not gating
         all_ok &= pc["ok"]
-        # how far the joints may leave the in-step line of this move (or the posture held during a chassis leg)
-        # before a clearance is used up: what the robot runner spaces and monitors its waypoints by
-        mc, tols = P.move_ctx(a, b), []
-        for r in (rig, other):
-            if r is not None:
-                rc = replace(mc, plane=r.bail_plane() if mc.plane is not None else None)
-                tol = sync_margin.segment_tolerance(r, a["joints"], b["joints"], rc,
-                                                    combo=b["kind"] == "drive" and bool(b.get("combo_group")))
-                at_bound = sync_margin.verify(r, tol, rc)
-                tols.append({**tol, **({"distance_at_the_bound_m": at_bound} if at_bound else {})})
-        sync = sync_margin.merge(tols)
-        worst = min(tols, key=lambda t: t["all_joints_rad"])
-        if "distance_at_the_bound_m" in worst:
-            sync["distance_at_the_bound_m"] = worst["distance_at_the_bound_m"]
-        segments.append(dict(frm=a["name"], to=b["name"], kind=b["kind"], **pc, sync=sync))
+        segments.append(dict(frm=a["name"], to=b["name"], kind=b["kind"], **pc))
         if not pc["ok"]:
             print(f"  FAIL {a['name']} -> {b['name']} ({b['kind']}): {pc.get('failed')}", flush=True)
     for w in wps:
         if not w["ok"]:
             all_ok = False
             print(f"  FAIL waypoint {w['name']}: {w.get('refused')}", flush=True)
+    # how far the joints may leave the in-step line of each move (or the posture held during a chassis leg) before
+    # a clearance is used up, with the chassis anywhere in the accepted pose error of its stop: what the robot
+    # runner spaces and watches its waypoints by (sync_margin.py)
+    moves = []
+    for a, b in zip(wps[:-1], wps[1:]):
+        mc = P.move_ctx(a, b)
+        ctx_for = lambda r, mc=mc: replace(mc, plane=r.bail_plane() if mc.plane is not None else None)   # noqa: E731
+        moves.append((a["joints"], b["joints"], ctx_for, b["kind"], b["kind"] == "drive" and bool(b.get("combo_group")),
+                      bool(a["loaded"] or b["loaded"] or a["dig"] or b["dig"])))
+    entries, stops = sync_margin.plan_bounds([r for r in (rig, other) if r is not None], moves)
+    for sg, entry in zip(segments, entries):
+        sg["sync"] = entry
+    tight = [dict(move=f"{sg['frm']} -> {sg['to']}", blocked=sg["sync"].get("blocked"), allows_rad=sg["sync"].get("allows_rad"),
+                  steady_error_share=sg["sync"].get("steady_error_share"), limited_by=sg["sync"].get("limited_by"),
+                  pose_error=sg["sync"]["pose_error"]) for sg in segments if sync_margin.too_tight(sg["sync"])]
+    for t in tight:
+        print(f"  TIGHT {t['move']}: {t['blocked'] or t['allows_rad']} ({t['limited_by']}), pose error {t['pose_error']}", flush=True)
     off_branch = [w["name"] for w in wps if not ik.on_robot_branch(w["joints"])]
     if off_branch:
         all_ok = False
@@ -913,18 +947,24 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         **({"timing": dict(smooth=True, note="runs of waypoints with one combo_group are driven as one move with "
                                             "rounded corners and bounded joint acceleration (replay.py)")} if FAST else {}),
         sync=dict(sync_margin.describe(),
-                  tightest={k: min(({"move": f"{sg['frm']} -> {sg['to']}", "rad": sg["sync"][f"{k}_rad"],
-                                     "limited_by": sg["sync"][f"{k}_limited_by"]} for sg in segments),
-                                   key=lambda t: t["rad"]) for k in ("all_joints", "one_joint")}),
+                  start_pose_error=dict(zip(("m", "deg"), stops[(round(wps[0]["joints"]["base_x"], 4), round(wps[0]["joints"]["base_y"], 4),
+                                                                round(float(np.arctan2(np.sin(wps[0]["joints"]["base_yaw"]), np.cos(wps[0]["joints"]["base_yaw"]))), 4))])),
+                  stops_with_a_smaller_pose_error=sorted({(sg["to"], sg["sync"]["stop_pose_error"]["m"], sg["sync"]["stop_pose_error"]["deg"])
+                                                          for sg in segments if sg["kind"] == "drive"
+                                                          and sg["sync"]["stop_pose_error"]["m"] < sync_margin.POSE_ERRORS[0][0]}),
+                  moves_too_tight_for_the_steady_error=tight),
         all_ok=bool(all_ok), waypoints=wps, segments=segments)
     OUT.mkdir(exist_ok=True)
+    doc = json.loads(json.dumps(doc))                 # as it will be read back: the hash is over that
+    doc["sync"]["plan_sha256"] = plan_hash(doc)
     out.write_text(json.dumps(doc, indent=2))
     path_file = out.with_name(out.stem + "_bowl_path.csv")
     with path_file.open("w", newline="") as f:
         wr = csv.DictWriter(f, fieldnames=list(rows[0]))
         wr.writeheader()
         wr.writerows(rows)
-    print("      in-step tolerance, tightest move:", {k: (v["rad"], v["move"]) for k, v in doc["sync"]["tightest"].items()})
+    print(f"      in-step bounds: {len(tight)} move(s) too tight for the steady error; smaller pose error at "
+          f"{doc['sync']['stops_with_a_smaller_pose_error']}; start {doc['sync']['start_pose_error']}", flush=True)
     print("ALL_OK", all_ok, "->", out.name, f"({len(wps)} waypoints; bowl path {path_file.name})")
     return 0 if all_ok else 1
 
