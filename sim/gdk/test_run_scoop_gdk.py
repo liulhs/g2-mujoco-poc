@@ -1125,6 +1125,31 @@ def test_a_rest_added_after_planning_is_refused(tmp_path: Path) -> None:
         rs.load_scoop_plan(_doc(tmp_path, tamper=_hold(0.5)))
 
 
+def test_a_flowing_plan_is_refused_whatever_else_it_says(tmp_path: Path) -> None:
+    """plan_scoop.py --flow: one motion through the waypoints. The runner stops at every waypoint, so it must not
+    take such a plan, with or without the older smooth mark."""
+    for k, timing in enumerate((dict(smooth=True, flow=dict(runs=[])), dict(flow=dict(runs=[])))):
+        plan = _doc(tmp_path, edit=lambda d, timing=timing: d.update(timing=timing), name=f"flow{k}.json")
+        with pytest.raises(rp.Abort, match="one flowing motion"):
+            rs.load_scoop_plan(plan)
+        assert rs.main(["--plan", str(plan)]) == 2
+
+
+def test_a_preparation_plan_loads_and_dry_runs(tmp_path: Path) -> None:
+    """plan_scoop.py --prep: reset pose to CARRY only, no dig, no bin station, the carry place recorded."""
+    def edit(d: dict) -> None:
+        keep = [w["name"] for w in d["waypoints"]].index("CARRY") + 1
+        d["waypoints"], d["segments"] = d["waypoints"][:keep], d["segments"][:keep - 1]
+        d.pop("dig")
+        d["layout"]["stations_in_deg"] = dict(start=[84.0, 60.0, 90.0], carry=[84.0, 60.0, 0.0])
+        d["task"] = "scoop preparation"
+
+    plan = _doc(tmp_path, edit=edit, name="prep.json")
+    loaded = rs.load_scoop_plan(plan)
+    assert [s.name for s in loaded.segs] == ["TURN_TO_BIN", "UNFOLD~1", "CARRY"] and not loaded.digs
+    assert rs.main(["--plan", str(plan), "--scoops", "A"]) == 0
+
+
 def test_smooth_timing_and_blended_runs_are_refused(tmp_path: Path) -> None:
     smooth = _doc(tmp_path, edit=lambda d: d.update(timing=dict(smooth=True)))
     with pytest.raises(rp.Abort, match="rounded corners"):

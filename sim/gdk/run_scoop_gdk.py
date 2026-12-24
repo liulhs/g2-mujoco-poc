@@ -37,7 +37,8 @@ the cutout sill. So:
   measured (the last good reading if a new one fails), the chassis task is cancelled, one message says which
   move, where, and what was done. There is no recovery path: the operator takes over.
 - Refused: a plan without these bounds, with bounds that are not finite or looser than the caps, a plan whose
-  waypoints or bounds were changed after planning (sync.plan_sha256), a plan with smooth timing (plan_scoop.py
+  waypoints or bounds were changed after planning (sync.plan_sha256), a flowing plan (plan_scoop.py --flow: one
+  motion through the waypoints, for replay.py only), a plan with smooth timing (plan_scoop.py
   --fast: rounded corners) or with a move faster than the others, a replay report that is not of this very plan
   (same hash), was made above 0.5 rad/s, with the velocity feed-forward or with smooth timing, or does not say;
   and --speed above 0.5.
@@ -371,6 +372,11 @@ def load_scoop_plan(path: Path) -> ScoopPlan:
     fitted = tuple((doc.get("tools") or {}).get(s, {}).get("option") for s in "rl")
     if fitted != OPTIONS[tool]:
         raise Abort(f"{path.name}: its tools block says right {fitted[0]}, left {fitted[1]}, which is not {tool}")
+    if (doc.get("timing") or {}).get("flow"):
+        raise Abort(f"{path.name} is one flowing motion (plan_scoop.py --flow): the arms pass its waypoints without "
+                    "stopping, on rounded corners, and move while the chassis drives. This runner stops at every "
+                    "waypoint and cannot drive it; it is for replay.py only. The preparation plan (plan_scoop.py "
+                    "--prep) and plans made without --flow are what this runner takes")
     if (doc.get("timing") or {}).get("smooth"):
         raise Abort(f"{path.name} was planned with smooth timing (plan_scoop.py --fast): its runs of waypoints are "
                     "meant to be driven as one move with rounded corners, which this runner cannot reproduce. "
