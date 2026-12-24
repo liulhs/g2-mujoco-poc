@@ -5,8 +5,8 @@ planned without leaving anything the planner checked.
 
 - FlowPath.at_s(s): the commanded posture, chassis pose and their derivatives by the path parameter s. The
   corners are the parabolas of sim/flow.py; a chassis leg is at smoothstep(share of its stretch of s).
-- FlowPath.s_at(t), t_at(s): the plan's time law (timing.flow.runs). test_flow_path.py compares all of this with
-  sim/flow.py on the same plans.
+- FlowPath.s_at(t), t_at(s): the plan's time law (timing.flow.runs). test_run_scoop_flow.py compares all of this
+  with sim/flow.py on the same plans.
 - Time scaling. The runner drives the path at tau(t) with d tau / dt = r, 0 <= r <= 1, in place of the plan's
   time. Posture and chassis are functions of s alone, so every clearance check of the plan holds at any r. Speeds
   are r times the planned ones. Accelerations are r^2 * planned + (dr/dt) * planned speed: rdot_bounds() gives
