@@ -329,3 +329,68 @@ def test_replay_refuses_a_plan_made_with_another_camera_option(monkeypatch, tmp_
             plan.write_text(json.dumps(dict(expected_end_effector=g2_model.TOOL, camera="flange", waypoints=[], **bad)))
             with pytest.raises(SystemExit, match="camera_plate_m"):
                 replay.main()
+
+
+# ---- the trimmed cycle: a rest at the end of a tip, straight moves halved ---------------------------------------
+def _wp(name: str, **joints: float) -> dict:
+    q = {n: 0.0 for n in ik.BASE + ik.BODY + ik.ARM_R + ik.ARM_L + ik.HEAD}
+    return dict(name=name, kind="arm", joints={**q, **joints})
+
+
+def test_replay_rests_at_a_waypoint_as_long_as_the_plan_asks():
+    import replay
+
+    joints = ik.BASE + ik.BODY + ik.ARM_R + ik.ARM_L + ik.HEAD
+    j1 = ik.ARM_R[0]
+    plain = [_wp("A"), _wp("DUMP", **{j1: 0.5}), _wp("LEVEL")]
+    held = [plain[0], {**plain[1], "hold_s": 0.5}, plain[2]]
+    short = [plain[0], {**plain[1], "hold_s": 0.05}, plain[2]]      # less than every waypoint gets: no change
+
+    def rest(wps: list) -> float:
+        times = [k[0] for k in replay.schedule(wps, joints) if k[2] == "DUMP"]
+        return times[1] - times[0]                                   # arrival, and the end of the rest
+
+    assert rest(plain) == pytest.approx(replay.SETTLE_TIME) and rest(short) == pytest.approx(replay.SETTLE_TIME)
+    assert rest(held) == pytest.approx(0.5)
+    end = lambda wps: replay.schedule(wps, joints)[-1][0]            # noqa: E731
+    assert end(held) - end(plain) == pytest.approx(0.5 - replay.SETTLE_TIME)
+
+
+def test_a_straight_move_is_halved_only_where_it_fails(rig):
+    import plan_scoop as ps
+
+    P = ps.Planner(rig, None, ("r", "l"))
+    j1 = ik.ARM_R[0]
+    asked = []
+
+    def leg(limit: float):
+        def fake(qa, qb, kind, ctx, stage):
+            asked.append((round(qa[j1], 6), round(qb[j1], 6)))
+            return dict(ok=abs(qb[j1] - qa[j1]) <= limit)
+        return fake
+
+    a, b = {j1: 0.0, "x": 1.0}, {j1: 0.8, "x": 3.0}
+    P.leg = leg(1.0)
+    assert P.halved(a, b, ss.Ctx(), 3) == [] and asked == [(0.0, 0.8)]            # passes as it is: one check
+    P.leg = leg(0.25)                                                             # pieces of a quarter pass
+    mids = P.halved(a, b, ss.Ctx(), 3)
+    assert [m[j1] for m in mids] == pytest.approx([0.2, 0.4, 0.6]) and [m["x"] for m in mids] == pytest.approx([1.5, 2.0, 2.5])
+    assert P.halved(a, b, ss.Ctx(), 1) is None                                    # one halving is not enough
+    P.leg = leg(0.0)
+    assert P.halved(a, b, ss.Ctx(), 3) is None
+
+
+def test_same_posture_is_what_a_plan_file_can_tell_apart():
+    import plan_scoop as ps
+
+    q = {"a": 0.5, "b": -1.0}
+    assert ps.same_posture(q, {"a": 0.5 + 4e-6, "b": -1.0}) and not ps.same_posture(q, {"a": 0.5 + 2e-5, "b": -1.0})
+
+
+@pytest.mark.parametrize("hold", ["-0.1", "10.5", "nan"])
+def test_the_planner_refuses_a_rest_it_cannot_write(monkeypatch, hold):
+    import plan_scoop as ps
+
+    monkeypatch.setattr("sys.argv", ["plan_scoop.py", "--pour-hold", hold, "--out", "never_written.json"])
+    with pytest.raises(SystemExit, match="--pour-hold"):
+        ps.main()

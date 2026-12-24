@@ -1062,6 +1062,66 @@ def test_plan_speed_scale_only_slows(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert max(plunge.dense.velocities) == pytest.approx(0.075)
 
 
+def _hold(value, i: int = 6):
+    return lambda d: d["waypoints"][i].update(hold_s=value)
+
+
+def _gap(robot: SimRobot, a: str, b: str) -> float:
+    """s between the last waypoint sent of move a and the first of move b."""
+    return (min(t for t, e in robot.sent_at if e.startswith(f"g2_scoop:{b}["))
+            - max(t for t, e in robot.sent_at if e.startswith(f"g2_scoop:{a}[")))
+
+
+def test_the_arms_rest_on_a_waypoint_as_long_as_the_plan_asks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                              caplog: pytest.LogCaptureFixture) -> None:
+    """hold_s of a waypoint (the end of a tip): nothing is sent for that long after the move has arrived."""
+    gaps = {}
+    for hold in (None, 0.5):
+        plan = _doc(tmp_path, edit=_hold(hold) if hold else None, name=f"hold_{hold}.json")
+        robot = SimRobot()
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 0
+        assert "g2_scoop:HOLD" not in robot.log
+        gaps[hold] = _gap(robot, "PLUNGE", "PUSH")
+    assert gaps[0.5] - gaps[None] == pytest.approx(0.5, abs=0.03)
+    with caplog.at_level("INFO", logger="g2_scoop"):
+        assert rs.main(["--plan", str(plan)]) == 0                                # the dry run says it
+    assert "rests 0.5 s on the end posture" in caplog.text
+    step = next(s for s in rs.plan_steps(rs.load_scoop_plan(plan), 0.15) if s.name == "PLUNGE")
+    assert "then rests 0.5 s" in rs.describe(step)
+
+
+def test_arms_that_leave_the_posture_during_the_rest_stop_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                  caplog: pytest.LogCaptureFixture) -> None:
+    class Slipping(SimRobot):
+        def get_joint_states(self) -> dict:
+            done = [t for t, e in self.sent_at if e.startswith("g2_scoop:PLUNGE[")]
+            if done and self.t - done[-1] > 1.0 and not getattr(self, "slipped", False):
+                self.q[R4] += 1.5 * rs.JOINT_CAP            # one second into the rest a joint gives way
+                self.target[R4], self.slipped = self.q[R4], True
+            return super().get_joint_states()
+
+    robot = Slipping()
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, _doc(tmp_path, edit=_hold(2.0)), robot, "--no-step", "--i-have-run-this-before") != 0
+    assert "left the posture they rest on after PLUNGE" in caplog.text and "in the rest after move" in caplog.text
+    assert robot.sent("PUSH") == [] and robot.log[-2:] == ["g2_scoop:HOLD", "cancel"]
+
+
+@pytest.mark.parametrize("edit, why", [
+    (_hold(-0.1), "not a rest of 0 to"), (_hold(rs.MAX_HOLD + 0.1), "not a rest of 0 to"),
+    (_hold(float("nan")), "not a rest of 0 to"), (_hold("0.5"), "not a rest of 0 to"),
+    (_hold(0.5, i=1), "no arm move ends at"),               # TURN_TO_BIN: a chassis leg
+])
+def test_a_rest_the_runner_cannot_keep_is_refused(tmp_path: Path, edit, why: str) -> None:
+    with pytest.raises(rp.Abort, match=why):
+        rs.load_scoop_plan(_doc(tmp_path, edit=edit))
+
+
+def test_a_rest_added_after_planning_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(rp.Abort, match="plan_sha256"):
+        rs.load_scoop_plan(_doc(tmp_path, tamper=_hold(0.5)))
+
+
 def test_smooth_timing_and_blended_runs_are_refused(tmp_path: Path) -> None:
     smooth = _doc(tmp_path, edit=lambda d: d.update(timing=dict(smooth=True)))
     with pytest.raises(rp.Abort, match="rounded corners"):

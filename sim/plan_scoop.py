@@ -10,6 +10,9 @@ the drum with both scoops, or an open carton (DEST=box). Where two scoops do not
 they pour one after the other, the chassis sliding across in between (POUR=auto|together|one); auto does that too
 when no posture ends the dump with both side by side (the wrist bound of the camera mount on the flange).
 
+--still-torso pours with the torso still: only the pouring arm moves between level and the end of the dump, and
+every pour starts from one level posture. --pour-hold writes how long the robot rests at the end of each tip.
+
 RESET to the first CARRY is a one-time setup leg (the arms unfold one at a time on a searched path that keeps the
 scoops below UNFOLD_MAX_Z when one exists); the cycle repeats from CARRY.
 
@@ -82,6 +85,10 @@ DIG_SPEED = 1.0                # set by --dig-speed
 LIFT_SPEED = 1.0               # set by --lift-speed
 FAST = False                   # set by --fast
 DIRECT_POUR = False            # set by --direct-pour
+STILL_TORSO = False            # set by --still-torso
+POUR_HOLD = 0.0                # s, set by --pour-hold
+MAX_POUR_HOLD = 10.0           # s, the longest rest a plan may ask for (the runner refuses more)
+HALVINGS = 3                   # --still-torso: how often a straight move to or from the pour posture is halved
 # The steps between level and the end of a dump are held to their targets. Not with the flange camera: its elbow
 # bound keeps some of them a few degrees off the interpolated pitch, and only the rules, the pitch band of each
 # move and the end of the dump count there.
@@ -356,6 +363,20 @@ class Planner:
             prev = q
         return True
 
+    def halved(self, qa: dict, qb: dict, ctx: Ctx, depth: int) -> list[dict] | None:
+        """Joint mid-points to put between qa and qb so that every piece of the straight joint move keeps the
+        rules (a trial: nothing is added to the plan). [] when the move passes as it is; None when `depth`
+        halvings do not mend it. The pieces lie on the in-step line of the whole move, so halving only takes
+        away what the joints stray from it when they do not arrive together."""
+        if self.leg(qa, qb, "arm", ctx, "")["ok"]:
+            return []
+        if depth == 0:
+            return None
+        mid = {n: 0.5 * (qa[n] + qb[n]) for n in qb}
+        first = self.halved(qa, mid, ctx, depth - 1)
+        second = None if first is None else self.halved(mid, qb, ctx, depth - 1)
+        return None if second is None else first + [mid] + second
+
     def path(self, name: str, note: str, qs: list[dict], base: dict, ctx: Ctx, loaded: bool, tg: dict | None = None) -> None:
         """Arm waypoints qs with the chassis at `base`; the last one gets the name, the others name~k."""
         for k, q in enumerate(qs):
@@ -589,6 +610,11 @@ def blend(wps: list[dict]) -> int:
     return runs
 
 
+def same_posture(qa: dict, qb: dict) -> bool:
+    """Whether two postures are the same as a plan file writes them (joints to 1e-5)."""
+    return all(abs(qa[n] - qb[n]) < 1e-5 for n in qb)
+
+
 def tool_top(rig: Rig, side: str) -> float:
     """Height of the highest point of a scoop in the posture the rig is in (bounding spheres of its geoms)."""
     return max(float(rig.data.geom_xpos[g][2] + rig.model.geom_rbound[g]) for g in rig.tool[side])
@@ -755,13 +781,15 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     # 5. raise the scoops, dock, dump
     n_dump = 8
 
-    def dump_chain(dock: dict, sides: tuple) -> tuple:
+    pour_torso: dict = {}          # --still-torso: the torso of the first dump end, kept through every pour
+
+    def dump_chain(dock: dict, sides: tuple, q_level: dict | None = None) -> tuple:
         """Targets and postures of one pour at `dock`: the scoops in `sides` tip, the other stays level. The end
         of the dump is the steepest of DUMP_PITCHES that a lip position of DUMP_ENDS reaches (the wrist limit sits
         a few degrees lower for a scoop with a higher carry pitch), in that fixed order."""
         end = dict(inset=DUMP_INSET[1], dz=DUMP_DZ[1], pitch=DUMP_PITCHES[0])
 
-        def targets(f: float) -> dict:
+        def targets(f: float, wish: bool = False) -> dict:
             out = {}
             for s in "rl":
                 g = f if s in sides else 0.0                    # 0: level over the opening; 1: the end of the dump
@@ -773,19 +801,39 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
                 y = near_rim_y + inset0 + g * (end["inset"] - inset0)
                 z = wc["hop_rim_z"] + dz0 + g * (end["dz"] - dz0)
                 out[s] = ArmTarget((dock["base_x"] + (ss.LAT if s == "r" else -ss.LAT), y, z),
-                                   carry[s] + g * (end["pitch"] - carry[s]), hold=wait)
+                                   carry[s] + g * (end["pitch"] - carry[s]), hold=wait or wish)
             return out
+
+        def reached(q: dict) -> bool:
+            ok = rig.report(q, targets(1.0), plane_ctx)["refusal"] is None
+            rig.set(q)                           # the pitch really reached counts, not the target within its tolerance
+            return ok and max(rig.pitch_deg(s) for s in sides) <= DUMP_MIN_PITCH - 0.3
 
         kw = {} if len(sides) == 2 else dict(lead=sides[0], mirror=False)
         q_end, found = None, False
-        for pitch in DUMP_PITCHES:
+        still = STILL_TORSO and bool(pour_torso) and q_level is not None
+        if still:
+            # the torso where the first pour left it, the other arm where it is: only the pouring arm is solved
+            for pitch in DUMP_PITCHES:
+                for inset, dz in DUMP_ENDS + (DUMP_ENDS_ONE if len(sides) == 1 else ()):
+                    end.update(inset=inset, dz=dz, pitch=pitch)
+                    q_end = {**q_level, **dock}
+                    for s in sides:
+                        q_end = rig.solve(dock, {s: targets(1.0)[s]}, q_end, (s,), plane_ctx, torso=False, mg=0.012)
+                    found = reached(q_end)
+                    if found:
+                        break
+                if found:
+                    break
+            if not found:
+                print(f"      dump end {'+'.join(sides)}: out of reach with the torso of the pour before; torso free", flush=True)
+                still = False
+        for pitch in (() if found else DUMP_PITCHES):
             for inset, dz in DUMP_ENDS + (DUMP_ENDS_ONE if len(sides) == 1 else ()):
                 end.update(inset=inset, dz=dz, pitch=pitch)
                 for seed in (ss.seed_q("dump_max"), ss.seed_q("dump_40")):
                     q_end = rig.solve_arms(dock, targets(1.0), seed, plane_ctx, mg=0.012, **kw)
-                    found = rig.report(q_end, targets(1.0), plane_ctx)["refusal"] is None
-                    rig.set(q_end)               # the pitch really reached counts, not the target within its tolerance
-                    found &= max(rig.pitch_deg(s) for s in sides) <= DUMP_MIN_PITCH - 0.3
+                    found = reached(q_end)
                     if found:
                         break
                 if found:
@@ -796,6 +844,22 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
               f"{end['dz'] * 1e3:.0f} mm above it{'' if found else ' (NOT reached)'}", flush=True)
         # the steps between level and the end are points on the way (held to their targets or not: HOLD_POUR_STEPS)
         steps, qk = [], q_end
+        if STILL_TORSO and found:
+            # only the pouring arm moves in the pour: the torso and the other arm stay as the end of the dump has
+            # them, so no move of the pour can tilt the torso or disturb the scoop that waits, however the joints
+            # arrive. Level is then where that torso lets the scoop be level (a wish, not a point to reach); a
+            # later pour starts from the level posture it was given.
+            if not pour_torso:
+                pour_torso.update({n: q_end[n] for n in ik.BODY})
+            for k in range(n_dump - 1, -1, -1):
+                tg = targets(k / n_dump, wish=k == 0)
+                if k == 0 and still:
+                    qk = {**q_level, **dock}
+                else:
+                    for s in sides:
+                        qk = rig.solve(dock, {s: tg[s]}, qk, (s,), plane_ctx, torso=False, mg=CHAIN_MARGIN)
+                steps.insert(0, (k, qk, tg))
+            return steps + [(n_dump, q_end, targets(1.0))], dict(end), found
         for k in range(n_dump - 1, -1, -1):      # walk back from the end of the dump to level
             tg = targets(k / n_dump)
             qk = rig.solve_arms(dock, tg, qk, plane_ctx, mg=CHAIN_MARGIN, **kw)
@@ -816,7 +880,7 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     dump_names, dump_ends = {}, {}
     q_pre, levelled = None, False
     for i, ((tag, sides, _), dock) in enumerate(zip(pours, docks)):
-        steps, dump_ends[tag or "both"], _ = chains.get(tag) or dump_chain(dock, sides)
+        steps, dump_ends[tag or "both"], _ = chains.get(tag) or dump_chain(dock, sides, q_pre)
         last_pour = i == len(pours) - 1
         if i == 0:
             q_pre = steps[0][1]
@@ -825,13 +889,19 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
             if not (FAST and P.combo("TURN_TO_HOPPER", "turn in place to face the destination", standoff, free,
                                      arms_of(q_pre), "OVER_HOPPER", loaded=True)):
                 P.drive("TURN_TO_HOPPER", "turn in place to face the destination", standoff, free, loaded=True)
-                lower = P.to_carry(q_pre, standoff, free)       # level over the opening -> ... -> carry, at the standoff
+                # --still-torso: the straight joint move, halved where the joints may not arrive on their own
+                mids = (P.halved(P.q(), {**q_pre, **standoff}, replace(free, band=P.carry_band()), HALVINGS)
+                        if STILL_TORSO else None)
+                if mids is None:
+                    lower = P.to_carry(q_pre, standoff, free)       # level over the opening -> ... -> carry, at the standoff
+                    mids = list(reversed(lower))[1:]
                 P.path("OVER_HOPPER", "raise the scoops above the rim of the destination, level",
-                       list(reversed(lower))[1:] + [q_pre], standoff, free, True)
+                       mids + [q_pre], standoff, free, True)
             P.drive("DOCK", "move up to the destination, scoops over the opening", dock, plane_ctx, loaded=True)
         else:
             P.drive(f"SHIFT{tag}", "slide across: the other scoop over the opening, scoops still", dock, plane_ctx, loaded=True)
-            P.goto(f"DUMP{tag}~0", "tipping", {**steps[0][1], **dock}, plane_ctx, steps[0][2], True, pitch_free=True)
+            if not (STILL_TORSO and same_posture(P.q(), {**steps[0][1], **dock})):
+                P.goto(f"DUMP{tag}~0", "tipping", {**steps[0][1], **dock}, plane_ctx, steps[0][2], True, pitch_free=True)
         # --fast: straight to the end of the dump and straight back (the planner still splits a move that fails)
         for k, qd, tg in (steps[-1:] if FAST or DIRECT_POUR else steps[1:]):
             last = k == n_dump
@@ -840,6 +910,8 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
                    qd, plane_ctx, tg if last or HOLD_POUR_STEPS else None, loaded=not (last and last_pour), pitch_free=True)
         for s in sides:
             dump_names[s] = f"DUMP{tag}"
+        if POUR_HOLD > 0:
+            P.wps[-1]["hold_s"] = POUR_HOLD      # the robot rests this long at the end of the tip: the last pieces slide out
         P.empty += sides
         if FAST and last_pour:
             back_q = {**standoff, "base_x": dock["base_x"]}
@@ -850,7 +922,7 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         for k, qd, tg in reversed(steps[:1] if DIRECT_POUR else steps[:-1]):     # the same way back
             P.goto(f"LEVEL{tag}" if k == 0 else f"LEVEL{tag}~{n_dump - k}", "level again" if k == 0 else "levelling",
                    qd, plane_ctx, tg if k == 0 or HOLD_POUR_STEPS else None, not last_pour, pitch_free=not last_pour)
-        if not last_pour:
+        if not last_pour and not (STILL_TORSO and same_posture(P.q(), {**q_pre, **dock})):
             P.goto(f"HOLD{tag}", "both scoops level, one still loaded", {**q_pre, **dock}, plane_ctx, None, True, pitch_free=True)
     dock = docks[-1]
 
@@ -861,8 +933,10 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     face = base_q((START[0], START[1], 0.0))
     turn_first = False
     if not (FAST and P.combo("RETURN", "slide back to the start", start, free, carry_arms, "CARRY_EMPTY")):
-        P.path("CARRY_EMPTY", "lower the empty scoops to the carry posture", P.to_carry(P.q(), standoff_back, free),
-               standoff_back, free, False)
+        q_low = {**P.q(), **carry_arms, **standoff_back}
+        mids = P.halved(P.q(), q_low, free, HALVINGS) if STILL_TORSO else None
+        P.path("CARRY_EMPTY", "lower the empty scoops to the carry posture",
+               P.to_carry(P.q(), standoff_back, free) if mids is None else mids + [q_low], standoff_back, free, False)
         here = P.q()
         # the straight slide to the start passes the destination's corner with the scoops pointing at it: when that
         # is too near, turn to face the bin at the standoff first and slide with the scoops pointing away
@@ -943,7 +1017,9 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     # a scoop that waits loaded while the other pours stays at its carry pitch
     wait_dev = 0.0
     if not together:
-        i0, i1 = (next(k for k, w in enumerate(wps) if w["name"] == n) for n in ("DOCK", f"HOLD{pours[0][0]}"))
+        hold = f"HOLD{pours[0][0]}"       # --still-torso: no such waypoint when level is already that posture
+        i0, i1 = (next(k for k, w in enumerate(wps) if w["name"] == n)
+                  for n in ("DOCK", hold if any(w["name"] == hold for w in wps) else f"LEVEL{pours[0][0]}"))
         waiting = pours[1][1][0]
         wait_dev = max(abs(v - carry[waiting]) for sg in segments[i0:i1] for v in sg["pitch_range_deg"][waiting])
         if wait_dev > rig.rules.carry_band_deg:
@@ -1087,6 +1163,13 @@ def main() -> int:
     ap.add_argument("--direct-pour", action="store_true",
                     help="tip straight to the end of the dump and straight back to level (the planner splits a move "
                          "that fails) instead of through the eight steps of the dump chain: fewer stops")
+    ap.add_argument("--still-torso", action="store_true",
+                    help="pour with the torso still: only the pouring arm moves between level and the end of the "
+                         "dump, every pour from one level posture, and the scoops are raised to it and lowered "
+                         "from it by straight joint moves. Far fewer stops at the destination")
+    ap.add_argument("--pour-hold", type=float, default=0.0,
+                    help="s the robot rests at the end of each tip (hold_s of the DUMP waypoints, kept by replay.py "
+                         "and the runner); 0: the pause every waypoint gets")
     ap.add_argument("--lift-speed", type=float, default=1.0, help="speed of the loaded lift out of the product against the others")
     ap.add_argument("--dig-speed", type=float, default=1.0,
                     help="speed of the dig moves against the others (speed_scale of those waypoints, read by replay.py)")
@@ -1099,8 +1182,11 @@ def main() -> int:
     if out.name == "bimanual_plan.json":
         raise SystemExit("refusing to overwrite the tracked Omnipicker plan")
     inner = (a.bin - g2_model.SOURCE_BIN["wall"]) * IN
-    global DIG_SPEED, FAST, LIFT_SPEED, DIRECT_POUR
+    global DIG_SPEED, FAST, LIFT_SPEED, DIRECT_POUR, STILL_TORSO, POUR_HOLD
     DIG_SPEED, FAST, LIFT_SPEED, DIRECT_POUR = a.dig_speed, a.fast, a.lift_speed, a.direct_pour
+    if not 0.0 <= a.pour_hold <= MAX_POUR_HOLD:
+        raise SystemExit(f"--pour-hold must be 0 to {MAX_POUR_HOLD:g} s")
+    STILL_TORSO, POUR_HOLD = a.still_torso, a.pour_hold
     if a.camera_above is not None:
         RULE_OVERRIDES["food"] = a.camera_above
     if a.adapter_above is not None:
