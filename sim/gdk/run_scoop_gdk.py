@@ -88,6 +88,11 @@ OPTIONS = {"revf2_a": ("A", "A"), "revf2_b": ("B", "B"), "revf2_ab": ("A", "B")}
 CAMERAS = {"none": "no camera mount", "forearm": "the camera on a bracket clamped to each forearm",
            "flange": "the camera plate stacked between each arm flange and its scoop adapter"}
 SYNC_VERSION = 2
+# The wrist roll (arm joint 7) that keeps the stacked camera mount off its own arm: the bound of ik.py for a flange
+# plan. The runner's own number: a plan cannot widen it, and there is no option that does.
+FLANGE_J7_MAX = math.radians(72.0)
+FLANGE_J4_MIN = math.radians(-114.0)       # the elbow (arm joint 4) down to which that wrist bound was measured
+WRIST_TOL = 1e-4               # rad, the plan's joints are rounded
 DEFAULT_SPEED = 0.15       # rad/s
 JOINT_CAP = 0.05           # rad: no joint may be farther off the line than this, whatever the plan's rows say
 ALL_CAP = 0.03             # rad: a plan whose rows would let every joint be farther off than this is refused
@@ -249,6 +254,16 @@ def load_scoop_plan(path: Path) -> ScoopPlan:
     if doc.get("camera", "none") not in CAMERAS:
         raise Abort(f"{path.name} names a camera option this runner does not know ({doc.get('camera')!r}; it knows "
                     f"{', '.join(CAMERAS)}): where its scoops sit on the flange is not known")
+    plate = doc.get("camera_plate_m")
+    if doc.get("camera", "none") == "flange":
+        if not _finite(plate) or plate <= 0:
+            raise Abort(f"{path.name} was made with the camera plate on the flange but does not say how thick the "
+                        f"plate is (camera_plate_m {plate!r}, needs a length above 0): how far out its scoops sit "
+                        "is not known. Plan it again with the present plan_scoop.py")
+    elif "camera_plate_m" in doc:
+        raise Abort(f"{path.name} carries a camera plate thickness (camera_plate_m {plate!r}) but was made with "
+                    f"camera {doc.get('camera', 'none')!r}, which has no plate: the two do not belong together, so "
+                    "where its scoops sit on the flange is not known")
     fitted = tuple((doc.get("tools") or {}).get(s, {}).get("option") for s in "rl")
     if fitted != OPTIONS[tool]:
         raise Abort(f"{path.name}: its tools block says right {fitted[0]}, left {fitted[1]}, which is not {tool}")
@@ -275,6 +290,7 @@ def load_scoop_plan(path: Path) -> ScoopPlan:
         missing = [n for n in COMMANDED + ["base_x", "base_y", "base_yaw"] if not _finite(w["joints"].get(n))]
         if missing:
             raise Abort(f"waypoint {w['name']} lacks joints {missing} (or they are not finite numbers)")
+    _check_wrist(path.name, doc)
     segs = []
     for a, b, sg in zip(wps[:-1], wps[1:], segments):
         name = b["name"]
@@ -319,6 +335,29 @@ def load_scoop_plan(path: Path) -> ScoopPlan:
                         None if ab is None else (float(ab["pitch_deg"]), float(ab["lip_m"]))))
     return ScoopPlan(doc, segs, doc["expected_arm"], tool, bool(doc.get("layout", {}).get("measured")), path, sha,
                      _pose_error("the start", top.get("start_pose_error")))
+
+
+def _check_wrist(name: str, doc: dict) -> None:
+    """A flange plan keeps the wrist roll of both arms inside the bound of the camera mount, and the elbows where
+    that bound was measured. The moves are straight in joint space, so the waypoints bound them."""
+    if "wrist_j7_wide" in doc:
+        raise Abort(f"{name} was planned with a wider wrist bound (wrist_j7_wide): this runner takes flange plans "
+                    f"inside {math.degrees(FLANGE_J7_MAX):g} deg only, without an exception")
+    if doc.get("camera", "none") != "flange":
+        return
+    for w in doc["waypoints"]:
+        for arm in (rp.ARM_R, rp.ARM_L):
+            roll = float(w["joints"][arm[6]])
+            if abs(roll) > FLANGE_J7_MAX + WRIST_TOL:
+                raise Abort(f"{name}: at {w['name']} the wrist roll {arm[6]} is at {math.degrees(abs(roll)):.1f} deg; "
+                            f"the camera mount on the flange allows {math.degrees(FLANGE_J7_MAX):g} deg (past it the "
+                            "mount is not known to clear its own arm)")
+            elbow = float(w["joints"][arm[3]])
+            if elbow < FLANGE_J4_MIN - WRIST_TOL:
+                raise Abort(f"{name}: at {w['name']} the elbow {arm[3]} is at {math.degrees(elbow):.1f} deg; the wrist "
+                            f"bound of the camera mount on the flange was measured down to "
+                            f"{math.degrees(FLANGE_J4_MIN):g} deg only (deeper, the mount is not known to clear its "
+                            "own arm)")
 
 
 def check_camera(plan: ScoopPlan, stated: str | None, needed: bool) -> None:

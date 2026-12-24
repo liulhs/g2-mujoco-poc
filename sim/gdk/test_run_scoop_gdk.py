@@ -363,7 +363,8 @@ def test_stated_camera_must_be_the_plans(tmp_path: Path, monkeypatch: pytest.Mon
 @pytest.mark.parametrize("made", [None, "none", "forearm", "flange"])
 def test_execute_needs_the_camera_stated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                          caplog: pytest.LogCaptureFixture, made: str | None) -> None:
-    plan = _doc(tmp_path, edit=None if made is None else (lambda d: d.update(camera=made)))
+    plan = _doc(tmp_path, edit=None if made is None else (
+        lambda d: d.update(camera=made, **({"camera_plate_m": 0.01} if made == "flange" else {}))))
     robot = SimRobot()
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, camera=None) == 2
@@ -374,6 +375,80 @@ def test_execute_needs_the_camera_stated(tmp_path: Path, monkeypatch: pytest.Mon
 def test_a_plan_with_an_unknown_camera_option_is_refused(tmp_path: Path) -> None:
     for bad in ("mast", "", 0, ["flange"]):
         assert rs.main(["--plan", str(_doc(tmp_path, edit=lambda d, b=bad: d.update(camera=b)))]) == 2
+
+
+@pytest.mark.parametrize("camera, plate, ok", [
+    ("flange", 0.01, True), ("flange", "absent", False), ("flange", None, False), ("flange", 0.0, False),
+    ("flange", -0.01, False), ("flange", float("nan"), False), ("flange", float("inf"), False), ("flange", "0.01", False),
+    ("flange", True, False),
+    ("none", "absent", True), ("forearm", "absent", True), ("absent", "absent", True),
+    ("none", 0.01, False), ("forearm", 0.01, False), ("absent", 0.01, False), ("none", None, False), ("forearm", 0.0, False)])
+def test_camera_and_plate_thickness_must_belong_together(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                         caplog: pytest.LogCaptureFixture, camera, plate, ok) -> None:
+    """A flange plan says how thick its plate is (a finite length above 0); a plan without the plate carries none."""
+    def edit(d: dict) -> None:
+        if camera != "absent":
+            d["camera"] = camera
+        if plate != "absent":
+            d["camera_plate_m"] = plate
+
+    plan = _doc(tmp_path, edit=edit)
+    stated = "none" if camera == "absent" else camera
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert rs.main(["--plan", str(plan)]) == (0 if ok else 2)                       # the dry run refuses it too
+        robot = SimRobot()
+        assert _run(monkeypatch, plan, robot, "--until", "CARRY", camera=stated) == (0 if ok else 2)
+    assert ok or (robot.log == [] and "camera_plate_m" in caplog.text)
+
+
+R7, L7, L4 = "idx67_arm_r_joint7", "idx27_arm_l_joint7", "idx24_arm_l_joint4"
+WIDE = dict(max_deg=80.0, while_elbow_j4_not_deeper_than_deg=-100.0)
+
+
+def _wrist_plan(tmp_path: Path, j7_deg: float, j4_deg: float = -90.0, joint: str = R7, camera: str = "flange",
+                wide: dict | None = None, name: str = "scoop.json") -> Path:
+    """The small cycle with one arm's wrist roll (and elbow) set at the last arm waypoints."""
+    def edit(d: dict) -> None:
+        d["camera"] = camera
+        if camera == "flange":
+            d["camera_plate_m"] = 0.01
+        if wide is not None:
+            d["wrist_j7_wide"] = wide
+        elbow = joint.replace("joint7", "joint4").replace("67", "64").replace("27", "24")
+        for w in d["waypoints"]:
+            if w["name"] in ("PUSH", "BACK_OFF"):
+                w["joints"][joint], w["joints"][elbow] = math.radians(j7_deg), math.radians(j4_deg)
+
+    return _doc(tmp_path, edit=edit, name=name)
+
+
+@pytest.mark.parametrize("kw, ok", [
+    (dict(j7_deg=72.0), True), (dict(j7_deg=-72.0, joint=L7), True),
+    (dict(j7_deg=72.5), False), (dict(j7_deg=-73.0, joint=L7), False),
+    (dict(j7_deg=80.0), False),
+    (dict(j7_deg=60.0, j4_deg=-114.0), True), (dict(j7_deg=0.0, j4_deg=-114.5), False),      # the elbow, same way
+    (dict(j7_deg=0.0, j4_deg=-120.0, joint=L7), False), (dict(j7_deg=0.0, j4_deg=-140.0, camera="forearm"), True),
+    (dict(j7_deg=120.0, camera="forearm"), True), (dict(j7_deg=120.0, camera="none"), True),   # no mount on the flange
+    (dict(j7_deg=80.0, wide=WIDE), False), (dict(j7_deg=-80.0, joint=L7, wide=WIDE), False),   # no wider bound, stated or not
+    (dict(j7_deg=60.0, wide=WIDE), False), (dict(j7_deg=60.0, wide="yes"), False), (dict(j7_deg=60.0, wide={}), False),
+    (dict(j7_deg=60.0, camera="forearm", wide=WIDE), False)])
+def test_a_flange_plan_keeps_the_wrist_inside_the_mounts_bound(tmp_path: Path, caplog: pytest.LogCaptureFixture,
+                                                               kw, ok) -> None:
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert rs.main(["--plan", str(_wrist_plan(tmp_path, **kw))]) == (0 if ok else 2)
+    assert ok or "wrist" in caplog.text
+
+
+def test_a_flange_plan_beyond_the_wrist_bound_moves_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                            caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        for plan in (_wrist_plan(tmp_path, 78.0), _wrist_plan(tmp_path, 78.0, wide=WIDE, name="wide.json")):
+            robot = SimRobot()
+            assert _run(monkeypatch, plan, robot, "--until", "CARRY", camera="flange") == 2 and robot.log == []
+    assert "wrist" in caplog.text
+    assert _run(monkeypatch, _wrist_plan(tmp_path, 60.0, name="ok.json"), SimRobot(), "--until", "CARRY", camera="flange") == 0
+    with pytest.raises(SystemExit):
+        rs.main(["--plan", str(_wrist_plan(tmp_path, 60.0, name="ok.json")), "--wide-wrist"])      # no such option
 
 
 def test_the_dry_run_names_the_camera_mount(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

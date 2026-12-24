@@ -92,18 +92,23 @@ def bounds(model: mujoco.MjModel, names: list[str]) -> tuple[np.ndarray, np.ndar
     hi = np.array([min(h, SHOULDER_J2_MAX) if n in SHOULDER_J2 else h for n, h in zip(names, hi)])
     if has_flange_camera(model):
         wrist = np.array([n in WRIST_J7 for n in names])
-        lo = np.where(wrist, np.maximum(lo, -FLANGE_CAMERA_J7_MAX), lo)
-        hi = np.where(wrist, np.minimum(hi, FLANGE_CAMERA_J7_MAX), hi)
+        most = FLANGE_CAMERA_J7_MAX
+        lo = np.where(wrist, np.maximum(lo, -most), lo)
+        hi = np.where(wrist, np.minimum(hi, most), hi)
+        # ... and the elbow stays where that wrist bound was measured (the joint itself folds to -141 deg, where
+        # the plug room meets the upper arm well inside the wrist bound)
+        elbow = np.array([n in ELBOW_J4 for n in names])
+        lo = np.where(elbow, np.maximum(lo, FLANGE_CAMERA_J4_VALID), lo)
     return lo, hi
 
 
 def wrist_excess(model: mujoco.MjModel, q: dict[str, float]) -> float:
     """How far (rad) the wrist roll of posture q is beyond FLANGE_CAMERA_J7_MAX, the worse arm; 0 when it is
-    inside, and always 0 for a model without the flange camera mount. For checking a posture or a plan
-    that did not come out of a solver."""
+    inside, and always 0 for a model without the flange camera mount. For checking a posture, every sample of a
+    move, or a plan that did not come out of a solver."""
     if not has_flange_camera(model):
         return 0.0
-    return max(0.0, *(abs(q[n]) - FLANGE_CAMERA_J7_MAX for n in WRIST_J7 if n in q))
+    return max(0.0, *(abs(q[j7]) - float(FLANGE_CAMERA_J7_MAX) for j7 in WRIST_J7 if j7 in q))
 
 
 def on_robot_branch(q: dict[str, float]) -> bool:
