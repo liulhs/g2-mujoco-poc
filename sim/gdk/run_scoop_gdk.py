@@ -52,6 +52,11 @@ type, control mode, ESTOP-READY, RELOCALIZED):
   a plan made without it digs that much too deep on a robot that has it;
 - --replay-report: the replay of this plan, without contact, at 0.5 rad/s or less;
 - the joints must be on the plan's first posture within the first move's bound; they are then brought onto it;
+- the place the robot must stand on is printed (the plan's start place in the layout frame, see FRAME, and the
+  accepted error). A plan records it (layout.stations_in_deg.start); one that does not, or whose record is not
+  the chassis pose of its first waypoint, is refused. When it is not the default start place of plan_scoop.py
+  (a plan made with START_POSE_IN), the operator types the plan's START PLACE (x and y in inches, heading in degrees) before
+  anything is sent; no flag skips that. The runner cannot measure the place;
 - a plan that digs: the operator confirms the plan's bin height, cutout, sill and product level against the
   real bin (BIN-CHECKED), and types DIG before the first plunge;
 - after every chassis leg the stop pose is checked against the pose error the plan accepts for that stop. The
@@ -123,6 +128,13 @@ REPLAY_TRACKING = 0.05     # rad, replay.py's own limits for REPLAY_OK
 REPLAY_SLACK = 0.005       # m
 BIN_PHRASE, DIG_PHRASE, POSE_PHRASE, RECHECK = "BIN-CHECKED", "DIG", "POSE-OK", "RECHECK"
 START_OFFSET = "START OFFSET"
+START_PLACE = "START PLACE"
+IN = 0.0254                                    # m per inch: the layout's unit
+DEFAULT_START_IN = (84.0, 60.0, 90.0)          # plan_scoop.py's start place without START_POSE_IN (in, in, deg)
+PLACE_TOL = (0.02, 0.05)                       # in, deg: a recorded place and a chassis pose of the plan are the same
+FRAME = ("layout drawing G1-LAY-001: x and y are inches from the lower-left inside corner of the room, x to the right "
+         "and y up on the drawing; the place is the chassis centre (the model's base_link); heading 0 deg faces +x, "
+         "90 deg faces +y")
 NEXT = ("Next: keep clear until the robot stands still (hardware E-STOP if it does not). The runner has no way "
         "back from here: check the robot and the workcell by eye, move it by hand or with the vendor tools, and "
         "start again only from a posture and place where a phase of the plan starts (--from PHASE).")
@@ -198,6 +210,7 @@ class ScoopPlan:
     source: Path
     sha: str
     start_error: tuple[float, float]
+    start_in: tuple[float, float, float] = DEFAULT_START_IN     # where the plan starts (in, in, deg), see FRAME
 
     @property
     def camera(self) -> str:
@@ -219,6 +232,93 @@ def _pose_error(name: str, v: Any) -> tuple[float, float]:
         raise Abort(f"{name}: the chassis pose error the plan accepts here is {v!r}; it must be above 0 and at most "
                     f"{POSE_ERROR_M * 100:.0f} cm and {POSE_ERROR_DEG:.0f} deg, the planner's budget")
     return float(v["m"]), float(v["deg"])
+
+
+def _turn(deg: float) -> float:
+    return (deg + 180.0) % 360.0 - 180.0
+
+
+def _place_in(base: tuple[float, float, float]) -> tuple[float, float, float]:
+    """A chassis pose of the plan (m, m, rad) as a place of the layout (in, in, deg)."""
+    return base[0] / IN, base[1] / IN, math.degrees(base[2])
+
+
+def _place(v: tuple[float, float, float]) -> str:
+    return (f"x {v[0]:g} in, y {v[1]:g} in ({v[0] * IN:.3f} m, {v[1] * IN:.3f} m), heading {v[2]:g} deg")
+
+
+def _start_place(name: str, doc: dict) -> tuple[float, float, float]:
+    """The start place the plan records, refused unless it is the chassis pose of the plan's first waypoint."""
+    stations = (doc.get("layout") or {}).get("stations_in_deg")
+    v = stations.get("start") if isinstance(stations, dict) else None
+    if not (isinstance(v, (list, tuple)) and len(v) == 3 and all(_finite(x) for x in v)):
+        raise Abort(f"{name} does not record where the robot must stand at the start (layout.stations_in_deg.start "
+                    f"is {v!r}, needs x in, y in, heading deg): the operator could not be told the place. Plan it "
+                    "again with the present plan_scoop.py")
+    start = (float(v[0]), float(v[1]), float(v[2]))
+    j = doc["waypoints"][0]["joints"]
+    first = _place_in((j["base_x"], j["base_y"], j["base_yaw"]))
+    if (math.hypot(start[0] - first[0], start[1] - first[1]) > PLACE_TOL[0]
+            or abs(_turn(start[2] - first[2])) > PLACE_TOL[1]):
+        raise Abort(f"{name}: the start place it records ({_place(start)}) is not the chassis pose of its first "
+                    f"waypoint {doc['waypoints'][0].get('name')} ({_place(first)}). Which of the two the robot must "
+                    "stand on is not known; plan it again")
+    return start
+
+
+def off_default(start: tuple[float, float, float]) -> tuple[float, float] | None:
+    """(m, deg) from the default start place, None when the plan starts on it."""
+    d = math.hypot(start[0] - DEFAULT_START_IN[0], start[1] - DEFAULT_START_IN[1])
+    turn = abs(_turn(start[2] - DEFAULT_START_IN[2]))
+    return None if d <= PLACE_TOL[0] and turn <= PLACE_TOL[1] else (d * IN, turn)
+
+
+def start_place(plan: ScoopPlan, every: list[Step], first: Step) -> list[str]:
+    """Where the robot must stand: the plan's start place, how far that is from the default one, the place where
+    this run starts when it starts later in the plan, and the error the plan accepts there."""
+    acc = start_error(plan, every, first)
+    out = [f"Places are in the frame of the {FRAME}.",
+           f"The plan starts at {_place(plan.start_in)}."]
+    off = off_default(plan.start_in)
+    if off is not None:
+        out.append(f"NOT the default mark: the default start place is {_place(DEFAULT_START_IN)}; this plan's is "
+                   f"{off[0] * 100:.2f} cm from it" + (f" and turned {off[1]:g} deg" if off[1] > PLACE_TOL[1] else "")
+                   + ". A robot on the default mark is outside what this plan was checked for.")
+    if first.number != 1:
+        out.append(f"This run starts at {first.phase}, later in the plan: the chassis must stand at "
+                   f"{_place(_place_in(first.seg.base_a))}.")
+    out.append(f"Accepted there: within {acc[0] * 100:g} cm and {acc[1]:g} deg. The runner cannot measure where the "
+               "robot stands: the operator checks it against a floor mark laid out for THIS plan.")
+    return out
+
+
+def stations(plan: ScoopPlan) -> list[str]:
+    """The stations the plan records after the start, in the layout frame."""
+    rec = (plan.doc.get("layout") or {}).get("stations_in_deg") or {}
+    return [f"{name}: {_place((float(v[0]), float(v[1]), float(v[2])))}" for name, v in rec.items()
+            if name != "start" and isinstance(v, (list, tuple)) and len(v) == 3 and all(_finite(x) for x in v)]
+
+
+def confirm_start_place(plan: ScoopPlan) -> None:
+    """A plan that does not start on the default mark (place or heading): the operator types its start place, x and
+    y in inches and the heading in degrees. Three finite numbers that are the plan's, or the run ends; nothing
+    skips this."""
+    if off_default(plan.start_in) is None:
+        return
+    x, y, deg = plan.start_in
+    answer = input(f"This plan does NOT start on the default mark. The runner cannot measure where the robot stands. "
+                   f"Check that the floor marks in use are the ones of this plan and type the {START_PLACE} of the "
+                   f"plan as x and y in inches and the heading in degrees, as printed above (anything else aborts): ")
+    try:
+        typed = [float(t) for t in answer.replace(",", " ").split()]
+    except ValueError:
+        typed = []
+    same = (len(typed) == 3 and all(math.isfinite(v) for v in typed)
+            and abs(typed[0] - x) <= PLACE_TOL[0] and abs(typed[1] - y) <= PLACE_TOL[0]
+            and abs(_turn(typed[2] - deg)) <= PLACE_TOL[1])            # written so that a NaN can only fail
+    if not same:
+        raise Abort(f"the {START_PLACE} typed ({answer.strip()!r}) is not the plan's x {x:g} in, y {y:g} in, "
+                    f"heading {deg:g} deg; nothing was sent")
 
 
 def _rows(name: str, sync: dict) -> Rows:
@@ -295,6 +395,7 @@ def load_scoop_plan(path: Path) -> ScoopPlan:
         if missing:
             raise Abort(f"waypoint {w['name']} lacks joints {missing} (or they are not finite numbers)")
     _check_wrist(path.name, doc)
+    start_in = _start_place(path.name, doc)
     segs = []
     for a, b, sg in zip(wps[:-1], wps[1:], segments):
         name = b["name"]
@@ -344,7 +445,7 @@ def load_scoop_plan(path: Path) -> ScoopPlan:
                         bool(a.get("dig") or b.get("dig") or a.get("loaded") or b.get("loaded")),
                         None if ab is None else (float(ab["pitch_deg"]), float(ab["lip_m"])), float(hold)))
     return ScoopPlan(doc, segs, doc["expected_arm"], tool, bool(doc.get("layout", {}).get("measured")), path, sha,
-                     _pose_error("the start", top.get("start_pose_error")))
+                     _pose_error("the start", top.get("start_pose_error")), start_in)
 
 
 def _check_wrist(name: str, doc: dict) -> None:
@@ -1008,6 +1109,14 @@ def dry_run(plan: ScoopPlan, steps: list[Step], vmax: float, every: list[Step]) 
         return
     LOG.info("The robot must be on the posture where %s starts. Moves %d to %d of %d.", steps[0].phase,
              steps[0].number, steps[-1].number, total)
+    LOG.info("Where the robot must stand:")
+    for line in start_place(plan, every, steps[0]):
+        LOG.info("  %s", line)
+    later = stations(plan)
+    if later:
+        LOG.info("Later stations of the plan (chassis centre, same frame):")
+        for line in later:
+            LOG.info("  %s", line)
     LOG.info("Phases (moves, arm time, waypoints, tightest abort limit, chassis legs):")
     groups: list[list[Step]] = []
     for s in steps:
@@ -1165,6 +1274,9 @@ def main(argv: list[str] | None = None) -> int:
         pose = PoseSource(agibot_gdk, args.pose_call) if args.pose_call else None
         chassis = any(s.legs for s in steps)
         LOG.info("plan sha256 %s", plan.sha)
+        for line in start_place(plan, every, first):
+            LOG.info(line)
+        confirm_start_place(plan)
         for line in stops(plan, steps, every):
             LOG.info("chassis pose error the plan accepts, %s", line)
         if pose is not None and chassis:
