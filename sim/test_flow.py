@@ -183,3 +183,36 @@ def test_phases_cover_the_motion_and_name_the_rests():
     assert ph[0][1] == 0.0 and ph[-1][2] == pytest.approx(F.duration)
     assert all(a[2] == pytest.approx(b[1]) for a, b in zip(ph[:-1], ph[1:]))
     assert ph[1][2] - ph[1][1] == pytest.approx(0.5)
+
+
+def _doc(F: flow.Flow, speed: float = 1.0) -> dict:
+    """F as a plan file has it, with the speeds on its grid times `speed` and the limits F was made for."""
+    wps = [dict(name=f"W{k}", kind="arm", joints=dict(zip(flow.DOFS, map(float, row)))) for k, row in enumerate(F.W)]
+    fl = dict(F.written(), limits=dict(joint_v=0.5, body_v=0.5, joint_a=3.0, lin_v=0.5, lin_a=0.5, yaw_v=1.0, yaw_a=1.0))
+    for r in fl["runs"]:
+        r["sdot"] = [round(v * speed, 6) for v in r["sdot"]]
+    return dict(waypoints=wps, timing=dict(flow=fl))
+
+
+def test_the_peaks_of_a_motion_against_its_limits(corner):
+    limits = _doc(corner)["timing"]["flow"]["limits"]
+    reached = flow.peaks(corner)
+    assert set(reached) == set(limits) and 0.45 < max(reached["joint_v"], reached["body_v"]) <= 0.5
+    assert flow.above(reached, limits) == {}
+    fast = flow.Flow.from_doc(_doc(corner, 1.5))                          # the same path, every speed half as high again
+    over = flow.above(flow.peaks(fast), limits)
+    assert over and all(v > limits[k] * 1.4 for k, v in over.items())
+    assert {"joint_a"} <= set(over) and set(over) & {"joint_v", "body_v"}
+
+
+def test_replay_refuses_a_plan_whose_stored_speeds_pass_the_limits_it_names(corner):
+    replay = pytest.importorskip("replay")
+    assert replay.flow_of(dict(waypoints=[], timing={})) is None            # not a flowing plan
+    F = replay.flow_of(_doc(corner))
+    assert F.duration == pytest.approx(corner.duration, abs=1e-4)
+    with pytest.raises(SystemExit, match="stored in the plan is above the limits"):
+        replay.flow_of(_doc(corner, 1.5))                                   # the limits still say 0.5 rad/s and 3 rad/s^2
+    loud = _doc(corner, 1.5)
+    loud["timing"]["flow"]["limits"].update(joint_v=0.75, body_v=0.75, joint_a=6.75)
+    with pytest.raises(SystemExit, match="limits above this replay's"):      # and limits that say so are refused as before
+        replay.flow_of(loud)

@@ -424,3 +424,36 @@ def test_a_chassis_leg_is_sampled_along_the_drive(reset) -> None:
     assert len(grid) >= sm.GRID * sm.GRID
     assert any(q["base_x"] == reset["base_x"] and q[ik.ARM_R[0]] == arms[ik.ARM_R[0]] for q in grid)   # arms first
     assert any(q["base_x"] == far["base_x"] and q[ik.ARM_R[0]] == reset[ik.ARM_R[0]] for q in grid)   # chassis first
+
+
+def test_the_share_of_one_move_is_taken_at_the_pose_error_its_plan_would_end_with(monkeypatch) -> None:
+    """steady_share: the largest accepted pose error, the next smaller one only while the move is too tight because
+    of the pose error; each bound is computed once and plan_bounds gets the same one."""
+    calls = []
+    weight = {sm.POSE_ERRORS[0]: 20.0, sm.POSE_ERRORS[1]: 12.0, sm.POSE_ERRORS[2]: 3.0}
+
+    def fake(rig, qa, qb, ctx, combo, pe, by_pose=True, blocked=False):
+        calls.append((rig, pe, combo))
+        rows = None if blocked else np.full((1, len(sm.JOINTS)), weight[pe])
+        return dict(rows=rows, blocked="under its floor" if blocked else None, least=None, limited_by="", tightened=1.0,
+                    by_pose=by_pose, tests=1)
+
+    monkeypatch.setattr(sm, "_MEMO", {})
+    monkeypatch.setattr(sm, "bound", fake)
+    rigs, ctx_for = [object(), object()], lambda r: Ctx()                    # noqa: E731
+    qa, qb = dict(base_x=0.0, base_y=0.0, base_yaw=0.0, j=0.0), dict(base_x=1.0, base_y=0.0, base_yaw=0.0, j=0.2)
+    share = sm.steady_share(rigs, qa, qb, ctx_for, True)
+    assert share == pytest.approx(3.0 * len(sm.JOINTS) * sm.STEADY_ALL, abs=1e-3)      # the smallest pose error
+    assert len(calls) == 6 and all(c[2] for c in calls)                              # 2 workcell variants x 3 pose errors
+    assert sm.steady_share(rigs, qa, qb, ctx_for, True) == share and len(calls) == 6   # nothing computed twice
+    entries, _ = sm.plan_bounds(rigs, [(qa, qb, ctx_for, "drive", True, False)], log=lambda *_: None)
+    assert len(calls) == 6 and max(entries[0]["steady_error_share"].values()) == pytest.approx(share)
+    # too tight, but not because of the pose error: a smaller one would not be asked for, so it is not looked at
+    monkeypatch.setattr(sm, "bound", lambda *a: fake(*a, by_pose=False))
+    far = dict(qb, base_x=2.0)
+    assert sm.steady_share(rigs, qa, far, ctx_for, True) == pytest.approx(20.0 * len(sm.JOINTS) * sm.STEADY_ALL, abs=1e-3)
+    assert len(calls) == 8
+    # no bound at all, at any pose error
+    monkeypatch.setattr(sm, "bound", lambda *a: fake(*a, blocked=True))
+    assert sm.steady_share(rigs, qa, dict(qb, base_x=3.0), ctx_for, True) == np.inf
+    assert sm.ABORT_SHARE > sm.STEADY_SHARE

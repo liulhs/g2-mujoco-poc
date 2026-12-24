@@ -104,6 +104,7 @@ STILL_TORSO = False            # set by --still-torso
 POUR_HOLD = 0.0                # s, set by --pour-hold
 MAX_POUR_HOLD = 10.0           # s, the longest rest a plan may ask for (the runner refuses more)
 HALVINGS = 3                   # --still-torso: how often a straight move to or from the pour posture is halved
+VIA_SHARES = (0.5, 0.7, 0.85)  # --flow: where on the arms' joint line, from its end at the bin, a leg over the wall may have its one posture
 # The steps between level and the end of a dump are held to their targets. Not with the flange camera: its elbow
 # bound keeps some of them a few degrees off the interpolated pitch, and only the rules, the pitch band of each
 # move and the end of the dump count there.
@@ -193,6 +194,24 @@ class Planner:
             if rep is None or (r["refusal"] is not None and rep["refusal"] is None):
                 rep = r
         return rep, rep["refusal"] is None
+
+    def fits(self, qa: dict, qb: dict, mc: Ctx, name: str) -> bool:
+        """--flow: whether a chassis leg with moving arms leaves the runner room: a healthy robot's steady error
+        may use at most sync_margin.ABORT_SHARE of its in-step bound (where the runner aborts). The move check
+        takes every mix of chassis and arm progress inside the leg at the planned postures; the bound has to hold
+        for every mix as well, with the joints off their line and the chassis off its mark, so a leg that passes
+        the first beside a wall can leave next to nothing for the second. mc: the rules of the move (move_ctx).
+        The postures are taken as the plan writes them, so the plan's own bounds are these (sync_margin.bound_once).
+        Without --flow nothing is computed: True."""
+        if not FLOW:
+            return True
+        written = lambda q: {n: round(float(q[n]), 5) for n in ik.BASE + ik.BODY + ik.ARM_L + ik.ARM_R + ik.HEAD}   # noqa: E731
+        share = sync_margin.steady_share([r for r in (self.rig, self.other) if r is not None], written(qa), written(qb),
+                                         lambda r: replace(mc, plane=r.bail_plane() if mc.plane is not None else None), True)
+        if share > sync_margin.ABORT_SHARE:
+            print(f"      {name}: a steady error would use {share:.2f} of the in-step bound (at most "
+                  f"{sync_margin.ABORT_SHARE:g}): not taken", flush=True)
+        return share <= sync_margin.ABORT_SHARE
 
     # ---- waypoints ----------------------------------------------------------------------------------------------
     def add(self, name: str, note: str, kind: str, q: dict, ctx: Ctx, tg: dict | None = None, loaded: bool = False,
@@ -447,16 +466,20 @@ class Planner:
         if not pc["ok"]:
             print(f"      combo {name} + {arms_name} rejected ({pc.get('failed')})", flush=True)
             return False
+        if not self.fits(prev, q_end, self.move_ctx(a, probe), f"combo {name} + {arms_name}"):
+            return False
         self.add(name, f"{note} [{arms_name} during the leg]", "drive", q_end, ctx, None, loaded,
                  dict(combo_group=name, leg_check=pc, relative_move=relative_move(prev, q_end), arms_during_drive=arms_name))
         print(f"      combo {name} + {arms_name} ok: env {pc['min_env_clearance_m']:.3f} {pc['closest']}", flush=True)
         return True
 
-    def flow_leg(self, name: str, note: str, pose_q: dict, ctx: Ctx, qs: list[dict], arms_name: str, loaded: bool = False) -> bool:
+    def flow_leg(self, name: str, note: str, pose_q: dict, ctx: Ctx, qs: list[dict], arms_name: str, loaded: bool = False,
+                 tg: dict | None = None) -> bool:
         """--flow: ONE chassis leg with the arms passing through the postures qs during it. Where the chassis is
         when the arms pass each posture is what flow.py drives: smoothstep of the share of the joint path done.
         Every piece is checked as a chassis leg with moving arms (every combination of chassis and arm progress
-        inside the piece). False: nothing added."""
+        inside the piece), and must leave the runner room (fits). tg: the targets of the last posture.
+        False: nothing added."""
         a = self.wps[-1]
         prev, moving = a["joints"], ik.BODY + ik.ARM_L + ik.ARM_R + ik.HEAD
         pts = [prev] + [{n: q[n] for n in moving} for q in qs]
@@ -472,15 +495,69 @@ class Planner:
             if not pc["ok"] or not self.posture(q_end, None, ctx, name)[1]:
                 print(f"      {name} with {arms_name} in {len(qs)} pieces rejected at piece {k + 1} ({pc.get('failed')})", flush=True)
                 return False
-            cells.append((q_from, q_end, pc))
+            cells.append((q_from, q_end, pc, self.move_ctx(w_from, probe)))
             q_from, w_from = q_end, probe
-        for k, (q0, q1, pc) in enumerate(cells):
+        if not all(self.fits(q0, q1, mc, f"{name} with {arms_name}, piece {k + 1} of {len(cells)}")
+                   for k, (q0, q1, _pc, mc) in enumerate(cells)):
+            return False
+        for k, (q0, q1, pc, _mc) in enumerate(cells):
             last = k == len(cells) - 1
-            self.add(name if last else f"{name}~{k + 1}", f"{note} [{arms_name} during the leg]", "drive", q1, ctx, None, loaded,
+            self.add(name if last else f"{name}~{k + 1}", f"{note} [{arms_name} during the leg]", "drive", q1, ctx,
+                     tg if last else None, loaded,
                      dict(combo_group=name, chassis_leg=name, leg_check=pc, relative_move=relative_move(q0, q1),
                           arms_during_drive=arms_name))
         print(f"      {name} with {arms_name} in {len(qs)} pieces ok", flush=True)
         return True
+
+    def over_wall(self, name: str, note: str, pose_q: dict, ctx: Ctx, arms: dict, arms_name: str, loaded: bool = False,
+                  tg: dict | None = None, to_bin: bool = False) -> bool:
+        """--flow: ONE chassis leg to the bin (to_bin) or away from it on which the scoops are as high as they are
+        over the bin for as long as they are near its wall: the arms pass one posture more on the way to the joint
+        posture `arms`, and the raise (to the bin) or the lowering (away from it) is done between that posture and
+        the end of the leg that is away from the bin. The straight joint line would do the two together and bring
+        the scoops down between the walls of the cutout (or leave them there on the way in) with the chassis not
+        yet where it stops.
+
+        The posture is a point of the straight joint line, a share of VIA_SHARES from its end at the bin, raised
+        by the solver from that very point until the scoops are as high as at that end (lip ahead and pitch as
+        on the line, lips as far apart as at the ends). Tried shortest joint path first and, of equal paths, the
+        one nearest the far end first; the first that passes flow_leg is taken. False: nothing added."""
+        a = self.wps[-1]
+        prev, rig, moving = a["joints"], self.rig, ik.BODY + ik.ARM_L + ik.ARM_R + ik.HEAD
+        base = {n: prev[n] for n in ik.BASE}
+        ends = {**prev, **arms}, prev                        # the arms' postures at the bin and away from it
+        if not to_bin:
+            ends = ends[::-1]
+        tools = rig.tool["r"] + rig.tool["l"]
+
+        def low(q: dict) -> float:
+            rig.set({**q, **base})
+            return rig.low_point(tools)
+
+        rel = [self.rel_lips({**q, **base}) for q in ends]
+        yaw = base["base_yaw"]
+        fwd, across = np.array([np.cos(yaw), np.sin(yaw), 0.0]), np.array([-np.sin(yaw), np.cos(yaw), 0.0])
+        origin = np.array([base["base_x"], base["base_y"], 0.0])
+        tries = []
+        for share in VIA_SHARES:
+            seed = {**prev, **{n: ends[0][n] + share * (ends[1][n] - ends[0][n]) for n in moving}}
+            on_line, up = self.rel_lips(seed), low(ends[0]) - low(seed)
+            tgs = {}
+            for s in "rl":
+                (ahead, _left, z), pitch = on_line[s]
+                left = rel[0][s][0][1] + share * (rel[1][s][0][1] - rel[0][s][0][1])
+                tgs[s] = ArmTarget(tuple(origin + ahead * fwd + left * across + [0, 0, z + up]), pitch)
+            via = rig.solve_arms(base, tgs, seed, replace(ctx, band=None), mg=CHAIN_MARGIN)
+            via = {n: via[n] for n in moving}
+            pts = [prev, via, arms]
+            tries.append((round(sum(max(abs(y[n] - x[n]) for n in moving) for x, y in zip(pts[:-1], pts[1:])), 2),
+                          -share, via))
+        for length, far, via in sorted(tries, key=lambda v: v[:2]):
+            print(f"      {name} over the wall: one posture more, {-far:g} of the joint line from its end at the bin "
+                  f"(joint path {length:g} rad)", flush=True)
+            if self.flow_leg(name, note, pose_q, ctx, [via, arms], arms_name, loaded, tg):
+                return True
+        return False
 
     def across(self, first: tuple, second: tuple, ctx: Ctx, arms: dict, arms_name: str, loaded: bool = False) -> bool:
         """--flow: two chassis legs in a row, (name, note, pose) each, with the arms going straight to the joint
@@ -532,13 +609,13 @@ class Planner:
         if arms is not None:
             q_end = {**prev, **arms, **end_base}
             pc = self.leg(prev, q_end, "combo", mc, name)
-            if pc["ok"]:
+            if pc["ok"] and self.fits(prev, q_end, mc, f"combo {name}"):
                 self.add(name, f"{note} [{arms_name} during the leg]", "drive", q_end, ctx, arms_tg, loaded,
                          dict(combo_group=name, leg_check=pc, relative_move=relative_move(prev, q_end),
                               arms_during_drive=arms_name))
                 print(f"      combo ok: env {pc['min_env_clearance_m']:.3f} {pc['closest']}", flush=True)
                 return
-            print(f"      combo {name} rejected ({pc.get('failed')}); arms and chassis one after the other", flush=True)
+            print(f"      combo {name} rejected ({pc.get('failed', 'no room for a steady error')}); arms and chassis one after the other", flush=True)
             q_first = {**prev, **arms}                      # arms first at the present chassis pose ...
             first_ok = (self.leg(prev, q_first, "arm", mc, name)["ok"]
                         and self.leg(q_first, {**q_first, **end_base}, "drive", mc, name)["ok"])
@@ -867,9 +944,13 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     far = {**station, "base_x": station["base_x"] - FAR_BACKOFF}
     to_above = list(reversed(P.to_carry(above["q"], station, free)))        # carry -> ... -> last point before ABOVE
     here = P.q()
-    if P.leg(here, {**here, **arms_of(above["q"]), **station}, "combo", free, "DRIVE_TO_BIN")["ok"]:
+    if (P.leg(here, {**here, **arms_of(above["q"]), **station}, "combo", free, "DRIVE_TO_BIN")["ok"]
+            and P.fits(here, {**here, **arms_of(above["q"]), **station}, free, "combo DRIVE_TO_BIN")):
         P.drive("DRIVE_TO_BIN", "drive to the bin station, scoops moving above the bin", station, free,
                 arms_of(above["q"]), "ABOVE", above["targets"])
+    elif FLOW and P.over_wall("DRIVE_TO_BIN", "drive to the bin station, scoops raised before they reach its wall", station, free,
+                              arms_of(above["q"]), "ABOVE", tg=above["targets"], to_bin=True):
+        pass
     elif P.chain_ok({**here, **station}, to_above[1:] + [above["q"]], station, free, False) \
             and P.leg(here, {**here, **station}, "drive", free, "")["ok"]:
         P.drive("DRIVE_TO_BIN", "drive to the bin station", station)
@@ -907,6 +988,9 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     to_carry = P.to_carry(clear["q"], station, over)
     near_back = {**station, "base_x": station["base_x"] - BACKOFF}
     if (FAST or FLOW) and P.combo("BACK_OFF", "back away from the bin", near_back, over, carry_arms, "CARRY_LOADED", loaded=True):
+        back = near_back
+    elif FLOW and P.over_wall("BACK_OFF", "back away from the bin, scoops lowered once they are past its wall", near_back, over,
+                              carry_arms, "CARRY_LOADED", loaded=True):
         back = near_back
     elif (FAST or FLOW) and P.combo("BACK_OFF", "back away from the bin", far, over, carry_arms, "CARRY_LOADED", loaded=True):
         back = far
@@ -1183,6 +1267,14 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
                   pose_error=sg["sync"]["pose_error"]) for sg in segments if sync_margin.too_tight(sg["sync"])]
     for t in tight:
         print(f"  TIGHT {t['move']}: {t['blocked'] or t['allows_rad']} ({t['limited_by']}), pose error {t['pose_error']}", flush=True)
+    if FLOW:
+        # the flowing cycle is for a runner that follows it within these bounds and aborts at ABORT_SHARE of one:
+        # a move that a healthy robot's steady error takes past that cannot be driven at all
+        for t in tight:
+            if t["blocked"] or max(t["steady_error_share"].values()) > sync_margin.ABORT_SHARE:
+                all_ok = False
+                print(f"  FAIL {t['move']}: a steady error uses {t['blocked'] or t['steady_error_share']} of the in-step bound "
+                      f"(at most {sync_margin.ABORT_SHARE:g})", flush=True)
     off_branch = [w["name"] for w in wps if not ik.on_robot_branch(w["joints"])]
     if off_branch:
         all_ok = False
@@ -1553,11 +1645,8 @@ def _flow(P: Planner, wps: list[dict], segments: list[dict]) -> tuple[dict, bool
     t = np.arange(0.0, F.duration + 0.002, 0.002)
     s = F.s_at(t)
     Q = F.at_s(s)[0]
-    r = flow.rates(t, Q)
-    body = np.array([j in ik.BODY for j in joints])
-    peaks = dict(joint_v=float(r["joint_v"][:, ~body].max()), body_v=float(r["joint_v"][:, body].max()), joint_a=float(r["joint_a"].max()),
-                 lin_v=float(r["lin_v"].max()), lin_a=float(r["lin_a"].max()), yaw_v=float(r["yaw_v"].max()), yaw_a=float(r["yaw_a"].max()))
-    over = {k: round(v, 4) for k, v in peaks.items() if v > L[k] * 1.002 + 1e-6}
+    peaks = flow.peaks(F)
+    over = flow.above(peaks, L)
     if over:
         ok = False
         print(f"  FAIL the flowing motion is above its limits: {over} (limits {L})", flush=True)
