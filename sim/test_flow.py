@@ -216,3 +216,89 @@ def test_replay_refuses_a_plan_whose_stored_speeds_pass_the_limits_it_names(corn
     loud["timing"]["flow"]["limits"].update(joint_v=0.75, body_v=0.75, joint_a=6.75)
     with pytest.raises(SystemExit, match="limits above this replay's"):      # and limits that say so are refused as before
         replay.flow_of(loud)
+
+
+def test_a_rest_at_a_leg_end_brings_arms_and_chassis_to_rest_there_and_nowhere_else():
+    # the arms move all the way; the chassis translates between waypoints 1 and 2
+    W = _w({}, {J0: 0.3}, {J0: 0.6, 0: 0.8}, {J0: 0.6, J0 + 1: 0.3})
+    legs = [(1, 2, "DRIVE")]
+    through = _timed(W, [0.0, 0.1, 0.1, 0.0], legs=legs)
+    rest = _timed(W, [0.0, 0.1, 0.0, 0.0], legs=legs, stops={2: 0.0})     # no rounded corner through the rest
+    assert [(r["i0"], r["i1"], r["hold"]) for r in rest.runs] == [(0, 2, 0.0), (2, 3, 0.0)]
+    assert rest.duration > through.duration
+    t = np.arange(0.0, rest.duration + 0.002, 0.002)
+    q = rest.at(t)
+    r = flow.rates(t, q)
+    i = int(np.argmin(np.abs(t - rest.t_at(rest.S[2]))))
+    assert r["joint_v"][i].max() < 0.01 and r["lin_v"][i] < 0.01          # at rest at the leg end,
+    assert np.allclose(q[i], W[2], atol=1e-4)                             # on the waypoint itself,
+    j = int(np.argmin(np.abs(t - rest.t_at(rest.S[1]))))
+    assert r["joint_v"][j].max() > 0.02                                   # and under way at the waypoint before
+    assert r["joint_a"].max() <= 3.0 * 1.002 and r["lin_a"].max() <= 0.5 * 1.002
+    assert flow.halts(t, q) == []                                         # a rest of 0 s is not a halt the eye sees
+    with pytest.raises(ValueError, match="without a stop"):               # the corner taken out, the stop not named
+        _timed(W, [0.0, 0.1, 0.0, 0.0], legs=legs)
+
+
+def test_a_motion_that_is_not_numbers_is_refused(corner):
+    W, blend = corner.W, corner.blend
+    bad = W.copy()
+    bad[1, J0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        flow.Flow(bad, blend, [])
+    with pytest.raises(ValueError, match="one blend per waypoint"):
+        flow.Flow(W, [0.0, np.nan, 0.0], [])
+    with pytest.raises(ValueError, match="grid step"):
+        flow.Flow(W, blend, [], ds=0.0)
+    run = dict(corner.written()["runs"][0])
+    run["from"] = run["frm"]
+    for change, match in ((dict(hold_s=-0.5), "rest after the run"), (dict(hold_s=float("nan")), "rest after the run"),
+                          (dict(sdot=run["sdot"][:-1]), "grid"), (dict(to=7), "not on this path"),
+                          (dict(sdot=[v if k != 4 else float("nan") for k, v in enumerate(run["sdot"])]), "not a finite number")):
+        with pytest.raises(ValueError, match=match):
+            flow.Flow(W, blend, [], [dict(run, **change)])
+
+
+def test_replay_refuses_a_broken_flowing_plan_with_a_message(corner):
+    """Every one of these was an uncaught error, or was replayed, before."""
+    replay = pytest.importorskip("replay")
+
+    def changed(change) -> dict:
+        doc = _doc(corner)
+        change(doc["timing"]["flow"])
+        return doc
+
+    run = lambda fl: fl["runs"][0]                                        # noqa: E731
+    cases = [
+        (lambda fl: run(fl).update(hold_s=flow.MAX_REST + 0.5), "a rest is 0 to 10 s"),
+        (lambda fl: run(fl).update(hold_s=-0.1), "a rest is 0 to 10 s"),
+        (lambda fl: run(fl).update(hold_s=float("nan")), "a rest is 0 to 10 s"),
+        (lambda fl: run(fl).update(hold_s="1"), "a rest is 0 to 10 s"),
+        (lambda fl: fl.pop("limits"), "does not state its limits"),
+        (lambda fl: fl["limits"].pop("yaw_a"), "does not state its limits"),
+        (lambda fl: fl["limits"].update(joint_a=float("nan")), "does not state its limits"),
+        (lambda fl: fl["limits"].update(lin_v=0.0), "does not state its limits"),
+        (lambda fl: run(fl)["sdot"].__setitem__(5, float("nan")), "cannot be rebuilt: a speed .* not a finite number"),
+        (lambda fl: run(fl)["sdot"].pop(5), "cannot be rebuilt: the speeds .* not on this path's grid"),
+        (lambda fl: fl.update(ds=0.004), "cannot be rebuilt: the speeds .* not on this path's grid"),
+        (lambda fl: fl.update(ds=float("nan")), "cannot be rebuilt: the grid step"),
+        (lambda fl: fl["blend"].__setitem__(1, float("nan")), "cannot be rebuilt: one blend per waypoint"),
+        (lambda fl: run(fl).pop("sdot"), "cannot be rebuilt: 'sdot' is missing"),
+        (lambda fl: fl.pop("blend"), "cannot be rebuilt: 'blend' is missing"),
+        (lambda fl: fl.update(runs=[]), "has no runs"),
+        (lambda fl: fl.pop("runs"), "has no runs"),
+    ]
+    for change, match in cases:
+        with pytest.raises(SystemExit, match=match):
+            replay.flow_of(changed(change))
+    short = _doc(_timed(corner.W, [0.0, 0.0, 0.0], stops={1: 0.0}))       # two runs; the second one lost
+    short["timing"]["flow"]["runs"].pop()
+    with pytest.raises(SystemExit, match="not at the plan's last waypoint"):
+        replay.flow_of(short)
+    lost = _doc(corner)
+    lost["waypoints"][1]["joints"]["base_x"] = float("nan")
+    with pytest.raises(SystemExit, match="cannot be rebuilt: .*finite"):
+        replay.flow_of(lost)
+    rests = _doc(corner)
+    rests["timing"]["flow"]["runs"][0]["hold_s"] = flow.MAX_REST          # the longest rest is still a plan
+    assert replay.flow_of(rests).duration == pytest.approx(corner.duration + flow.MAX_REST, abs=1e-4)

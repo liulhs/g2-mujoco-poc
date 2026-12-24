@@ -33,6 +33,7 @@ DS = 0.002                 # grid of the time law, in s
 CORNER = 0.4               # a blend is at most this share of the shorter move at its waypoint
 SAFETY = 0.97              # the time law is made for this share of every acceleration limit (the grid is finite)
 SPEED_SAFETY = 0.999       # and for this share of every speed limit (the plan file rounds the speeds)
+MAX_REST = 10.0            # s, the longest rest at a stop a plan may ask for (plan_scoop.py --pour-hold; the runner refuses more)
 HALT_SHARE, HALT_S = 0.05, 0.1     # a halt: everything slower than this share of its peak for longer than this
 
 
@@ -47,6 +48,10 @@ class Flow:
         runs: dict(first waypoint, last waypoint, sdot on the run's grid, hold_s after it)."""
         self.W = np.asarray(W, float)
         self.ds = float(ds)
+        if self.W.ndim != 2 or len(self.W) < 2 or self.W.shape[1] != len(DOFS) or not np.all(np.isfinite(self.W)):
+            raise ValueError(f"the waypoints are not two or more postures of {len(DOFS)} finite numbers each")
+        if not (np.isfinite(self.ds) and self.ds > 0):
+            raise ValueError("the grid step of the time law is not a length above 0")
         self.names = list(names) if names is not None else [str(i) for i in range(len(self.W))]
         n = len(self.W) - 1
         d = np.diff(self.W[:, NB:], axis=0)
@@ -60,7 +65,8 @@ class Flow:
         self.S = np.concatenate([[0.0], np.cumsum(self.len)])
         self.v = np.where(self.arm_moves[:, None], d / self.len[:, None], 0.0)       # d arm / d s of each move
         self.blend = np.asarray(blend, float).copy()
-        if len(self.blend) != n + 1 or self.blend[0] != 0 or self.blend[-1] != 0 or np.any(self.blend < 0):
+        if (self.blend.ndim != 1 or len(self.blend) != n + 1 or not np.all(np.isfinite(self.blend)) or self.blend[0] != 0
+                or self.blend[-1] != 0 or np.any(self.blend < 0)):
             raise ValueError("one blend per waypoint, none at the ends, none negative")
         if np.any(self.blend[:-1] + self.blend[1:] > self.len + 1e-12):
             raise ValueError("the blends of two neighbouring waypoints overlap")
@@ -151,15 +157,22 @@ class Flow:
     def _add_run(self, r: dict) -> None:
         sdot = np.asarray(r["sdot"], float)
         i0, i1 = int(r["from"]), int(r["to"])
+        if not 0 <= i0 < i1 < len(self.W):
+            raise ValueError(f"a run from waypoint {i0} to waypoint {i1} is not on this path")
         sg = self.grid(i0, i1)
-        if len(sdot) != len(sg):
-            raise ValueError("the speeds of a run are not on this path's grid")
+        if sdot.ndim != 1 or len(sdot) != len(sg):
+            raise ValueError(f"the speeds of the run from {self.names[i0]} to {self.names[i1]} are not on this path's grid "
+                             f"({sdot.size} speeds for {len(sg)} grid points)")
+        if not np.all(np.isfinite(sdot)):
+            raise ValueError(f"a speed of the run from {self.names[i0]} to {self.names[i1]} is not a finite number")
         if sdot[0] != 0 or sdot[-1] != 0 or np.any(sdot[1:-1] <= 0):
             raise ValueError("a run is at rest at its two ends and nowhere between")
         if self.runs and self.runs[-1]["i1"] != i0 or not self.runs and i0 != 0:
             raise ValueError("the runs do not follow one another from the first waypoint")
         T = np.concatenate([[0.0], np.cumsum(2 * np.diff(sg) / (sdot[:-1] + sdot[1:]))])
         hold = float(r.get("hold_s", 0.0))
+        if not (np.isfinite(hold) and hold >= 0):
+            raise ValueError(f"the rest after the run to {self.names[i1]} is not a time of 0 s or more ({hold:g})")
         self.runs.append(dict(i0=i0, i1=i1, s0=sg[0], s1=sg[-1], sg=sg, sdot=sdot, T=T, t0=self.duration, hold=hold))
         self.duration += float(T[-1]) + hold
 
