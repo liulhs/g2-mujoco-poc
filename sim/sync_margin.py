@@ -61,6 +61,7 @@ MAX_ROWS = 12              # rows kept per move (others are merged into them, wh
 POSE_ERRORS = ((0.03, 2.0), (0.02, 1.0), (0.015, 1.0))    # m, deg: accepted chassis pose error, tried in this order
 STEADY_ALL, STEADY_ONE = 0.003, 0.005     # rad: a healthy robot may show this much steady error on every joint / on one
 STEADY_SHARE = 0.6         # of the bound: what that steady error may use (the runner aborts at 0.8)
+ABORT_SHARE = 0.8          # of the bound: where the runner aborts. A move whose steady error uses more cannot be driven
 NEAR = 0.020               # m: a pair the bound can bring this near its floor (first order) is tested for true
 PAD = 0.0005               # m over its floor that every tested true distance must keep
 CLOSE = 0.006              # m: a pair this near its floor at its worst deviation is also tested joint by joint
@@ -694,6 +695,32 @@ def describe() -> dict:
                      "(gdk/run_scoop_gdk.py).")
 
 
+_MEMO: dict = {}
+
+
+def bound_once(rig: Rig, qa: dict, qb: dict, ctx: Ctx, combo: bool, pose_error: tuple[float, float]) -> dict:
+    """bound(), computed once per rig, move, rules and pose error: the planner asks for the bound of a chassis leg
+    with moving arms before it takes the leg (steady_share), and plan_bounds asks again for the plan's moves.
+    Of the rules of a move a bound reads the digging exemption and the bail plane, nothing else."""
+    key = (id(rig), tuple(sorted(qa.items())), tuple(sorted(qb.items())), bool(ctx.dig), repr(ctx.plane), bool(combo), tuple(pose_error))
+    if key not in _MEMO:
+        _MEMO[key] = (rig, bound(rig, qa, qb, ctx, combo, pose_error))      # the rig is kept: its id stays its own
+    return _MEMO[key][1]
+
+
+def steady_share(rigs: list, qa: dict, qb: dict, ctx_for, combo: bool) -> float:
+    """What a healthy robot's steady error uses of the bound of ONE move (the larger of every joint at STEADY_ALL
+    and one joint at STEADY_ONE; inf when the move has no bound), at the accepted chassis pose error plan_bounds
+    ends with for this move on its own: the largest, and the next smaller one while the move is too_tight because
+    of the pose error. ctx_for(rig) gives the rules of the move in that workcell variant."""
+    entry = None
+    for pe in POSE_ERRORS:
+        entry = as_plan(merge([bound_once(r, qa, qb, ctx_for(r), combo, pe) for r in rigs]), pe)
+        if not (too_tight(entry) and entry["limited_by_the_pose_error"]):
+            break
+    return math.inf if entry.get("rows") is None else float(max(entry["steady_error_share"].values()))
+
+
 def too_tight(entry: dict) -> bool:
     """Whether a segment's sync entry leaves a healthy robot's steady error no room (or no bound at all)."""
     return entry.get("rows") is None or max(entry["steady_error_share"].values()) > STEADY_SHARE
@@ -718,7 +745,7 @@ def plan_bounds(rigs: list, moves: list[tuple], log=print) -> tuple[list[dict], 
             if done.get(i) == lv:
                 continue
             pe = POSE_ERRORS[lv]
-            b = merge([bound(r, qa, qb, ctx_for(r), combo, pe) for r in rigs])
+            b = merge([bound_once(r, qa, qb, ctx_for(r), combo, pe) for r in rigs])
             extra = dict(stop_pose_error=dict(zip(("m", "deg"), POSE_ERRORS[level[key(qb)]])))
             if b["rows"] is not None and extras:
                 extra["at_bound"] = at_bound(rigs[0], qa, qb, np.ceil(b["rows"] * 1e3) / 1e3)

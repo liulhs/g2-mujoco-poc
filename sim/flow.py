@@ -351,6 +351,26 @@ def rates(t: np.ndarray, q: np.ndarray) -> dict:
                 lin_a=np.hypot(acc[:, 0], acc[:, 1]), yaw_v=np.abs(v[:, 2]), yaw_a=np.abs(acc[:, 2]))
 
 
+PEAK_STEP = 0.002          # s between the samples the peaks of a motion are taken from
+OVER = 1.002               # a peak counts as above its limit from this share of it on (the samples are finite differences)
+
+
+def peaks(F: Flow) -> dict:
+    """The highest speeds and accelerations of the timed motion F, from its postures every PEAK_STEP seconds: of the
+    arm and head joints (joint_v), of the body joints (body_v), of any joint (joint_a), and of the chassis along
+    its way and about its axis. The keys are those of a plan's timing.flow.limits."""
+    t = np.arange(0.0, F.duration + PEAK_STEP, PEAK_STEP)
+    r = rates(t, F.at_s(F.s_at(t))[0])
+    body = np.array([j in ik.BODY for j in DOFS[NB:]])
+    return dict(joint_v=float(r["joint_v"][:, ~body].max()), body_v=float(r["joint_v"][:, body].max()), joint_a=float(r["joint_a"].max()),
+                lin_v=float(r["lin_v"].max()), lin_a=float(r["lin_a"].max()), yaw_v=float(r["yaw_v"].max()), yaw_a=float(r["yaw_a"].max()))
+
+
+def above(reached: dict, limits: dict) -> dict:
+    """The peaks that are above their limits (by more than the samples can be off): name -> peak."""
+    return {k: round(v, 4) for k, v in reached.items() if v > limits[k] * OVER + 1e-6}
+
+
 def halts(t: np.ndarray, q: np.ndarray, share: float = HALT_SHARE, longer_than: float = HALT_S) -> list[dict]:
     """The moments at which the eye sees a halt: every joint slower than `share` of the fastest joint speed of the
     motion, the chassis slower than that share of its own peak along its way and about its axis, for longer than
