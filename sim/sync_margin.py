@@ -21,7 +21,10 @@ lever it has on any part it carries (cap_row).
 
 The rows are first order. bound() therefore measures the TRUE distances with the joints on the bound in the
 worst directions (and the chassis at the pose error that made the row) and tightens the rows of the move until
-no true distance is under its floor; the least one is reported with the move.
+no true distance is under its floor; the least one is reported with the move. The worst directions come from
+the gradients on the line, and 50 mrad off it the gradients have turned: so the deviations that came nearest a
+floor are walked on, each time to the corner of the bound that the gradient AT the deviated posture points to
+(_walk), until no corner is nearer.
 
 The bail plane (when the move has one) and a raised bin bottom are rows too, with gradients by finite
 difference, chassis on its mark. Not covered: the product rules (camera and arm links above the product: no
@@ -58,6 +61,9 @@ PAD = 0.0005               # m over its floor that every tested true distance mu
 CLOSE = 0.006              # m: a pair this near its floor at its worst deviation is also tested joint by joint
 RANDOM = 6                 # postures with random deviations per test round of a move
 ROUNDS = 40                # test rounds of a move at most
+DESCENTS = 4               # deviations of a test round (those nearest a floor, one per pair) walked on to a corner
+DESCENT_STEPS = 8          # corners per walk at most
+MOVED = 1e-3               # m per rad: a pair no joint moves more than this is not walked toward
 
 
 def _dofs(rig: Rig) -> np.ndarray:
@@ -282,9 +288,26 @@ def _floors(rig: Rig, ctx: Ctx, off) -> dict:
     return out
 
 
-def _put(rig: Rig, q: dict, off, e) -> None:
+def _at(q: dict, off, e) -> dict:
+    """The posture q with the chassis `off` its mark and the joints e off the line."""
     base = shifted(q, off) if off is not None else q
-    rig.set({**base, **{n: base[n] + float(e[k]) for k, n in enumerate(JOINTS)}})
+    return {**base, **{n: base[n] + float(e[k]) for k, n in enumerate(JOINTS)}}
+
+
+def _put(rig: Rig, q: dict, off, e) -> None:
+    rig.set(_at(q, off, e))
+
+
+def _pairs_at(rig: Rig, q: dict, ctx: Ctx, off) -> list[tuple]:
+    """(distance, floor, gradient by JOINTS, what) of every near pair and scalar rule in posture q, each against
+    the floor _floors gives its group; off: the chassis offset q was made with."""
+    rig.set(q)
+    out = []
+    for group in ("env", "self", "hand"):
+        fl = FLOOR_POSE if (off is not None and group == "env") else None
+        out += [(d, KEEP * req if fl is None else fl, g, what) for d, req, g, what in sensitivities(rig, ctx, (group,))]
+    out += [(d, KEEP * req, g, what) for d, req, g, what in _scalar_sensitivities(rig, q, ctx)]
+    return out
 
 
 def _between(qs: list, i: int, t: float) -> dict:
@@ -301,6 +324,50 @@ def _samples(rows: np.ndarray, rng) -> list[np.ndarray]:
     return [t / measure(rows, t) for t in T]
 
 
+def _walk(pairs, qs: list, qi: int, t: float, off, e: np.ndarray, rows: np.ndarray):
+    """From the deviation e at the posture _between(qs, qi, t), to the corner of the bound where a pair is nearest
+    its floor. Each step takes the pair nearest its floor at the DEVIATED posture (of those a joint moves), its
+    gradient there, and the deviation inside the rows that takes the most from it by that gradient (a corner of
+    the bound; also the point half way to it, on the bound), at this posture and half a step along the move
+    either way; it goes on from the nearest of them and ends when none is nearer. pairs(qi, t, off, e) gives
+    (distance, floor, gradient, what) of every near pair.
+
+    None, or the first true distance found under its floor (by PAD): ((distance, floor, what), qi, t, e)."""
+    def nearest(found):
+        live = [v for v in found if not np.all(np.isfinite(v[2])) or np.max(np.abs(v[2])) > MOVED]
+        return min(live, key=lambda v: v[0] - v[1], default=None)
+
+    def under(v):
+        return v is not None and v[0] < v[1] + PAD
+
+    now = nearest(pairs(qi, t, off, e))
+    for _ in range(DESCENT_STEPS):
+        if now is None:
+            return None
+        if under(now):
+            return (now[0], now[1], now[3]), qi, t, e
+        u, _use = _corner(np.abs(now[2]), rows)
+        if u is None:
+            return None
+        corner = -np.sign(now[2]) * u
+        half = 0.5 * (e + corner)
+        place = qi + t
+        along = [place] + [p for p in (place - 0.5, place + 0.5) if 0.0 <= p <= len(qs) - 1]
+        best = None
+        for cand in (corner, half / max(measure(rows, half), 1e-12)):
+            if np.allclose(cand, e, atol=1e-7):
+                continue
+            for p in along:
+                qj = min(int(p), len(qs) - 1)
+                got = nearest(pairs(qj, p - qj, off, cand))
+                if got is not None and (best is None or got[0] - got[1] < best[0][0] - best[0][1]):
+                    best = (got, qj, p - qj, cand)
+        if best is None or best[0][0] - best[0][1] >= now[0] - now[1] - 1e-6:
+            return None
+        now, qi, t, e = best
+    return ((now[0], now[1], now[3]), qi, t, e) if under(now) else None
+
+
 def bound(rig: Rig, qa: dict, qb: dict, ctx: Ctx, combo: bool = False, pose_error: tuple[float, float] = POSE_ERRORS[0]) -> dict:
     """The rows of the move qa -> qb for an accepted chassis pose error (m, deg), tightened until the TRUE
     distances with the joints on the bound keep their floors.
@@ -310,7 +377,9 @@ def bound(rig: Rig, qa: dict, qb: dict, ctx: Ctx, combo: bool = False, pose_erro
     takes the most from it (_corner), also half a step along the move. A true distance under its floor makes that
     pair's row heavier and the test starts again. Then random deviations on the bound (all joints, a random
     split, two joints) at postures between the sampled ones and chassis offsets between the corners; a miss
-    there makes every row heavier.
+    there makes every row heavier. Last, the DESCENTS deviations of the round that came nearest a floor (one per
+    pair) are walked on to the corners of the bound (_walk); a true distance under its floor there is cut off
+    like the first kind, and the test starts again.
 
     Keys: rows (array, or None when blocked), blocked (a pair under its floor already on the line), least (the
     least true distance found on the bound: distance, floor, pair, chassis), limited_by, tightened (the largest
@@ -326,8 +395,11 @@ def bound(rig: Rig, qa: dict, qb: dict, ctx: Ctx, combo: bool = False, pose_erro
     rng = np.random.default_rng(len(W) + 7919 * len(qs))
     yaw = math.radians(pose_error[1])
     tests, least, start, more = 0, None, {}, []      # more: rows added to cut a deviation another row let through
+    seen: dict = {}                                  # (pair, chassis off or on its mark) -> its nearest deviation of the round
 
-    def note(q, off, e):
+    def note(q, off, e, at=None):
+        """The true distances at posture q with deviation e; at = (posture index, share of the step to the next
+        one) when q is _between them: the deviation is then kept as a start for _walk."""
         nonlocal tests, least
         tests += 1
         _put(rig, q, off, e)
@@ -335,11 +407,37 @@ def bound(rig: Rig, qa: dict, qb: dict, ctx: Ctx, combo: bool = False, pose_erro
         for dist, fl, pair in got.values():
             if least is None or dist - fl < least[0] - least[1]:
                 least = (dist, fl, pair, _where(off))
+            key = (pair, off is None)
+            if at is not None and pair and (key not in seen or dist - fl < seen[key][0]):
+                seen[key] = (dist - fl, at[0], at[1], off, e)
         return got
+
+    def pairs(qi, t, off, e):
+        nonlocal tests, least
+        tests += 1
+        found = _pairs_at(rig, _at(_between(qs, qi, t), off, e), ctx, off)
+        for dist, fl, _g, what in found:
+            if least is None or dist - fl < least[0] - least[1]:
+                least = (dist, fl, what, _where(off))
+        return found
+
+    def cut_off(i, e, rows, worst) -> None:
+        """Make the bound exclude the deviation e, which must shrink to `worst` of itself: by the row of pair i
+        (None: the pair has no row), or by the row that holds e now, whichever costs a healthy robot less."""
+        cut = 1.03 / max(worst, 0.5)
+        held = rows[int(np.argmax(rows @ np.abs(e)))] * cut
+        if i is not None:
+            use = float((W[i] * f[i]) @ np.abs(e))
+            grow = min(cut / max(use, 0.05), 4.0)
+            if use > 0.95 or _score((W[i] * f[i] * grow)[None])[0] <= _score(held[None])[0]:
+                f[i] *= grow
+                return
+        more.append(held)
 
     for _ in range(ROUNDS):
         rows = _condense(np.vstack([W * f[:, None], *[m[None] for m in more]]), cap) if len(W) else cap[None, :]
         least, missed = None, 0
+        seen.clear()
         # every pair and chassis offset that can come within NEAR of its floor: its two nearest postures
         pick: dict = {}
         if len(W):
@@ -364,8 +462,8 @@ def bound(rig: Rig, qa: dict, qb: dict, ctx: Ctx, combo: bool = False, pose_erro
                 while trials:
                     e = trials.pop(0)
                     worst = 1.0
-                    for q in (qs[qi], _between(qs, qi, 0.5)):
-                        for grp, (dist, fl, _pair) in note(q, off, e).items():
+                    for t_ in (0.0, 0.5):
+                        for grp, (dist, fl, _pair) in note(_between(qs, qi, t_), off, e, (qi, t_)).items():
                             spare = min(spare, dist - fl)
                             if dist < fl + PAD:
                                 d0 = max(start[key][grp][0], fl + PAD + 1e-4)
@@ -404,14 +502,31 @@ def bound(rig: Rig, qa: dict, qb: dict, ctx: Ctx, combo: bool = False, pose_erro
             continue
         # what no pair chose: random deviations, postures between the sampled ones, chassis between the corners
         for _n in range(RANDOM):
-            q = _between(qs, int(rng.integers(len(qs))), float(rng.random()))
+            qi, t_ = int(rng.integers(len(qs))), float(rng.random())
+            q = _between(qs, qi, t_)
             a = rng.random() * 2 * math.pi
             for off in (None, (pose_error[0] * math.cos(a), pose_error[0] * math.sin(a), float(rng.choice([-yaw, 0.0, yaw, rng.uniform(-yaw, yaw)])))):
                 for e in _samples(rows, rng):
-                    missed += any(dist < fl + PAD for dist, fl, _pair in note(q, off, e).values())
+                    missed += any(dist < fl + PAD for dist, fl, _pair in note(q, off, e, (qi, t_)).values())
+        if missed:
+            f *= 1.05
+            continue
+        # the deviations that came nearest a floor, walked on to the corners of the bound
+        for _spare, qi, t_, off, e in sorted(seen.values(), key=lambda v: v[0])[:DESCENTS]:
+            if not np.any(e):
+                continue
+            under = _walk(pairs, qs, qi, t_, off, e, rows)
+            if under is None:
+                continue
+            (dist, fl, what), qi, t_, e = under
+            d0 = max(next((d_ for d_, _fl, _g, w_ in pairs(qi, t_, off, np.zeros(len(JOINTS))) if w_ == what), CUTOFF),
+                     fl + PAD + 1e-4, dist + 1e-6)
+            own = [i for i, m in enumerate(meta) if m[2] == what and m[1] == off]
+            cut_off(max(own, key=lambda i: float((W[i] * f[i]) @ np.abs(e))) if own else None, e, rows,
+                    (d0 - fl - PAD) / (d0 - dist))
+            missed += 1
         if not missed:
             break
-        f *= 1.05
     else:
         return dict(rows=None, blocked="the true distances stay under their floors however small the bound",
                     least=None, limited_by="", tightened=round(float(f.max()), 3) if len(f) else None, by_pose=True, tests=tests)

@@ -39,6 +39,7 @@ import csv
 import json
 import os
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -676,8 +677,10 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         return 1
     chain = ss.prune(rig, res.waypoints, active)
     # pruning joins short moves into longer ones; when one of those fails the planner's own move check (it samples
-    # the two arrival profiles more finely than the skill), the chain is taken as the skill made it
-    if not all(P.leg(a["q"], b["q"], "arm", replace(b["ctx"], band=None), "")["ok"] for a, b in zip(chain[:-1], chain[1:])):
+    # the two arrival profiles more finely than the skill), the chain is taken as the skill made it and pruned
+    # again below, piece by piece and by that check (_prune_dig)
+    by_piece = not all(P.leg(a["q"], b["q"], "arm", replace(b["ctx"], band=None), "")["ok"] for a, b in zip(chain[:-1], chain[1:]))
+    if by_piece:
         chain = list(res.waypoints)
     station = res.station
     print(f"dig ok: {len(res.waypoints)} waypoints, {len(chain)} after pruning; chassis {pose_in(station)}; {res.summary}", flush=True)
@@ -734,12 +737,14 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         mid = {n: 0.5 * (qa[n] + qb[n]) for n in qb}
         return halves(qa, mid, ctx, depth - 1) + [mid] + halves(mid, qb, ctx, depth - 1)
 
+    dig_from = len(P.wps) - 1                         # the waypoint with the scoops above the bin
     for w in chain[1:]:
         stage = w["name"].split("~")[0]
         free_pitch = stage in ("PUSH", "TURN", "LIFT", "TURN_UP")
         for k, mid in enumerate(halves(P.q(), w["q"], w["ctx"], 2)):
             P.add(f"{w['name']}~h{k + 1}", f"on the way to {stage}", "arm", mid, w["ctx"], None, w["loaded"], pitch_free=free_pitch)
         P.add(w["name"], notes.get(stage, ""), "arm", w["q"], w["ctx"], w["targets"], w["loaded"], pitch_free=free_pitch)
+    dig_pruned = _prune_dig(P, dig_from) if by_piece else None
 
     # 4. scoops back to the carry posture, back off, turn, slide to the hopper's front
     over = replace(clear["ctx"], dig=False)          # above the rim again: the digging exemption has ended
@@ -990,7 +995,10 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         ctx_for = lambda r, mc=mc: replace(mc, plane=r.bail_plane() if mc.plane is not None else None)   # noqa: E731
         moves.append((a["joints"], b["joints"], ctx_for, b["kind"], b["kind"] == "drive" and bool(b.get("combo_group")),
                       bool(a["loaded"] or b["loaded"] or a["dig"] or b["dig"])))
+    t_bounds = time.time()
     entries, stops = sync_margin.plan_bounds([r for r in (rig, other) if r is not None], moves)
+    print(f"      in-step bounds of {len(moves)} moves: {time.time() - t_bounds:.0f} s, "
+          f"{sum(e.get('true_distance_tests', 0) for e in entries)} true distances measured", flush=True)
     for sg, entry in zip(segments, entries):
         sg["sync"] = entry
     tight = [dict(move=f"{sg['frm']} -> {sg['to']}", blocked=sg["sync"].get("blocked"), allows_rad=sg["sync"].get("allows_rad"),
@@ -1087,7 +1095,7 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         setup=dict(note="RESET to the first CARRY is a one-time setup leg; the cycle repeats from CARRY",
                    highest_scoop_point_m=round(setup_peak, 3), preferred_below_m=UNFOLD_MAX_Z),
         dig=dict(params=params.written(), floor_clearance_m=R.floor, standoff_m=res.summary["standoff"],
-                 summary=res.summary, tried=res.tried),
+                 summary=res.summary, tried=res.tried, **({"pruned_by_piece": dig_pruned} if dig_pruned else {})),
         dump=dict(destination=wc["dest_kind"], pour="together" if together else "one after the other",
                   opening_across_m=round(clear_x, 4), two_scoops_side_by_side_need_m=round(span, 4),
                   floor_pitch_deg={s: dump_w[s]["floor_pitch_deg"][s] for s in "rl"}, required_deg=DUMP_MIN_PITCH,
@@ -1123,9 +1131,33 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     return 0 if all_ok else 1
 
 
+def _prune_dig(P: Planner, first: int) -> dict:
+    """The dig chain as the skill made it (P.wps[first:], just added), pruned one piece at a time: an inner
+    waypoint (`STAGE~k`) goes only when the joined move passes the check every move of the plan gets in the end
+    (P.leg with the rules of that move: in step and with independent arrival, both workcell variants) and
+    keeps the bowls on the path of the pieces it replaces within ss.PATH_TOL, so what was found for the dig's
+    path (fill, spill) still holds. Named points (HOVER, PLUNGE, PUSH, ...) stay. Returns what the plan records."""
+    wps = P.wps[first:]
+    def joined_ok(i: int, k: int) -> bool:
+        return (all(w["_ctx"] == wps[k]["_ctx"] for w in wps[i + 1:k])          # one set of rules along the pieces
+                and P.leg(wps[i]["joints"], wps[k]["joints"], "arm", P.move_ctx(wps[i], wps[k]), "")["ok"])
+
+    kept, dev = ss.prune_pieces(P.rig, [w["joints"] for w in wps], [k == 0 or "~" not in w["name"] for k, w in enumerate(wps)],
+                                joined_ok)
+    P.wps[first:] = [wps[i] for i in kept]
+    out = dict(waypoints_before=len(wps), waypoints=len(kept), largest_lip_deviation_m=round(dev["lip_m"], 4),
+               largest_pitch_deviation_deg=round(dev["pitch_deg"], 2),
+               allowed=dict(lip_m=ss.PATH_TOL[0], pitch_deg=ss.PATH_TOL[1]))
+    print(f"      dig chain pruned piece by piece: {len(wps)} -> {len(kept)} waypoints "
+          f"({[w['name'] for w in P.wps[first:]]}); the bowls stay within {dev['lip_m'] * 1e3:.1f} mm and "
+          f"{dev['pitch_deg']:.2f} deg of the chain's path (allowed {ss.PATH_TOL[0] * 1e3:g} mm, {ss.PATH_TOL[1]:g} deg)", flush=True)
+    return out
+
+
 def _prune_named(P: Planner, prefixes: tuple[str, ...]) -> list[dict]:
     """Drop the inner waypoints of the planner's own chains (names `prefix~k`) that the direct move does not
-    need. The dig's waypoints are not touched: scoop_skill.prune() has done that, with the lip held to its line."""
+    need. The dig's waypoints are not touched: scoop_skill.prune() or _prune_dig() has done that, with the lip
+    held to its path."""
     wps = P.wps
     out, i = [], 0
     inner = lambda w: "~" in w["name"] and w["name"].split("~")[0] in prefixes and "via" not in w["name"]   # noqa: E731

@@ -842,7 +842,12 @@ class ScoopG2(rp.G2):
 
     def rest(self, step: Step) -> None:
         """The rest a plan asks for after an arm move (hold_s, the end of a tip): nothing is sent, the joints are
-        watched on the end posture for that long, against the bound of the move that brought them there."""
+        watched on the end posture for that long, against the bound of the move that brought them there.
+
+        No frozen-reading check here, on purpose: an arm at rest may report the very same values for the whole
+        rest (move_in_step drops its own check once the last waypoint is due, and the hold during a chassis leg
+        has none, for the same reason), so such a check would stop a healthy robot. Readings that froze are
+        caught by the next arm move, within FROZEN."""
         seg = step.seg
         t0 = time.time()
         while time.time() - t0 < seg.hold:

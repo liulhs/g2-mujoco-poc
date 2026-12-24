@@ -380,6 +380,101 @@ def test_a_straight_move_is_halved_only_where_it_fails(rig):
     assert P.halved(a, b, ss.Ctx(), 3) is None
 
 
+def _line(n: int, dz: float = 0.0, pitch: float = -40.0) -> np.ndarray:
+    """A bowl path as ss.bowl_poses gives it: both lips 0.1 m along x, dz above it, at one pitch."""
+    x = np.linspace(0.0, 0.1, n)
+    one = np.column_stack([x, np.zeros(n), np.full(n, dz), np.full(n, pitch)])
+    return np.hstack([one, one + [0.0, 0.34, 0.0, 0.0]])
+
+
+def test_path_deviation_counts_lip_and_pitch_and_both_ways():
+    old = _line(101)
+    same = ss.path_deviation(_line(57), old, (0.004, 0.8))                # the same line, sampled otherwise
+    assert same["within"] and same["lip_m"] < 0.001 and same["pitch_deg"] == 0.0
+    near = ss.path_deviation(_line(101, dz=0.003), old, (0.004, 0.8))
+    assert near["within"] and near["lip_m"] == pytest.approx(0.003, abs=1e-4)
+    assert not ss.path_deviation(_line(101, dz=0.006), old, (0.004, 0.8))["within"]
+    tipped = ss.path_deviation(_line(101, pitch=-41.0), old, (0.004, 0.8))
+    assert not tipped["within"] and tipped["pitch_deg"] == pytest.approx(1.0)
+    assert ss.path_deviation(_line(101, pitch=-41.0), old, (0.004, 1.5))["within"]
+    # the old path rises 10 mm in its middle and the new one cuts that short: every new pose is on the old path's
+    # ends or near them, but the old path's middle has no new pose near it
+    bump = _line(101)
+    bump[:, [2, 6]] += 0.010 * np.sin(np.linspace(0.0, np.pi, 101))[:, None]
+    cut = ss.path_deviation(_line(101), bump, (0.004, 0.8))
+    assert not cut["within"] and cut["lip_m"] == pytest.approx(0.010, abs=5e-4)
+    one = _line(101)                                                    # one scoop off is off
+    one[:, 6] += 0.006
+    assert not ss.path_deviation(one, old, (0.004, 0.8))["within"]
+
+
+@pytest.fixture(scope="module")
+def kinked(rig):
+    """Six postures away from the workcell: 0 to 3 on one straight joint line, a corner at 3, then 3 to 5 on
+    another. Joining across the corner takes the lips centimetres off the path."""
+    q0 = {**rig.head, "base_x": 60 * g2_model.IN, "base_y": 60 * g2_model.IN, "base_yaw": 0.0, **ss.seed_q("carry")}
+    j1, j4 = ik.ARM_R[0], ik.ARM_R[3]
+    qs = [{**q0, j1: q0[j1] + 0.03 * k} for k in range(4)]
+    return qs + [{**qs[3], j4: qs[3][j4] + 0.15 * k} for k in (1, 2)]
+
+
+def test_pieces_are_pruned_one_at_a_time(rig, kinked):
+    inner = [True, False, False, False, False, True]
+    asked = []
+
+    def ok_but(*refused):
+        def joined_ok(i, k):
+            asked.append((i, k))
+            return (i, k) not in refused
+        return joined_ok
+
+    kept, dev = ss.prune_pieces(rig, kinked, inner, ok_but())
+    assert kept == [0, 3, 5] and dev["lip_m"] < 0.001 and dev["pitch_deg"] < 0.05     # straight pieces join, the corner stays
+    assert (0, 5) not in asked and (0, 4) not in asked and (2, 4) not in asked          # off the path: the move check is not even asked
+    across = ss.path_deviation(ss.bowl_poses(rig, kinked[2], kinked[4]),
+                               np.vstack([ss.bowl_poses(rig, kinked[2], kinked[3]), ss.bowl_poses(rig, kinked[3], kinked[4])]))
+    assert not across["within"] and across["lip_m"] > ss.PATH_TOL[0]
+    # a joined move the planner's check refuses keeps its piece, and nothing else: the rest is pruned as before
+    kept, _ = ss.prune_pieces(rig, kinked, inner, ok_but((0, 3)))
+    assert kept == [0, 2, 3, 5]
+    kept, _ = ss.prune_pieces(rig, kinked, inner, ok_but((0, 3), (0, 2), (3, 5)))
+    assert kept == [0, 1, 3, 4, 5]
+    # a named point is never left out
+    kept, _ = ss.prune_pieces(rig, kinked, [True, True, False, False, False, True], ok_but())
+    assert kept == [0, 1, 3, 5]
+    # with a path tolerance of centimetres the corner may be cut, with none nothing that bends may go
+    assert ss.prune_pieces(rig, kinked, inner, ok_but(), tol=(0.5, 90.0))[0] == [0, 5]
+    assert ss.PATH_TOL[0] < 0.005 and ss.PATH_TOL[1] < 1.0                               # the dig's path: under 5 mm and 1 deg
+
+
+def test_the_planner_prunes_a_dig_chain_by_its_own_move_check(rig, kinked):
+    import plan_scoop as ps
+
+    P = ps.Planner(rig, None, ("r", "l"))
+    P.add("CARRY", "", "arm", kinked[0], ss.Ctx())                      # before the chain: not touched
+    names = ["ABOVE", "HOVER~1", "HOVER~2", "HOVER", "PUSH~1", "PUSH"]
+    for name, q in zip(names, kinked):
+        P.add(name, "", "arm", q, ss.Ctx(dig=True))
+    real, asked = P.leg, []
+
+    def leg(qa, qb, kind, ctx, stage):
+        asked.append((kind, ctx))
+        return real(qa, qb, kind, ctx, stage)
+
+    P.leg = leg
+    out = ps._prune_dig(P, 1)
+    assert [w["name"] for w in P.wps] == ["CARRY", "ABOVE", "HOVER", "PUSH"]
+    assert out["waypoints_before"] == 6 and out["waypoints"] == 3 and out["largest_lip_deviation_m"] <= ss.PATH_TOL[0]
+    assert out["allowed"] == dict(lip_m=ss.PATH_TOL[0], pitch_deg=ss.PATH_TOL[1])
+    assert asked and all(kind == "arm" and ctx.dig for kind, ctx in asked)      # the check of an arm move, with the dig's rules
+    # the same chain when the planner's check refuses every joined move: it stays as it is
+    P.wps = P.wps[:1]
+    for name, q in zip(names, kinked):
+        P.add(name, "", "arm", q, ss.Ctx(dig=True))
+    P.leg = lambda *a: dict(ok=False)
+    assert ps._prune_dig(P, 1)["waypoints"] == 6 and [w["name"] for w in P.wps[1:]] == names
+
+
 def test_same_posture_is_what_a_plan_file_can_tell_apart():
     import plan_scoop as ps
 

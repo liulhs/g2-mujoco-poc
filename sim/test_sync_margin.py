@@ -1,6 +1,7 @@
 """Tests of the in-step bound (sync_margin.py): its gradients against the collision model, and the true distances on the bound.
 
     G2_CAMERA=forearm .venv/bin/python -m pytest -q test_sync_margin.py
+    G2_CAMERA=flange .venv/bin/python -m pytest -q test_sync_margin.py      # also the case next to the head
 
 Like test_scoop_skill.py they need the scoop files of G2/cad (not in git), are skipped without them, and run on
 their own (the model module reads G2_TOOL when it is imported).
@@ -163,6 +164,109 @@ def test_true_distances_on_the_bound_at_the_hopper_with_the_jib() -> None:
         q = {k: DUMP_FROM[k] + t * (DUMP_TO[k] - DUMP_FROM[k]) for k in DUMP_FROM}
         spare, where = _true_least(rig, q, b["rows"], pe, seed=int(t * 100))
         assert spare >= 0.0, (t, spare, where)
+
+
+# Two neighbouring waypoints of the raise at the hopper's standoff in a revf2_a cycle plan with the camera mount on
+# the flange and the torso still in the pour (bin 30 in): the right wrist passes next to the robot's head.
+RAISE_FROM = {"base_x": 1.28, "base_y": 1.17, "base_yaw": 1.5708, "idx01_body_joint1": -0.10773, "idx02_body_joint2":
+    0.15391, "idx03_body_joint3": -0.06116, "idx04_body_joint4": 0.0, "idx05_body_joint5": 0.0, "idx21_arm_l_joint1":
+    -2.17297, "idx22_arm_l_joint2": -1.67013, "idx23_arm_l_joint3": 1.40834, "idx24_arm_l_joint4": -1.89025,
+    "idx25_arm_l_joint5": -1.73645, "idx26_arm_l_joint6": 0.12669, "idx27_arm_l_joint7": -0.36062,
+    "idx61_arm_r_joint1": 2.19655, "idx62_arm_r_joint2": -1.72892, "idx63_arm_r_joint3": -1.44312,
+    "idx64_arm_r_joint4": -1.86464, "idx65_arm_r_joint5": 1.76886, "idx66_arm_r_joint6": 0.07911,
+    "idx67_arm_r_joint7": 0.4084, "idx11_head_joint1": 0.0, "idx12_head_joint2": 0.0, "idx13_head_joint3": 0.0}
+RAISE_TO = {"base_x": 1.28, "base_y": 1.17, "base_yaw": 1.5708, "idx01_body_joint1": -0.06882, "idx02_body_joint2":
+    0.11064, "idx03_body_joint3": -0.03507, "idx04_body_joint4": 0.0, "idx05_body_joint5": 0.0, "idx21_arm_l_joint1":
+    -2.49222, "idx22_arm_l_joint2": -1.64613, "idx23_arm_l_joint3": 1.38224, "idx24_arm_l_joint4": -1.9394,
+    "idx25_arm_l_joint5": -1.72348, "idx26_arm_l_joint6": 0.14784, "idx27_arm_l_joint7": -0.60796,
+    "idx61_arm_r_joint1": 2.51974, "idx62_arm_r_joint2": -1.71472, "idx63_arm_r_joint3": -1.42282,
+    "idx64_arm_r_joint4": -1.90952, "idx65_arm_r_joint5": 1.7613, "idx66_arm_r_joint6": 0.09233,
+    "idx67_arm_r_joint7": 0.6637, "idx11_head_joint1": 0.0, "idx12_head_joint2": 0.0, "idx13_head_joint3": 0.0}
+# the deviation an independent check found on the bound the earlier search wrote for this move, mrad
+RAISE_CORNER = {"idx12_head_joint2": 50.0, "idx61_arm_r_joint1": -13.22, "idx62_arm_r_joint2": -44.27,
+                "idx63_arm_r_joint3": 50.0, "idx64_arm_r_joint4": 50.0, "idx65_arm_r_joint5": 50.0}
+
+
+def _least_at_the_corners(rig, q: dict, rows: np.ndarray, pairs_n: int = 4, steps: int = 10) -> tuple[float, str]:
+    """(least true distance less its floor, pair) with the joints on the bound and the chassis on its mark, by
+    this test's own search: for each of the pairs nearest their floor, the deviation inside the rows that takes
+    the most from it by its gradient on the line, then again and again by its gradient AT that deviation (the
+    signed linear programme, not the planner's)."""
+    from scipy.optimize import linprog
+    nj = len(sm.JOINTS)
+    A = np.hstack([rows, rows])
+    least = (9.0, "")
+    for _spare, g, what in sorted((v for v in _pairs(rig, q, None) if np.max(np.abs(v[1])) > 1e-3), key=lambda v: v[0])[:pairs_n]:
+        for _ in range(steps):
+            res = linprog(np.concatenate([g, -g]), A_ub=A, b_ub=np.ones(len(rows)), bounds=[(0.0, sm.JOINT_CAP)] * (2 * nj), method="highs")
+            assert res.success
+            e = res.x[:nj] - res.x[nj:]
+            assert sm.measure(rows, e) <= 1.0 + 1e-9
+            there = _pairs(rig, q, None, e)
+            least = min([least, *((v[0], v[2]) for v in there)], key=lambda v: v[0])
+            g = next((v[1] for v in there if v[2] == what), None)
+            if g is None:
+                break
+    return least
+
+
+@pytest.mark.skipif(g2_model.CAMERA != "flange", reason="the postures are of a plan with the camera mount on the flange")
+def test_true_distances_at_the_corners_of_the_bound_next_to_the_head(monkeypatch) -> None:
+    """The case the sampled search got wrong: with the joints on the bound it wrote (head joint 2 and right arm
+    joints 3, 4, 5 at the 50 mrad cap) the right wrist link was 9.67 mm from the head (floor 10 mm), while the
+    bound said 10.7 mm. The gradients on the line do not point to that corner; those at the deviated posture do."""
+    rig = ss.Rig(bin_height_in=30, jib_corner="front_right")
+    pe = sm.POSE_ERRORS[0]
+    corner = np.array([RAISE_CORNER.get(n, 0.0) * 1e-3 for n in sm.JOINTS])
+    monkeypatch.setattr(sm, "DESCENTS", 0)                                      # the earlier search: no walk
+    before = sm.bound(rig, RAISE_FROM, RAISE_TO, Ctx(), pose_error=pe)
+    assert before["least"]["distance_m"] > before["least"]["floor_m"]           # it found nothing under the floor ...
+    spare, pair = _least_at_the_corners(rig, RAISE_TO, before["rows"])
+    assert spare < 0.0 and "link7" in pair and "head" in pair                   # ... and there is something
+    assert sm.measure(before["rows"], corner) <= 1.0 + 1e-6
+    monkeypatch.undo()
+    b = sm.bound(rig, RAISE_FROM, RAISE_TO, Ctx(), pose_error=pe)
+    assert b["rows"] is not None and b["tightened"] > before["tightened"]
+    assert b["least"]["distance_m"] >= b["least"]["floor_m"] and "head" in b["least"]["pair"]
+    assert sm.measure(b["rows"], corner) > 1.0                                   # that deviation is outside the bound now
+    for t in (0.0, 0.31, 0.5, 0.77, 1.0):
+        q = {k: RAISE_FROM[k] + t * (RAISE_TO[k] - RAISE_FROM[k]) for k in RAISE_FROM}
+        spare, pair = _least_at_the_corners(rig, q, b["rows"])
+        assert spare >= 0.0, (t, spare, pair)
+        spare, where = _true_least(rig, q, b["rows"], pe, seed=int(t * 100))
+        assert spare >= 0.0, (t, spare, where)
+    # stricter only: nothing the new bound allows was outside the earlier one
+    rng = np.random.default_rng(3)
+    for _ in range(300):
+        e = rng.normal(size=len(sm.JOINTS)) * (rng.random(len(sm.JOINTS)) < 0.5)
+        if np.any(e):
+            assert sm.measure(b["rows"], e) >= sm.measure(before["rows"], e) * (1.0 - 1e-9)
+
+
+def test_the_walk_goes_to_the_corner_the_deviated_gradient_points_to() -> None:
+    """One pair whose distance falls with joint 0, and with joint 1 only once joint 0 is off the line: on the line
+    joint 1 has no gradient, so the corner taken from there leaves it at zero and the pair above its floor. The
+    walk from that corner finds the one with both joints off, where the pair is under its floor."""
+    nj = len(sm.JOINTS)
+    rows = np.full((1, nj), 0.1)                                               # only the cap of each joint binds
+    floor = 0.010
+
+    def pairs_of(mixed: float):
+        def pairs(qi, t, off, e):
+            dist = 0.020 - 0.1 * e[0] - mixed * e[0] * e[1]
+            g = np.zeros(nj)
+            g[0], g[1] = -0.1 - mixed * e[1], -mixed * e[0]
+            return [(dist, floor, g, "a x b"), (0.012, floor, np.zeros(nj), "chassis x wall")]     # the second: no joint moves it
+        return pairs
+
+    start = np.zeros(nj)
+    start[0] = sm.JOINT_CAP                                                    # the corner by the gradient on the line: 15 mm
+    qs = [{}, {}, {}]
+    assert sm._walk(pairs_of(0.0), qs, 1, 0.0, None, start, rows) is None      # distance linear in the joints: nothing nearer
+    (dist, fl, what), qi, t, e = sm._walk(pairs_of(4.0), qs, 1, 0.0, None, start, rows)
+    assert what == "a x b" and fl == floor and dist == pytest.approx(0.005)    # 5 mm, under the floor
+    assert e[0] == pytest.approx(sm.JOINT_CAP) and e[1] == pytest.approx(sm.JOINT_CAP) and not np.any(e[2:])
+    assert sm.measure(rows, e) <= 1.0 + 1e-9
 
 
 def test_a_larger_pose_error_leaves_the_joints_less(rig, reset) -> None:
