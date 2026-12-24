@@ -60,7 +60,11 @@ REFUSED until the questions in FLOW_QUESTIONS are answered on the robot (FLOW_AN
   the chassis task at once; then the arms are asked to hold.
 - --flow mixed (the default, the first mode meant for a robot): the motion rests at every stop of the plan, and at
   the chassis stops before arm work (the bin, the hopper), where the stop pose is confirmed as for other plans
-  (POSE-OK, or --pose-call) and DIG is typed before the run that plunges. Every chassis leg is one relative_move
+  (POSE-OK, or --pose-call) and DIG is typed before the run that plunges. --execute needs --pose-call in this
+  mode too: the chassis stops at the leg ends INSIDE a run are not rested on, so the operator cannot confirm
+  them, and without a pose source they would lose the confirmation every stop of other plans has; with it they
+  are read and a stop outside the accepted error aborts. The dry run works without it, and so do the fake-robot
+  tests (FLOW_UNREAD_STOPS). Every chassis leg is one relative_move
   as before; the arms may pass the end of a leg only when it has finished (they brake to rest there along the
   path while it has not), so arms and chassis are only ever combined inside one move, which is what its bound
   covers.
@@ -197,6 +201,7 @@ FLOW_QUESTIONS = {
                             "request coast (the abort brakes the arms along the path and cancels the chassis)",
 }
 FLOW_ANSWERED: frozenset = frozenset()
+FLOW_UNREAD_STOPS = False  # True (fake-robot tests only): --execute of a flowing plan without --pose-call
 REPLAY_SLACK = 0.005       # m
 BIN_PHRASE, DIG_PHRASE, POSE_PHRASE, RECHECK = "BIN-CHECKED", "DIG", "POSE-OK", "RECHECK"
 START_OFFSET = "START OFFSET"
@@ -878,6 +883,19 @@ def flow_steps(plan: ScoopPlan) -> list[Step]:
     """One step per move of a flowing plan, for the gates and the printing the two kinds of plan share."""
     return [Step(sg, sg.kind, None, () if sg.kind == "arm" else tuple(rp.chassis_legs(sg.name, sg.note, sg.rel)), k + 1)
             for k, sg in enumerate(plan.segs)]
+
+
+def flow_pose_gate(pose_call: str | None) -> None:
+    """Real execution of a flowing plan needs a pose source in every mode. In mixed mode the motion does not rest
+    at the chassis leg ends inside a run, so the operator cannot confirm those stops as for every stop of other
+    plans; only a pose source can."""
+    if not pose_call and not FLOW_UNREAD_STOPS:
+        raise Abort("--execute of a flowing plan needs --pose-call Class.method (a GDK getter that was read on the "
+                    "robot and compared with the floor marks), in --flow mixed too: the motion does not rest at the "
+                    "chassis leg ends inside a run, so nobody can confirm those stop poses, and the arm moves after "
+                    "them were checked only inside the accepted pose error. With --pose-call every chassis stop is "
+                    "read and a stop outside the accepted error aborts the run. The dry run works without it. "
+                    "Nothing was sent to the robot")
 
 
 def flow_gate() -> None:
@@ -1925,7 +1943,8 @@ def flow_plunge(plan: ScoopPlan, fr: FlowRun) -> int | None:
     return next((k for k in range(fr.first, fr.last) if plan.segs[k].phase == "PLUNGE"), None)
 
 
-def flow_dry_run(plan: ScoopPlan, fr: FlowRun, vmax: float, every: list[Step], steps: list[Step]) -> None:
+def flow_dry_run(plan: ScoopPlan, fr: FlowRun, vmax: float, every: list[Step], steps: list[Step],
+                 pose_call: str | None = None) -> None:
     p = fr.path
     r, l = OPTIONS[plan.tool]
     LOG.info("DRY RUN of a FLOWING plan: %s, %s (scoop %s on the right arm, %s on the left, no gripper), %s arm, "
@@ -1962,8 +1981,12 @@ def flow_dry_run(plan: ScoopPlan, fr: FlowRun, vmax: float, every: list[Step], s
     if fr.mode == "mixed" and inner:
         LOG.info("Inside a run the arms pass the end of a chassis leg only when that leg has finished; while it has "
                  "not, they brake to rest there along the path: %s", ", ".join(inner))
-        LOG.info("The chassis stops at those ends are NOT confirmed by the operator (the motion does not rest "
-                 "there); with --pose-call they are read and a stop outside the accepted error aborts the run.")
+        LOG.info("The chassis stops at those ends cannot be confirmed by the operator (the motion does not rest "
+                 "there): --execute needs --pose-call, which reads them and aborts on a stop outside the accepted "
+                 "error.")
+    if not pose_call:
+        LOG.info("This dry run has no --pose-call: --execute would be refused for that alone (a flowing plan needs "
+                 "a pose source for the chassis stops inside a run, in --flow mixed too).")
     braked = flow_braked(plan, fr)
     if braked:
         LOG.info("NOT KEPT by a stop the plan did not plan: the plan passes these chassis leg ends with the arms "
@@ -2128,6 +2151,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.execute and not steps:
             raise Abort("no step between --from and --until")
         if args.execute and fr is not None:
+            flow_pose_gate(args.pose_call)
             flow_gate()
             refuse_under_steady(plan, fr)
     except Abort as exc:
@@ -2139,7 +2163,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if not args.execute:
         if fr is not None:
-            flow_dry_run(plan, fr, vmax, every, steps)
+            flow_dry_run(plan, fr, vmax, every, steps, args.pose_call)
         else:
             dry_run(plan, steps, vmax, every)
         if args.bounds:

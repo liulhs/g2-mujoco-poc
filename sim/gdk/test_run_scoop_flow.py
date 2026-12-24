@@ -235,7 +235,8 @@ class FlowPnc:
         self.state = rp.TASK_CANCELED
 
 
-def _install(monkeypatch: pytest.MonkeyPatch, robot: FlowRobot, operator: Operator, answered: bool = True) -> None:
+def _install(monkeypatch: pytest.MonkeyPatch, robot: FlowRobot, operator: Operator, answered: bool = True,
+             unread: bool = True) -> None:
     class Obj:
         pass
 
@@ -254,6 +255,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, robot: FlowRobot, operator: Operat
     monkeypatch.setattr(rs.time, "time", lambda: robot.t)
     monkeypatch.setattr("builtins.input", operator)
     monkeypatch.setattr(rs, "FLOW_TRACE", [])
+    monkeypatch.setattr(rs, "FLOW_UNREAD_STOPS", unread)    # the fake robot may run without a pose source
     if answered:           # what the FAKE robot answers to the controller questions; the real one has not been asked
         monkeypatch.setattr(rs, "FLOW_ANSWERED", frozenset(rs.FLOW_QUESTIONS))
 
@@ -266,10 +268,11 @@ def _on_start(robot: FlowRobot, plan: Path) -> FlowRobot:
 
 
 def _run(monkeypatch: pytest.MonkeyPatch, plan: Path, robot: FlowRobot, *extra: str, operator: Operator | None = None,
-         answered: bool = True, speed: str = "0.5", camera: str = "none", place: str = "84 60 0", start: bool = True) -> int:
+         answered: bool = True, speed: str = "0.5", camera: str = "none", place: str = "84 60 0", start: bool = True,
+         unread: bool = True) -> int:
     operator = operator or Operator()
     operator.replies.setdefault("place", place)
-    _install(monkeypatch, robot, operator, answered)
+    _install(monkeypatch, robot, operator, answered, unread)
     if start:
         _on_start(robot, plan)
     robot.operator = operator
@@ -1016,3 +1019,24 @@ def test_the_stored_bin_48_cycle_is_refused_by_the_name_of_its_tight_move(monkey
                     camera="flange", place="85 60 0") == 2
     assert "CARRY -> DRIVE_TO_BIN" in caplog.text and "refused before the start" in caplog.text
     assert robot.log == [] and robot.operator.asked == []
+
+
+def test_execute_of_a_flowing_plan_needs_a_pose_call_in_mixed_mode_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                       caplog: pytest.LogCaptureFixture) -> None:
+    """The leg ends inside a run are not rested on, so only a pose source can confirm them: without one --execute is
+    refused before any call to the robot, even with every controller question answered. The dry run still works
+    and says so; with --pose-call the run goes on."""
+    assert rs.FLOW_UNREAD_STOPS is False                      # the module's own setting refuses
+    plan, robot = _flow_doc(tmp_path), FlowRobot()
+    with caplog.at_level("INFO", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before", unread=False) == 2
+    assert "needs --pose-call" in caplog.text and "in --flow mixed too" in caplog.text
+    assert robot.log == [] and robot.flow_sent == [] and robot.operator.asked == []
+    caplog.clear()
+    with caplog.at_level("INFO", logger="g2_scoop"):
+        assert rs.main(["--plan", str(plan), "--scoops", "A", "--camera", "none",
+                        "--replay-report", str(_flow_report(plan))]) == 0
+    assert "--execute would be refused for that alone" in caplog.text
+    ok = FlowRobot()
+    assert _run(monkeypatch, plan, ok, "--pose-call", "Slam.get_pose", "--no-step", "--i-have-run-this-before",
+                unread=False) == 0
