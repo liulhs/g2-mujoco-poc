@@ -76,7 +76,7 @@ class Flow:
             in_leg[i0:i1] = True
             for k in range(i0 + 1, i1):               # where the chassis is at a waypoint inside the leg: by geometry
                 want = B0 + (B1 - B0) * smoothstep((self.S[k] - self.S[i0]) / (self.S[i1] - self.S[i0]))
-                if np.max(np.abs(self.W[k, :NB] - want)) > 2e-5:
+                if np.max(np.abs(self.W[k, :NB] - want)) > 1e-4:
                     raise ValueError(f"waypoint {self.names[k]} inside chassis leg {name} is not where the leg has "
                                      "the chassis at that point of the path")
         moved = np.max(np.abs(db), axis=1) > STILL

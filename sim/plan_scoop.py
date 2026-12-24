@@ -1522,7 +1522,8 @@ def _flow(P: Planner, wps: list[dict], segments: list[dict]) -> tuple[dict, bool
     dig_path = {}
     if "HOVER" in names and "CLEAR" in names:
         iH, iC = names.index("HOVER"), names.index("CLEAR")
-        for attempt in range(6):
+        again = False
+        for attempt in range(16):
             new = bowls(F.at_s(np.arange(F.S[iH], F.S[iC], 0.001))[0])
             paths = {"this plan's waypoints": np.vstack([ss.bowl_poses(rig, wps[k]["joints"], wps[k + 1]["joints"]) for k in range(iH, iC)])}
             if DIG_REFERENCE is not None:
@@ -1535,9 +1536,10 @@ def _flow(P: Planner, wps: list[dict], segments: list[dict]) -> tuple[dict, bool
                         for k, old in paths.items()}
             if all(v["within"] for v in dig_path.values()):
                 break
-            for c in range(iH, iC + 1):          # smaller corners in the bin, and the whole check again
-                shrink[c] = 0.6 * shrink.get(c, 1.0)
-            F = build()
+            for c in range(iH, iC + 1):          # smaller corners in the bin, as little smaller as will do
+                shrink[c] = 0.85 * shrink.get(c, 1.0)
+            F, again = build(), True
+        if again:                                # the path changed: the whole check again
             checks = driven(F)
             ok = all(pc["ok"] for pc in checks)
         ok &= all(v["within"] for v in dig_path.values())
