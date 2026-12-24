@@ -17,6 +17,7 @@ import imageio.v2 as imageio
 import mujoco
 import numpy as np
 
+import flow
 import g2_model
 import ik
 import render
@@ -258,6 +259,51 @@ def target_at(keys: list, t: float) -> tuple[np.ndarray, str]:
     return keys[-1][1], keys[-1][2]
 
 
+def flow_of(doc: dict) -> "flow.Flow | None":
+    """The one flowing motion of a plan made with plan_scoop.py --flow (None for any other plan). Refused when the
+    plan was made for limits above the ones this replay drives every other plan with."""
+    fl = doc.get("timing", {}).get("flow")
+    if not fl:
+        return None
+    mine = dict(joint_v=MAX_JOINT_SPEED, body_v=BODY_JOINT_SPEED, joint_a=MAX_JOINT_ACCEL, lin_v=BASE_LIN_SPEED,
+                lin_a=BASE_LIN_ACCEL, yaw_v=BASE_YAW_SPEED, yaw_a=BASE_YAW_ACCEL)
+    above = {k: (fl["limits"].get(k), v) for k, v in mine.items() if not fl["limits"].get(k, np.inf) <= v + 1e-9}
+    if above:
+        raise SystemExit(f"the plan's flowing motion was made for limits above this replay's (plan, replay): {above}")
+    return flow.Flow.from_doc(doc)
+
+
+def flow_report(F: "flow.Flow", doc: dict, t: np.ndarray, qpos: np.ndarray, bowls: np.ndarray, names: list[str]) -> dict:
+    """What the replayed flowing motion did (t, the robot's joints in flow.DOFS order and the bowls at every
+    physics step: lip x y z and floor pitch, right then left): its peaks, its halts, and the lips of loaded scoops."""
+    fl = doc["timing"]["flow"]
+    keep = t <= F.duration                      # the replay runs on a little after the motion has ended
+    t, qpos, bowls = t[keep], qpos[keep], bowls[keep]
+    planned = F.at(t)
+    r_plan, r_real = flow.rates(t, planned), flow.rates(t, qpos)
+    dt = float(t[1] - t[0])
+    cell = F.segment(np.maximum(F.s_at(t) - 1e-9, 0.0))
+    rate = np.gradient(bowls, dt, axis=0)
+    acc = np.gradient(rate, dt, axis=0)
+    loaded = dict(lip_accel_m_s2=0.0, lip_accel_at="", tilt_rate_deg_s=0.0, tilt_rate_at="")
+    for j, side in enumerate("rl"):
+        on = np.array([side in fl["loaded"]["moves"][k] for k in cell])
+        if not on.any():
+            continue
+        a_lip, tilt = np.linalg.norm(acc[:, 4 * j:4 * j + 3], axis=1) * on, np.abs(rate[:, 4 * j + 3]) * on
+        i, i2 = int(np.argmax(a_lip)), int(np.argmax(tilt))
+        if a_lip[i] > loaded["lip_accel_m_s2"]:
+            loaded.update(lip_accel_m_s2=round(float(a_lip[i]), 3), lip_accel_at=f"{side} scoop, on the way to {names[cell[i] + 1]}, {t[i]:.1f} s")
+        if tilt[i2] > loaded["tilt_rate_deg_s"]:
+            loaded.update(tilt_rate_deg_s=round(float(tilt[i2]), 2), tilt_rate_at=f"{side} scoop, on the way to {names[cell[i2] + 1]}, {t[i2]:.1f} s")
+    peaks = lambda r: {k: round(float(r[k].max()), 4) for k in ("joint_v", "joint_a", "lin_v", "lin_a", "yaw_v", "yaw_a")}      # noqa: E731
+    name = lambda h: dict(h, heading_to=F.heading_to(0.5 * (h["t_start_s"] + h["t_end_s"])))      # noqa: E731
+    return dict(limits=fl["limits"], planned_peaks=peaks(r_plan), replayed_peaks=peaks(r_real),
+                halt_is=dict(slower_than_share_of_peak=flow.HALT_SHARE, longer_than_s=flow.HALT_S),
+                halts_planned=[name(h) for h in flow.halts(t, planned)], halts_replayed=[name(h) for h in flow.halts(t, qpos)],
+                stops=fl["stops"], loaded_scoops_replayed=loaded)
+
+
 def main() -> int:
     plan = OUT / os.environ.get("PLAN_FILE", "bimanual_plan.json")
     tag = plan.stem.replace("waypoints_", "") + (f"_payload{PAYLOAD_KG:g}kg" if PAYLOAD_KG > 0 else "")
@@ -292,7 +338,26 @@ def main() -> int:
     mujoco.mj_forward(model, data)
 
     smooth = bool(doc.get("timing", {}).get("smooth"))     # a plan asks for it (plan_scoop.py --fast)
-    keys = schedule(wps, joints, smooth)
+    F = flow_of(doc)
+    if F is not None:
+        # one flowing motion (plan_scoop.py --flow): the plan carries the path and its time law. The phases are its
+        # moves (and rests), as (end time, posture, name) like the keys of a scheduled plan
+        order = [flow.DOFS.index(n) for n in joints]
+        ticks = np.arange(0.0, F.duration + 1.0 + model.opt.timestep, model.opt.timestep)
+        refs = F.at(ticks)[:, order]
+        heading = [F.heading_to(float(x)) for x in ticks[::5]]
+        keys = [(0.0, refs[0], wps[0]["name"])] + [(t1, None, n) for n, _, t1 in F.phases()]
+        flow_log = dict(q=np.zeros((len(ticks), len(flow.DOFS))), bowls=np.zeros((len(ticks), 8)), n=0)
+        flow_adr = [model.jnt_qposadr[model.joint(n).id] for n in flow.DOFS]
+
+        def target(t: float) -> tuple[np.ndarray, str]:
+            i = min(int(round(t / model.opt.timestep)), len(ticks) - 1)
+            return refs[i], heading[min(i // 5, len(heading) - 1)]
+    else:
+        keys = schedule(wps, joints, smooth)
+
+        def target(t: float) -> tuple[np.ndarray, str]:
+            return target_at(keys, t)
     t_end = keys[-1][0] + 1.0
     env_geoms = {g for g in range(model.ngeom) if model.geom_bodyid[g] == 0}
     robot_col = {g for g in range(model.ngeom) if model.geom_bodyid[g] != 0 and model.geom_contype[g] != 0}
@@ -322,10 +387,10 @@ def main() -> int:
                    pos=np.zeros((n_max, len(moving), 3), np.float32), quat=np.zeros((n_max, len(moving), 4), np.float32))
               if MOTION_OUT else None)
     while data.time < t_end:
-        q_ref, seg = target_at(keys, data.time)
+        q_ref, seg = target(data.time)
         data.ctrl[:] = q_ref
         if ARM_VELOCITY_FF:      # the servo's damping term acts against the planned speed too: lead the target by it
-            q_next, _ = target_at(keys, data.time + model.opt.timestep)
+            q_next, _ = target(data.time + model.opt.timestep)
             data.ctrl[ff_idx] += ff_gain * (q_next[ff_idx] - q_ref[ff_idx]) / model.opt.timestep
         mujoco.mj_step(model, data)
         if motion is not None:                                    # every physics step: 500 Hz
@@ -334,6 +399,12 @@ def main() -> int:
                 motion["t"][k], motion["qpos"][k] = data.time, data.qpos
                 motion["pos"][k], motion["quat"][k] = data.xpos[moving], data.xquat[moving]
                 motion["n"] = k + 1
+        if F is not None and flow_log["n"] < len(ticks):          # the motion as it came out, for flow_report
+            k = flow_log["n"]
+            flow_log["q"][k] = data.qpos[flow_adr]
+            flow_log["bowls"][k] = [v for side in "rl" for v in (*data.site_xpos[model.site(f"tcp_{side}").id],
+                                                                 np.degrees(np.arcsin(np.clip(data.site_xmat[model.site(f"tcp_{side}").id][6], -1, 1))))]
+            flow_log["n"] = k + 1
         err = float(np.max(np.abs(data.qpos[qadr][arm_idx] - q_ref[arm_idx])))
         max_base_err = max(max_base_err, float(np.max(np.abs(data.qpos[qadr][base_idx] - q_ref[base_idx]))))
         if err > max_err:
@@ -403,7 +474,8 @@ def main() -> int:
                   chassis_speed=dict(linear_m_s=BASE_LIN_SPEED, yaw_rad_s=BASE_YAW_SPEED,
                                      linear_accel_m_s2=BASE_LIN_ACCEL, yaw_accel_rad_s2=BASE_YAW_ACCEL),
                   arm_velocity_feed_forward=bool(ARM_VELOCITY_FF),
-                  smooth_timing=dict(on=smooth, max_joint_accel_rad_s2=MAX_JOINT_ACCEL, corner=CORNER) if smooth else False,
+                  smooth_timing=(dict(on=True, flow=True) if F is not None else
+                                 dict(on=smooth, max_joint_accel_rad_s2=MAX_JOINT_ACCEL, corner=CORNER) if smooth else False),
                   plan=plan.name, plan_sha256=plan_hash(doc), arm=g2_model.ARM, frame_beam_in=g2_model.FRAME_SLAB_IN,
                   robot_workcell_contacts=contacts_env, robot_self_contacts=contacts_self,
                   min_env_clearance_m=round(low["env"]["distance"], 4), min_env_at=low["env"]["at"],
@@ -417,12 +489,16 @@ def main() -> int:
             wr.writerows(path_rows)
         # the first arrival at the carry posture ends the one-time setup (out of the reset pose); the rest repeats
         t_of = {k[2]: k[0] for k in keys}
-        setup = t_of.get("CARRY", 0.0)
+        setup = 0.0 if F is not None else t_of.get("CARRY", 0.0)     # a flowing cycle starts in CARRY
         result.update(setup_s=round(setup, 1), repeating_cycle_s=round(keys[-1][0] - setup, 1),
                       bowl_path=str(path_file.relative_to(ROOT)),
                       tool=g2_model.TOOL, payload_kg_per_scoop=PAYLOAD_KG,
                       least_margin={g: dict(distance_m=round(v["distance"], 4), required_m=round(v["required"], 4),
                                             at=v["at"]) for g, v in low.items()})
+    if F is not None:
+        k = flow_log["n"]
+        result["flow"] = flow_report(F, doc, (np.arange(k) + 1) * model.opt.timestep, flow_log["q"][:k], flow_log["bowls"][:k],
+                                     [w["name"] for w in wps])
     (OUT / f"replay_report_{tag}.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result, indent=2))
     # 5 mm of slack on every requirement, as before (the servos lag the planned path a little)
