@@ -55,7 +55,7 @@ type, control mode, ESTOP-READY, RELOCALIZED):
 - the place the robot must stand on is printed (the plan's start place in the layout frame, see FRAME, and the
   accepted error). A plan records it (layout.stations_in_deg.start); one that does not, or whose record is not
   the chassis pose of its first waypoint, is refused. When it is not the default start place of plan_scoop.py
-  (a plan made with START_POSE_IN), the operator types the plan's START PLACE (x and y in inches) before
+  (a plan made with START_POSE_IN), the operator types the plan's START PLACE (x and y in inches, heading in degrees) before
   anything is sent; no flag skips that. The runner cannot measure the place;
 - a plan that digs: the operator confirms the plan's bin height, cutout, sill and product level against the
   real bin (BIN-CHECKED), and types DIG before the first plunge;
@@ -300,20 +300,25 @@ def stations(plan: ScoopPlan) -> list[str]:
 
 
 def confirm_start_place(plan: ScoopPlan) -> None:
-    """A plan that does not start on the default mark: the operator types its start place. Nothing skips this."""
+    """A plan that does not start on the default mark (place or heading): the operator types its start place, x and
+    y in inches and the heading in degrees. Three finite numbers that are the plan's, or the run ends; nothing
+    skips this."""
     if off_default(plan.start_in) is None:
         return
-    x, y, _ = plan.start_in
+    x, y, deg = plan.start_in
     answer = input(f"This plan does NOT start on the default mark. The runner cannot measure where the robot stands. "
-                 f"Check that the floor marks in use are the ones of this plan and type the {START_PLACE} of the plan "
-                 f"as x and y in inches, as printed above (anything else aborts): ")
+                   f"Check that the floor marks in use are the ones of this plan and type the {START_PLACE} of the "
+                   f"plan as x and y in inches and the heading in degrees, as printed above (anything else aborts): ")
     try:
         typed = [float(t) for t in answer.replace(",", " ").split()]
     except ValueError:
         typed = []
-    if len(typed) != 2 or abs(typed[0] - x) > PLACE_TOL[0] or abs(typed[1] - y) > PLACE_TOL[0]:
-        raise Abort(f"the {START_PLACE} typed ({answer.strip()!r}) is not the plan's x {x:g} in, y {y:g} in; "
-                    "nothing was sent")
+    same = (len(typed) == 3 and all(math.isfinite(v) for v in typed)
+            and abs(typed[0] - x) <= PLACE_TOL[0] and abs(typed[1] - y) <= PLACE_TOL[0]
+            and abs(_turn(typed[2] - deg)) <= PLACE_TOL[1])            # written so that a NaN can only fail
+    if not same:
+        raise Abort(f"the {START_PLACE} typed ({answer.strip()!r}) is not the plan's x {x:g} in, y {y:g} in, "
+                    f"heading {deg:g} deg; nothing was sent")
 
 
 def _rows(name: str, sync: dict) -> Rows:

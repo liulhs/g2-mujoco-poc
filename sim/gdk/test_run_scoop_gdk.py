@@ -255,7 +255,7 @@ class Operator:
              (rs.POSE_PHRASE, "pose"), (rs.RECHECK, "recheck"), (rs.START_OFFSET, "offset"),
              (rs.START_PLACE, "place"))
     RIGHT = dict(offset="0 0 0", bin=rs.BIN_PHRASE, estop=rp.ESTOP_PHRASE, reloc="RELOCALIZED", dig=rs.DIG_PHRASE,
-                 pose=rs.POSE_PHRASE, recheck=rs.RECHECK, enter="", place="85 60")
+                 pose=rs.POSE_PHRASE, recheck=rs.RECHECK, enter="", place="85 60 90")
 
     def __init__(self, **replies) -> None:
         self.replies, self.asked = replies, []
@@ -1487,14 +1487,16 @@ def test_another_start_place_is_typed_by_the_operator_before_anything_moves(tmp_
     assert op.asked[0] == "place" and op.asked.count("place") == 1              # first prompt, with every other one kept
     assert {"bin", "estop", "reloc", "dig", "pose"} <= set(op.asked)
     assert "NOT the default mark" in caplog.text and "2.54 cm from it" in caplog.text
-    for reply in ("84 60", "85", "", "yes", "85 60 90", "60 85", "85 61"):       # the old mark, and anything that is not the place
+    for reply in ("84 60 90", "85 60", "85", "", "yes", "60 85 90", "85 61 90", "85 60 0", "85 60 91", "85 60 90 0",
+                  "nan nan nan", "85 nan 90", "nan 60 90", "85 60 nan", "inf inf inf", "85 inf 90", "85 60 inf",
+                  "-inf 60 90", "85 60 -inf", "NaN 60 90"):          # the old mark, and anything that is not the place
         robot, op = SimRobot(), Operator(place=reply)
         caplog.clear()
         with caplog.at_level("INFO", logger="g2_scoop"):
             assert _run(monkeypatch, plan, robot, operator=op) == 2
         assert op.asked == ["place"] and not robot.log, reply
-        assert "is not the plan's x 85 in, y 60 in" in caplog.text
-    for reply in ("85, 60", " 85.0  60.00 "):
+        assert "is not the plan's x 85 in, y 60 in, heading 90 deg" in caplog.text
+    for reply in ("85, 60, 90", " 85.0  60.00 90.0 ", "85 60 450"):
         robot = SimRobot()
         assert _run(monkeypatch, plan, robot, operator=Operator(place=reply)) == 0
 
@@ -1504,7 +1506,7 @@ def test_another_start_place_is_typed_by_the_operator_before_anything_moves(tmp_
 def test_no_flag_skips_the_start_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: tuple) -> None:
     """Also for a run with no chassis leg in it (HOVER to PUSH): its marks are this plan's too."""
     plan = _doc(tmp_path, edit=_moved_start())
-    robot, op = SimRobot(), Operator(place="84 60")
+    robot, op = SimRobot(), Operator(place="84 60 90")
     if "--from" in extra:
         _at_hover(robot)
     assert _run(monkeypatch, plan, robot, *extra, operator=op) == 2
@@ -1548,3 +1550,11 @@ def test_a_plan_whose_start_place_is_missing_or_not_its_first_pose_is_refused(tm
 def test_a_heading_a_full_turn_away_is_the_same_place(tmp_path: Path) -> None:
     plan = rs.load_scoop_plan(_doc(tmp_path, edit=lambda d: d["layout"]["stations_in_deg"].update(start=[84.0, 60.0, -270.0])))
     assert rs.off_default(plan.start_in) is None
+
+
+def test_a_start_that_differs_only_in_heading_is_typed_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plan = _doc(tmp_path, edit=_moved_start(0.0, 3.0))                          # x 84, y 60, heading 93
+    for reply, code in (("84 60 93", 0), ("84 60 90", 2), ("84 60", 2), ("84 60 nan", 2)):
+        robot, op = SimRobot(), Operator(place=reply)
+        assert _run(monkeypatch, plan, robot, operator=op) == code, reply
+        assert op.asked[0] == "place" and (code == 0 or (op.asked == ["place"] and not robot.log))
