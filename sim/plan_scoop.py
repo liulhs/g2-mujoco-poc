@@ -90,6 +90,13 @@ FLOW = False                   # set by --flow: the cycle from CARRY to CARRY as
 PREP = False                   # set by --prep: only the way from the reset pose to the first CARRY, as a plan of its own
 # --flow. No limit is above what replay.py drives a plan with today (its MAX_JOINT_SPEED, BODY_JOINT_SPEED,
 # MAX_JOINT_ACCEL, BASE_*); replay.py refuses a flowing plan that says otherwise.
+FLOW_RESTS = "none"            # --flow-rests: the chassis leg ends the flowing motion comes to rest at by itself (REST_RULES)
+FLOW_RESTS_INSIDE = False      # --flow-rests-inside: the same at the waypoints inside a chassis leg
+REST_RULES = dict(
+    none="no rest at a chassis leg end",
+    stations="where a chassis leg ends and the arms go on alone",
+    loaded="every chassis leg end a scoop carries product through",
+    legs="every chassis leg end")
 FLOW_LIMITS = dict(joint_v=0.5, body_v=0.5, joint_a=3.0, lin_v=0.5, lin_a=0.5, yaw_v=1.0, yaw_a=1.0)
 ROUND_SHARE = 0.2              # of a move's in-step bound: what the rounded corner at its end may use
 FLOW_LAG = 0.2                 # s: the driven path is checked with the arms this far ahead of and behind the chassis
@@ -102,7 +109,7 @@ DIG_PATH_TOL = (0.005, 1.0)    # m, deg: how far the driven bowl path may be off
 DIRECT_POUR = False            # set by --direct-pour
 STILL_TORSO = False            # set by --still-torso
 POUR_HOLD = 0.0                # s, set by --pour-hold
-MAX_POUR_HOLD = 10.0           # s, the longest rest a plan may ask for (the runner refuses more)
+MAX_POUR_HOLD = flow.MAX_REST           # s, the longest rest a plan may ask for (the runner refuses more)
 HALVINGS = 3                   # --still-torso: how often a straight move to or from the pour posture is halved
 VIA_SHARES = (0.5, 0.7, 0.85)  # --flow: where on the arms' joint line, from its end at the bin, a leg over the wall may have its one posture
 # The steps between level and the end of a dump are held to their targets. Not with the flange camera: its elbow
@@ -1477,41 +1484,27 @@ def _prep(P: Planner, tool: str, out: Path) -> int:
     return 0 if all_ok else 1
 
 
-def _flow(P: Planner, wps: list[dict], segments: list[dict]) -> tuple[dict, bool]:
-    """--flow: the plan's waypoints as one motion (flow.py), and the check of that motion.
+def flow_rests(wps: list[dict], legs: list[tuple], gentle: list[str], rule: str, inside: bool = False) -> list[int]:
+    """--flow-rests: the inner waypoints the flowing motion comes to rest at. legs: flow.chassis_legs(wps); gentle:
+    per move, the scoops that carry product through it. The rule picks among the ends of the chassis legs (REST_RULES);
+    `inside` adds the waypoints inside a leg the same rule would pick if a leg ended there (never a station: the
+    chassis goes on). The two ends of the plan are at rest anyway and are not listed."""
+    if rule not in REST_RULES:
+        raise ValueError(f"--flow-rests {rule}: one of {', '.join(REST_RULES)}")
+    n = len(wps) - 1
+    ends = {i1 for _, i1, _ in legs}
+    within = {k for i0, i1, _ in legs for k in range(i0 + 1, i1)} if inside else set()
+    out = []
+    for k in sorted((ends | within) - {0, n}):
+        alone = k in ends and wps[k + 1]["kind"] != "drive"
+        if rule == "legs" or (rule == "stations" and alone) or (rule == "loaded" and bool(gentle[k - 1] or gentle[k])):
+            out.append(k)
+    return out
 
-    1. Corners. The corner at each inner waypoint is rounded as far as ROUND_SHARE of the in-step bounds of its two
-       moves allows (and flow.CORNER of the shorter one): the rounded path then uses that share of what the joints
-       may be off the checked lines, and the true distances measured on the bounds cover it.
-    2. Time. The fastest law inside FLOW_LIMITS; a lip with a load is not accelerated above LIP_ACCEL nor its floor
-       tilted above TILT_RATE, and no lip in the bin is faster than DIG_LIP_SPEED.
-    3. The driven path. Every FLOW_STEP seconds the posture really driven is checked against every rule of the
-       move it belongs to, in both workcell variants, and again with the arms where they are up to FLOW_LAG
-       earlier and later while the chassis moves. A corner that fails is made smaller, then taken out (a stop).
-    4. The bowls from HOVER to CLEAR stay within DIG_PATH_TOL of this plan's own waypoint path and of --dig-reference.
-    Returns what the plan records (timing.flow) and whether everything held."""
-    rig, n = P.rig, len(wps) - 1
-    names = [w["name"] for w in wps]
-    assert flow.DOFS[flow.NB:] == sync_margin.JOINTS
-    W = np.array([[w["joints"][j] for j in flow.DOFS] for w in wps])       # as the plan file writes them
-    legs = flow.chassis_legs(wps)
-    geo = flow.Flow(W, np.zeros(n + 1), legs, names=names)
-    stops = {i: float(w["hold_s"]) for i, w in enumerate(wps) if w.get("hold_s") and 0 < i < n}
-    why = {i: "the rest at the end of the tip (--pour-hold)" for i in stops}
-    rows = [None if sg["sync"].get("rows") is None else np.array(sg["sync"]["rows"]) for sg in segments]
-    L = FLOW_LIMITS
-    joints = flow.DOFS[flow.NB:]
-    lim = dict(v=np.array([L["body_v"] if j in ik.BODY else L["joint_v"] for j in joints]), a=np.full(len(joints), L["joint_a"]),
-               lin_v=L["lin_v"], lin_a=L["lin_a"], yaw_v=L["yaw_v"], yaw_a=L["yaw_a"],
-               scale=np.array([speed_scale(w) for w in wps[1:]]))
 
-    def has_load(w: dict, s: str) -> bool:
-        tipped = w["name"].split("~")[0].startswith("DUMP") and w["floor_pitch_deg"][s] < P.carry[s] - 20.0
-        return bool(w["loaded"]) and s in P.active and s not in w["_empty"] and not tipped
-
-    gentle = ["".join(s for s in "rl" if has_load(a, s) and has_load(b, s)) for a, b in zip(wps[:-1], wps[1:])]
-    in_bin = [bool(a["dig"] or b["dig"]) for a, b in zip(wps[:-1], wps[1:])]
-
+def _bowl_rows(rig: Rig, gentle: list[str], in_bin: list[bool]):
+    """--flow: what the time law needs about the scoops. gentle: per move, the scoops (r, l) that carry product
+    through it; in_bin: per move, whether the scoops are in the bin. Returns bowls(q) and more_rows(F)."""
     def bowls(q: np.ndarray) -> np.ndarray:
         """[n, 8]: lip x y z and floor pitch of the right scoop, then of the left, at the postures q ([n, D])."""
         out = np.zeros((len(q), 8))
@@ -1546,6 +1539,52 @@ def _flow(P: Planner, wps: list[dict], segments: list[dict]) -> tuple[dict, bool
                 cap[idx[dug]] = np.minimum(cap[idx[dug]], fast[dug])
             return c, d, a, cap
         return at
+    return bowls, more_rows
+
+
+def _flow(P: Planner, wps: list[dict], segments: list[dict]) -> tuple[dict, bool]:
+    """--flow: the plan's waypoints as one motion (flow.py), and the check of that motion.
+
+    1. Corners. The corner at each inner waypoint is rounded as far as ROUND_SHARE of the in-step bounds of its two
+       moves allows (and flow.CORNER of the shorter one): the rounded path then uses that share of what the joints
+       may be off the checked lines, and the true distances measured on the bounds cover it.
+    2. Time. The fastest law inside FLOW_LIMITS; a lip with a load is not accelerated above LIP_ACCEL nor its floor
+       tilted above TILT_RATE, and no lip in the bin is faster than DIG_LIP_SPEED.
+    3. The driven path. Every FLOW_STEP seconds the posture really driven is checked against every rule of the
+       move it belongs to, in both workcell variants, and again with the arms where they are up to FLOW_LAG
+       earlier and later while the chassis moves. A corner that fails is made smaller, then taken out (a stop).
+    4. The bowls from HOVER to CLEAR stay within DIG_PATH_TOL of this plan's own waypoint path and of --dig-reference.
+    Returns what the plan records (timing.flow) and whether everything held."""
+    rig, n = P.rig, len(wps) - 1
+    names = [w["name"] for w in wps]
+    assert flow.DOFS[flow.NB:] == sync_margin.JOINTS
+    W = np.array([[w["joints"][j] for j in flow.DOFS] for w in wps])       # as the plan file writes them
+    legs = flow.chassis_legs(wps)
+    geo = flow.Flow(W, np.zeros(n + 1), legs, names=names)
+    stops = {i: float(w["hold_s"]) for i, w in enumerate(wps) if w.get("hold_s") and 0 < i < n}
+    why = {i: "the rest at the end of the tip (--pour-hold)" for i in stops}
+    rows = [None if sg["sync"].get("rows") is None else np.array(sg["sync"]["rows"]) for sg in segments]
+    L = FLOW_LIMITS
+    joints = flow.DOFS[flow.NB:]
+    lim = dict(v=np.array([L["body_v"] if j in ik.BODY else L["joint_v"] for j in joints]), a=np.full(len(joints), L["joint_a"]),
+               lin_v=L["lin_v"], lin_a=L["lin_a"], yaw_v=L["yaw_v"], yaw_a=L["yaw_a"],
+               scale=np.array([speed_scale(w) for w in wps[1:]]))
+
+    def has_load(w: dict, s: str) -> bool:
+        tipped = w["name"].split("~")[0].startswith("DUMP") and w["floor_pitch_deg"][s] < P.carry[s] - 20.0
+        return bool(w["loaded"]) and s in P.active and s not in w["_empty"] and not tipped
+
+    gentle = ["".join(s for s in "rl" if has_load(a, s) and has_load(b, s)) for a, b in zip(wps[:-1], wps[1:])]
+    in_bin = [bool(a["dig"] or b["dig"]) for a, b in zip(wps[:-1], wps[1:])]
+    # --flow-rests: a runner that lets the arms pass the end of a chassis leg only when the leg is done brakes them
+    # there with all the joint limits allow, which a loaded lip does not bear. The motion comes to rest there itself
+    # (inside every limit of the time law), and the path has no rounded corner through a rest.
+    rested = flow_rests(wps, legs, gentle, FLOW_RESTS, FLOW_RESTS_INSIDE)
+    for k in rested:
+        if k not in stops:
+            stops[k], why[k] = 0.0, f"a chassis leg end the motion rests at (--flow-rests {FLOW_RESTS}: {REST_RULES[FLOW_RESTS]})"
+
+    bowls, more_rows = _bowl_rows(rig, gentle, in_bin)
 
     shrink: dict = {}                    # waypoint -> share of its corner that is left after a failed check
     use = np.zeros(n + 1)                # share of the in-step bound a corner uses per unit of blend
@@ -1683,7 +1722,10 @@ def _flow(P: Planner, wps: list[dict], segments: list[dict]) -> tuple[dict, bool
     return dict(F.written(), duration_s=round(F.duration, 2), limits=dict(L), reached={k: round(v, 4) for k, v in peaks.items()},
                 round_share=ROUND_SHARE, checked=dict(every_s=FLOW_STEP, arms_ahead_and_behind_the_chassis_s=FLOW_LAG,
                                                       postures=int(sum(pc["postures"] for pc in checks))),
-                corners=corners, stops=stop_list, arms_at_rest_while_the_chassis_moves=arm_rests, halts=halts,
+                corners=corners, stops=stop_list,
+                **({"rests": dict(rule=FLOW_RESTS, at=REST_RULES[FLOW_RESTS], inside_chassis_legs=FLOW_RESTS_INSIDE,
+                                  waypoints=[names[k] for k in rested])} if FLOW_RESTS != "none" else {}),
+                arms_at_rest_while_the_chassis_moves=arm_rests, halts=halts,
                 halt_is=dict(slower_than_share_of_peak=flow.HALT_SHARE, longer_than_s=flow.HALT_S),
                 loaded=dict(loaded, limit_lip_accel_per_axis_m_s2=LIP_ACCEL, limit_tilt_rate_deg_s=TILT_RATE,
                             moves=gentle, note="per move: the scoops (r, l) that carry product through it"),
@@ -1737,7 +1779,7 @@ def _prune_named(P: Planner, prefixes: tuple[str, ...]) -> list[dict]:
 
 
 def main() -> int:
-    global FLOW, PREP, LIP_ACCEL, TILT_RATE, DIG_LIP_SPEED, DIG_REFERENCE
+    global FLOW, PREP, LIP_ACCEL, TILT_RATE, DIG_LIP_SPEED, DIG_REFERENCE, FLOW_RESTS, FLOW_RESTS_INSIDE
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--bin", type=float, default=float(os.environ.get("BIN_HEIGHT_IN", "30")), help="bin height, in")
     ap.add_argument("--below-rim", type=float, default=DEFAULT_BELOW_RIM, help="product surface below the rim, m")
@@ -1755,6 +1797,14 @@ def main() -> int:
     ap.add_argument("--prep", action="store_true",
                     help="only the preparation: from the robot's reset pose to the CARRY a --flow cycle starts in, as "
                          "a plan of its own with stops at every waypoint (the runner takes it)")
+    ap.add_argument("--flow-rests", default="none", choices=tuple(REST_RULES),
+                    help="--flow: the motion comes to rest by itself, inside the limits of a loaded lip, at the end of "
+                         "chassis legs (no rounded corner there; listed in timing.flow.stops). "
+                         + "; ".join(f"{k}: {v}" for k, v in REST_RULES.items())
+                         + ". For a runner that lets the arms pass a leg end only when the leg is done")
+    ap.add_argument("--flow-rests-inside", action="store_true",
+                    help="--flow-rests: also at the waypoints inside a chassis leg that the rule would pick (for a "
+                         "runner that sends one chassis move per waypoint); the chassis then halts on its way")
     ap.add_argument("--lip-accel", type=float, default=LIP_ACCEL, help="--flow: m/s^2 along each axis a loaded lip is accelerated with at most")
     ap.add_argument("--tilt-rate", type=float, default=TILT_RATE, help="--flow: deg/s the flat floor of a loaded scoop is tilted with at most")
     ap.add_argument("--dig-lip-speed", type=float, default=DIG_LIP_SPEED, help="--flow: m/s of a lip while the scoops are in the bin, at most")
@@ -1787,6 +1837,10 @@ def main() -> int:
         raise SystemExit("plan_scoop.py needs G2_TOOL=revf2_a, revf2_b or revf2_ab (and G2_CAMERA=forearm or flange)")
     if a.prep and a.flow:
         raise SystemExit("--prep and --flow are two plans: make them one after the other")
+    if (a.flow_rests != "none" or a.flow_rests_inside) and not a.flow:
+        raise SystemExit("--flow-rests is about the flowing cycle: add --flow")
+    if a.flow_rests_inside and a.flow_rests == "none":
+        raise SystemExit("--flow-rests-inside adds to a rule: name one with --flow-rests")
     if a.flow and a.fast:
         raise SystemExit("--flow already moves the arms during chassis legs and through the waypoints; leave --fast out")
     out = OUT / (a.out or (f"scoop_prep_{tool}.json" if a.prep else f"scoop_plan_{tool}_bin{a.bin:g}.json"))
@@ -1796,6 +1850,7 @@ def main() -> int:
     global DIG_SPEED, FAST, LIFT_SPEED, DIRECT_POUR, STILL_TORSO, POUR_HOLD
     FLOW, PREP, LIP_ACCEL, TILT_RATE, DIG_LIP_SPEED = a.flow, a.prep, a.lip_accel, a.tilt_rate, a.dig_lip_speed
     DIG_REFERENCE = Path(a.dig_reference) if a.dig_reference else None
+    FLOW_RESTS, FLOW_RESTS_INSIDE = a.flow_rests, a.flow_rests_inside
     DIG_SPEED, FAST, LIFT_SPEED, DIRECT_POUR = a.dig_speed, a.fast, a.lift_speed, a.direct_pour
     if not 0.0 <= a.pour_hold <= MAX_POUR_HOLD:
         raise SystemExit(f"--pour-hold must be 0 to {MAX_POUR_HOLD:g} s")

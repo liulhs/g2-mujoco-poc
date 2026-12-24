@@ -263,21 +263,48 @@ def flow_of(doc: dict) -> "flow.Flow | None":
     """The one flowing motion of a plan made with plan_scoop.py --flow (None for any other plan). Refused when the
     plan was made for limits above the ones this replay drives every other plan with, and when the motion the plan
     stores (the speeds on its grid) is above the limits the plan itself names: the limits are what the plan says,
-    the stored speeds are what gets driven."""
-    fl = doc.get("timing", {}).get("flow")
+    the stored speeds are what gets driven. Also refused, with what is wrong: a motion without limits, with a rest
+    outside 0 to flow.MAX_REST, or one that cannot be rebuilt (speeds that are not on the path's grid or not finite).
+    Every refusal is a SystemExit with a message."""
+    timing = doc.get("timing")
+    fl = timing.get("flow") if isinstance(timing, dict) else None
     if not fl:
         return None
     mine = dict(joint_v=MAX_JOINT_SPEED, body_v=BODY_JOINT_SPEED, joint_a=MAX_JOINT_ACCEL, lin_v=BASE_LIN_SPEED,
                 lin_a=BASE_LIN_ACCEL, yaw_v=BASE_YAW_SPEED, yaw_a=BASE_YAW_ACCEL)
-    above = {k: (fl["limits"].get(k), v) for k, v in mine.items() if not fl["limits"].get(k, np.inf) <= v + 1e-9}
+
+    def number(x) -> bool:
+        return isinstance(x, (int, float)) and not isinstance(x, bool) and bool(np.isfinite(x))
+
+    limits = fl.get("limits") if isinstance(fl, dict) else None
+    if not isinstance(limits, dict) or not all(number(limits.get(k)) and limits[k] > 0 for k in mine):
+        raise SystemExit(f"the plan's flowing motion does not state its limits (timing.flow.limits: {', '.join(mine)}, "
+                         "each a number above 0): nothing says what the stored motion was made for")
+    above = {k: (limits[k], v) for k, v in mine.items() if not limits[k] <= v + 1e-9}
     if above:
         raise SystemExit(f"the plan's flowing motion was made for limits above this replay's (plan, replay): {above}")
-    F = flow.Flow.from_doc(doc)
+    runs = fl.get("runs")
+    if not isinstance(runs, list) or not runs or not all(isinstance(r, dict) for r in runs):
+        raise SystemExit("the plan's flowing motion has no runs (timing.flow.runs): there is nothing to drive")
+    for r in runs:
+        hold = r.get("hold_s", 0.0)
+        if not number(hold) or not 0.0 <= hold <= flow.MAX_REST:
+            raise SystemExit(f"the plan's flowing motion rests {hold!r} s after the run to waypoint {r.get('to')!r}: a "
+                             f"rest is 0 to {flow.MAX_REST:g} s (the longest plan_scoop.py writes)")
+    try:
+        F = flow.Flow.from_doc(doc)
+    except (ValueError, KeyError, TypeError, IndexError) as exc:
+        what = f"{exc} is missing" if isinstance(exc, KeyError) else str(exc)
+        raise SystemExit(f"the flowing motion stored in the plan cannot be rebuilt: {what}") from None
+    if F.runs[-1]["i1"] != len(F.W) - 1:
+        raise SystemExit(f"the plan's flowing motion ends at {F.names[F.runs[-1]['i1']]}, not at the plan's last waypoint")
+    if not np.isfinite(F.duration):
+        raise SystemExit("the flowing motion stored in the plan has no finite duration")
     reached = flow.peaks(F)
-    over = flow.above(reached, fl["limits"])
-    if over:
+    over = flow.above(reached, limits)
+    if over or not all(np.isfinite(v) for v in reached.values()):
         raise SystemExit("the motion stored in the plan is above the limits the plan names (reached, limit): "
-                         f"{ {k: (v, fl['limits'][k]) for k, v in over.items()} }")
+                         f"{ {k: (v, limits[k]) for k, v in (over or reached).items()} }")
     return F
 
 

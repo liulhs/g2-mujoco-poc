@@ -247,3 +247,82 @@ def test_a_leg_over_the_wall_raises_and_lowers_the_scoops_away_from_the_bin(rig,
     P2 = _planner(rig, carry, bends=())
     assert not P2.over_wall("IN", "", pose, Ctx(), up, "ABOVE", to_bin=True)
     assert [w["name"] for w in P2.wps] == ["CARRY"] and P2.ok
+
+
+def _wps(kinds: str, loaded: str = "", leg: dict | None = None) -> list[dict]:
+    """Waypoints by kind (a: arm, d: drive), W0 first; `leg`: index -> chassis_leg name."""
+    return [dict(name=f"W{k}", kind="drive" if c == "d" else "arm", **({"chassis_leg": leg[k]} if leg and k in leg else {}))
+            for k, c in enumerate(kinds)]
+
+
+def test_which_leg_ends_a_rule_rests_at():
+    #            0123456789 10
+    wps = _wps("aadaadddadd", leg={5: "OUT", 6: "OUT"})
+    legs = flow.chassis_legs(wps)
+    assert [(a, b) for a, b, _ in legs] == [(1, 2), (4, 6), (6, 7), (8, 9), (9, 10)]
+    #         moves: 0   1   2   3    4     5     6    7   8   9
+    gentle = ["", "", "", "", "rl", "rl", "r", "", "", ""]
+    assert ps.flow_rests(wps, legs, gentle, "none") == []
+    assert ps.flow_rests(wps, legs, gentle, "stations") == [2, 7]          # the arms go on alone from there; not the end
+    assert ps.flow_rests(wps, legs, gentle, "loaded") == [6, 7]            # a scoop carries product into or out of it
+    assert ps.flow_rests(wps, legs, gentle, "legs") == [2, 6, 7, 9]
+    assert ps.flow_rests(wps, legs, gentle, "stations", inside=True) == [2, 7]
+    assert ps.flow_rests(wps, legs, gentle, "loaded", inside=True) == [5, 6, 7]
+    assert ps.flow_rests(wps, legs, gentle, "legs", inside=True) == [2, 5, 6, 7, 9]
+    with pytest.raises(ValueError, match="one of none, stations, loaded, legs"):
+        ps.flow_rests(wps, legs, gentle, "all")
+
+
+def _leg_plan(rig, carry):
+    """CARRY, a slide back with the elbows bending, a second bend alone, a slide on with the elbows straightening."""
+    P = _planner(rig, carry, bends=())
+    here = P.q()
+    arms = {n: here[n] for n in ik.BODY + ik.ARM_L + ik.ARM_R + ik.HEAD}
+    bent = {**arms, R4: here[R4] - 0.2, L4: here[L4] + 0.2}
+    assert P.combo("BACK", "", ps.base_q((ps.START[0] - 6.0, ps.START[1], 0.0)), Ctx(), bent, "BEND")
+    P.add("MORE", "", "arm", {**P.q(), ik.ARM_R[0]: P.q()[ik.ARM_R[0]] + 0.1}, Ctx())
+    assert P.combo("ON", "", ps.base_q((ps.START[0] - 12.0, ps.START[1], 0.0)), Ctx(), arms, "STRAIGHT")
+    P.add("LAST", "", "arm", {**P.q(), R4: P.q()[R4] - 0.1}, Ctx())
+    assert P.ok and [w["name"] for w in P.wps] == ["CARRY", "BACK", "MORE", "ON", "LAST"]
+    return P
+
+
+def test_the_motion_rests_at_the_leg_ends_the_rule_names(rig, carry, monkeypatch):
+    P = _leg_plan(rig, carry)
+    doc, ok = ps._flow(P, P.wps, _segments(P))
+    assert ok and doc["stops"] == [] and "rests" not in doc and len(doc["runs"]) == 1       # as before: one run
+    assert {c["at"] for c in doc["corners"]} == {"BACK", "MORE", "ON"}
+
+    monkeypatch.setattr(ps, "FLOW_RESTS", "legs")
+    P2 = _leg_plan(rig, carry)
+    segments = _segments(P2)
+    doc2, ok2 = ps._flow(P2, P2.wps, segments)
+    assert ok2 and [s["at"] for s in doc2["stops"]] == ["BACK", "ON"]
+    assert all(s["rest_s"] == 0.0 and "--flow-rests legs" in s["why"] for s in doc2["stops"])
+    assert doc2["rests"] == dict(rule="legs", at=ps.REST_RULES["legs"], inside_chassis_legs=False, waypoints=["BACK", "ON"])
+    assert {c["at"] for c in doc2["corners"]} == {"MORE"}                     # no rounded corner through a rest
+    assert doc2["blend"][1] == 0.0 and doc2["blend"][3] == 0.0 and doc2["blend"][2] == doc["blend"][2]
+    assert [(r["frm"], r["to"]) for r in doc2["runs"]] == [(0, 1), (1, 3), (3, 4)]
+    assert doc2["duration_s"] > doc["duration_s"]
+    assert all(v <= ps.FLOW_LIMITS[k] * 1.002 for k, v in doc2["reached"].items())
+    assert all(sg["driven"]["ok"] for sg in segments)
+    # the motion the plan stores is at rest on those waypoints, and only passes the other one
+    wps = [dict(name=w["name"], kind=w["kind"], joints=w["joints"]) for w in P2.wps]
+    F = flow.Flow.from_doc(dict(waypoints=wps, timing=dict(flow=doc2)))
+    t = np.arange(0.0, F.duration + 0.002, 0.002)
+    q = F.at(t)
+    speed = np.max(flow.rates(t, q)["joint_v"], axis=1)
+    for k, still in ((1, True), (2, False), (3, True)):
+        i = int(np.argmin(np.abs(t - F.t_at(F.S[k]))))
+        assert (speed[i] < 0.01) == still
+        if still:
+            assert np.allclose(q[i], F.W[k], atol=1e-4)
+
+    monkeypatch.setattr(ps, "FLOW_RESTS", "stations")                         # BACK and ON are both followed by an arm move
+    P3 = _leg_plan(rig, carry)
+    doc3, _ = ps._flow(P3, P3.wps, _segments(P3))
+    assert [s["at"] for s in doc3["stops"]] == ["BACK", "ON"] and doc3["rests"]["rule"] == "stations"
+    monkeypatch.setattr(ps, "FLOW_RESTS", "loaded")                           # nothing is loaded here: no rest
+    P4 = _leg_plan(rig, carry)
+    doc4, _ = ps._flow(P4, P4.wps, _segments(P4))
+    assert doc4["stops"] == [] and doc4["rests"]["waypoints"] == [] and doc4["runs"] == doc["runs"]
