@@ -1089,6 +1089,7 @@ class ScoopG2(rp.G2):
         self.legs_started = 0                                # chassis legs this run has started
         self.leg_running = False
         self.braked = ""                                     # what an abort in a flowing run did before stop()
+        self.cancel_failed = ""                              # the error of the last chassis cancel, if it raised
         self.flow_target: tuple[float, ...] | None = None    # the last target of a flowing run (stop() holds there)
         super().__init__(gdk)
 
@@ -1183,9 +1184,23 @@ class ScoopG2(rp.G2):
                      "(hardware E-STOP); it may also be a stale reading.")
         return f"{self.braked} {done} {self._chassis_stop()}".strip()
 
+    def cancel_chassis(self) -> None:
+        """As rp.G2.cancel_chassis (the same call, the same warning), and it is remembered when the call raised."""
+        self.cancel_failed = ""
+        if self.pnc is not None and hasattr(self.pnc, "cancel_task"):
+            try:
+                self.pnc.cancel_task()
+            except Exception as exc:
+                LOG.warning("cancel_task raised %s", exc)
+                self.cancel_failed = f"{type(exc).__name__}: {exc}"
+
     def _chassis_stop(self) -> str:
         if self.legs_started:
             self.cancel_chassis()
+            if self.cancel_failed:
+                return (f"The chassis cancel FAILED ({self.cancel_failed}): the chassis task was NOT cancelled"
+                        + (" and a leg was under way: hardware E-STOP now." if self.leg_running
+                           else " (no leg of this run was under way): hardware E-STOP if the chassis moves."))
             return ("The chassis task was cancelled." if self.leg_running
                     else "A chassis cancel was sent too (no leg of this run was under way).")
         return "No chassis leg had been started in this run."
@@ -1631,12 +1646,19 @@ class FlowDriver:
         n = max(1, math.ceil(dt / FLOW_SUB))
         for _ in range(n if dt > 0 else 0):
             h = dt / n
-            lo, hi = self.p.rdot_bounds(self.tau, self.rate, chassis=False)
-            if want is None:                             # an abort: all the deceleration the limits allow
-                step = lo
-            else:
-                step = min(max((want - self.rate) / h, max(lo, -FLOW_RAMP_DOWN)), min(hi, FLOW_RAMP_UP))
-            new = min(max(self.rate + step * h, 0.0), 1.0)
+            # The range of dr/dt depends on where the step is and on r, and the plan's accelerations jump inside a
+            # step (a corner begins, the time law's own steps): it is the range that BOTH ends of the step allow
+            # (just inside it), the far end with the r and the place the first guess gives; as brake_curve does.
+            lo, hi = self.p.rdot_bounds(self.tau + 1e-9, self.rate, chassis=False)
+            for _ in range(2):
+                if want is None:                         # an abort: all the deceleration the limits allow
+                    step = lo
+                else:
+                    step = min(max((want - self.rate) / h, max(lo, -FLOW_RAMP_DOWN)), min(hi, FLOW_RAMP_UP))
+                new = min(max(self.rate + step * h, 0.0), 1.0)
+                far = self.tau + 0.5 * (self.rate + new) * h
+                lo2, hi2 = self.p.rdot_bounds(max(far - 1e-9, self.tau), new, chassis=False)
+                lo, hi = min(max(lo, lo2), 0.0), max(min(hi, hi2), 0.0)
             t_cap = min(c.t_stop for c in caps)
             for _ in range(3):
                 new = min(new, min(c(self.tau + 0.5 * (self.rate + new) * h) for c in caps))

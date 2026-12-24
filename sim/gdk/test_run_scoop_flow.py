@@ -10,6 +10,7 @@ import math
 import os
 import re
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -1184,7 +1185,13 @@ def test_the_stored_bin_30_cycle_runs_in_mixed_mode_on_the_fake_robot(tmp_path: 
 
 def test_the_stored_bin_48_cycle_is_refused_by_the_name_of_its_tight_move(monkeypatch: pytest.MonkeyPatch,
                                                                          caplog: pytest.LogCaptureFixture) -> None:
+    """The EARLIER bin 48 plan (straight lines beside the bin wall), which has a move under the steady error. The
+    present plan under the same file name has none: with a folder that holds that one the test is skipped."""
     plan = _stored("scoop_flow_revf2_a_bin48_flange.json")
+    loaded = rs.load_scoop_plan(plan)
+    if not any(t["under"] for t in rs.flow_tight(loaded, rs.flow_run(loaded, "mixed", 0.5, None, None, None))):
+        pytest.skip(f"the bin 48 plan in G2_FLOW_PLANS ({STORED}) has no move under the steady error (the present "
+                    "plan): this test needs the earlier plan with the straight lines beside the bin wall")
     report = STORED / f"replay_report_{plan.stem}.json"
     robot = FlowRobot()
     with caplog.at_level("INFO", logger="g2_scoop"):
@@ -1265,3 +1272,87 @@ def test_the_requests_sent_for_a_stored_plan_keep_the_limits(name: str, mode: st
     assert acc <= 3.0 * 1.02 and spd <= float(speed) * (1 + 1e-6) and vel <= 3.0 * 1.02
     if when is not None:
         assert any("brake" in d for _, d, _, _ in robot.flow_sent)
+
+
+# ---- 11. the abort moment swept -------------------------------------------------------------------------------------
+def _brake_sweep(monkeypatch: pytest.MonkeyPatch, plan: Path, robot: FlowRobot, *extra: str, **kw) -> list[tuple]:
+    """Drive the run once and note the state of the time law at every request; then, for every one of those
+    moments, what the brake would send from there (FlowDriver._advance itself, the same steps as FlowDriver.brake
+    on a robot that answers in time). Returns (plan time, time scale, largest joint acceleration of the targets
+    over the brake, second differences that begin with the two targets sent before it)."""
+    real, seen = rs.FlowDriver._request, []
+
+    def request(self, q, detail):
+        seen.append((self.p, self.tau, self.rate, list(self.caps), self.p.posture(self.p.s_at(self.tau)), time.time()))
+        return real(self, q, detail)
+    every = kw.pop("every", 1)
+    monkeypatch.setattr(rs.FlowDriver, "_request", request)
+    assert _run(monkeypatch, plan, robot, *extra, **kw) == 0
+    monkeypatch.setattr(rs.FlowDriver, "_request", real)
+    out, P = [], rs.FLOW_PERIOD
+    for i, ((_, _, _, _, q0, t0), (p, tau, rate, caps, q1, t1)) in enumerate(zip(seen, seen[1:])):
+        if rate <= 0.0 or abs((t1 - t0) - P) > 1e-6 or i % every:
+            continue
+        law = types.SimpleNamespace(p=p, tau=tau, rate=rate)
+        caps = caps or [p.brake_curve(p.duration, chassis=False)]
+        a, b, worst = q0, q1, 0.0
+        for _ in range(200):
+            rs.FlowDriver._advance(law, P, None, caps)
+            c = p.posture(p.s_at(law.tau))
+            worst = max(worst, max(abs(x - 2 * y + z) for x, y, z in zip(a, b, c)) / P ** 2)
+            a, b = b, c
+            if law.rate <= 0.0 and a == b:
+                break
+        out.append((tau, rate, worst))
+    return out
+
+
+@pytest.mark.parametrize("mode", ["mixed", "full"])
+def test_a_brake_from_any_moment_keeps_the_acceleration_limit(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every third request of the whole bin 30 cycle as the moment of an abort: the targets the brake would send
+    from there, joined to the two sent before, stay inside the joint acceleration limit (3.22 before the time
+    scale's range was taken at both ends of a step)."""
+    plan = _stored("scoop_flow_revf2_a_bin30_flange.json")
+    out = _brake_sweep(monkeypatch, plan, FlowRobot(), "--replay-report", str(STORED / f"replay_report_{plan.stem}.json"),
+                       "--accept-assumed-layout", "--no-step", "--i-have-run-this-before", "--flow", mode,
+                       "--pose-call", "Slam.get_pose", camera="flange", place="85 60 0", every=3)
+    assert len(out) > 500 and max(a for _, _, a in out) <= 3.0
+
+
+def _at_time(name: str, dt: float, end: bool = False):
+    """The first request at which the target is dt past the start (end=True: dt before the end) of the move `name`."""
+    def when(d) -> bool:
+        k = d.p.names.index(name)
+        return d.rate > 0 and (d.tau >= d.p.t_arrive(k) - dt if end else d.tau >= d.p.t_leave(k - 1) + dt)
+    return when
+
+
+@pytest.mark.parametrize("mode, when", [("full", _at_time("DUMP_L", 0.04, end=True)), ("full", _at_time("BACK_OFF", 0.02)),
+                                        ("mixed", _at_time("TURN~1", 0.1)), ("full", _at_time("TURN~1", 0.1))])
+def test_the_first_request_of_a_brake_keeps_the_limit_at_the_three_moments_found(mode: str, when,
+                                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """Real aborts on the fake robot at the moments the verification found above the limit: just before the rest
+    on DUMP_L, at the start of BACK_OFF, in the dig."""
+    plan = _stored("scoop_flow_revf2_a_bin30_flange.json")
+    _interrupt(monkeypatch, when)
+    robot = FlowRobot()
+    assert _run(monkeypatch, plan, robot, "--replay-report", str(STORED / f"replay_report_{plan.stem}.json"),
+                "--accept-assumed-layout", "--no-step", "--i-have-run-this-before", "--flow", mode,
+                "--pose-call", "Slam.get_pose", camera="flange", place="85 60 0") == 130
+    acc, spd, vel = _sent(robot)
+    assert any("brake" in d for _, d, _, _ in robot.flow_sent) and acc <= 3.0 and spd <= 0.5 * (1 + 1e-6)
+
+
+def test_a_chassis_cancel_that_raises_is_said_as_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                        caplog: pytest.LogCaptureFixture) -> None:
+    """Message only: the requests are the same, but the abort must not say the chassis task was cancelled."""
+    def cancel_task(self):
+        self.robot.log.append("cancel")
+        raise RuntimeError("PNC is not answering")
+    monkeypatch.setattr(FlowPnc, "cancel_task", cancel_task)
+    plan, robot = _flow_doc(tmp_path), FlowRobot()
+    _interrupt(monkeypatch, _mid_leg(0))
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 130
+    assert "The chassis cancel FAILED (RuntimeError: PNC is not answering)" in caplog.text and "hardware E-STOP now" in caplog.text
+    assert "chassis task was cancelled" not in caplog.text and robot.log[-1] == "cancel"
