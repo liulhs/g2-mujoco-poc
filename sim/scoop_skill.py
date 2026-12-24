@@ -989,6 +989,63 @@ def prune(rig: Rig, wps: list[dict], active: tuple[str, ...], n: int = 25) -> li
     return out
 
 
+PATH_TOL = (0.004, 0.8)    # m, deg: how far a joined dig move may take the bowl from the path of the pieces it replaces
+
+
+def bowl_poses(rig: Rig, qa: dict, qb: dict, step: float = 0.001) -> np.ndarray:
+    """The bowls along the in-step move qa -> qb, a posture every `step` rad of the joint that travels most: rows
+    of (lip x, y, z in m, floor pitch in deg) for the right scoop, then the same four for the left."""
+    keys = [k for k in qb if k in qa]
+    far = max(abs(qb[k] - qa[k]) for k in keys)
+    rows = []
+    for t in np.linspace(0.0, 1.0, int(np.clip(np.ceil(far / step) + 1, 3, 801))):
+        rig.set({k: qa[k] + t * (qb[k] - qa[k]) for k in keys})
+        rows.append([v for s in "rl" for v in (*rig.bowl(s)[0], rig.pitch_deg(s))])
+    return np.array(rows)
+
+
+def path_deviation(new: np.ndarray, old: np.ndarray, tol: tuple[float, float] = PATH_TOL) -> dict:
+    """How far the bowl path `new` is from the path `old` (rows as bowl_poses gives them), both ways: every pose
+    of one is matched with the pose of the other that is nearest in lip position and pitch together (each
+    counted against its tolerance), per scoop. lip_m and pitch_deg are the largest of the matched pairs; `within`
+    says that every pose of either path has one of the other inside both tolerances."""
+    lip = pitch = share = 0.0
+    for c in (0, 4):
+        dp = np.linalg.norm(new[:, None, c:c + 3] - old[None, :, c:c + 3], axis=2)
+        da = np.abs(new[:, None, c + 3] - old[None, :, c + 3])
+        d = np.maximum(dp / tol[0], da / tol[1])
+        for axis in (0, 1):
+            j = np.argmin(d, axis=axis)
+            pick = (j, np.arange(d.shape[1])) if axis == 0 else (np.arange(d.shape[0]), j)
+            lip, pitch, share = max(lip, float(dp[pick].max())), max(pitch, float(da[pick].max())), max(share, float(d[pick].max()))
+    return dict(lip_m=lip, pitch_deg=pitch, within=bool(share <= 1.0))
+
+
+def prune_pieces(rig: Rig, qs: list[dict], fixed: list[bool], joined_ok, tol: tuple[float, float] = PATH_TOL) -> tuple[list[int], dict]:
+    """Drop waypoints of the chain qs one piece at a time: from each kept waypoint the move goes straight to the
+    farthest later one for which (1) no waypoint between them is `fixed`, (2) the bowls of the joined move stay
+    within `tol` of the path through the waypoints it leaves out (path_deviation) and (3) joined_ok(i, k) holds
+    (the caller's move check). Where no joined move passes, the chain keeps its next waypoint: one piece that
+    cannot be joined costs nothing elsewhere.
+
+    Returns the indices kept and the largest deviation of the joined moves (lip_m, pitch_deg)."""
+    pieces = [bowl_poses(rig, a, b) for a, b in zip(qs[:-1], qs[1:])]
+    kept, worst, i = [0], dict(lip_m=0.0, pitch_deg=0.0), 0
+    while i < len(qs) - 1:
+        k = i + 1
+        while k < len(qs) - 1 and not fixed[k]:
+            k += 1                                   # the farthest waypoint a move from i may go to
+        while k > i + 1:
+            dev = path_deviation(bowl_poses(rig, qs[i], qs[k]), np.vstack(pieces[i:k]), tol)
+            if dev["within"] and joined_ok(i, k):
+                worst = {n: max(worst[n], dev[n]) for n in worst}
+                break
+            k -= 1
+        kept.append(k)
+        i = k
+    return kept, worst
+
+
 def _on_line(a: dict, b: dict, c: dict, side: str, tol: float) -> bool:
     pa, pb, pc = (np.array(w["targets"][side].lip) for w in (a, b, c))
     ac = pc - pa
