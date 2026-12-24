@@ -1126,8 +1126,8 @@ def test_a_rest_added_after_planning_is_refused(tmp_path: Path) -> None:
 
 
 def test_a_flowing_plan_is_refused_whatever_else_it_says(tmp_path: Path) -> None:
-    """plan_scoop.py --flow: one motion through the waypoints. The runner stops at every waypoint, so it must not
-    take such a plan, with or without the older smooth mark."""
+    """A plan marked as flowing whose timing.flow the runner cannot read as one flowing motion is refused, with or
+    without the older smooth mark (what a readable one needs: test_run_scoop_flow.py)."""
     for k, timing in enumerate((dict(smooth=True, flow=dict(runs=[])), dict(flow=dict(runs=[])))):
         plan = _doc(tmp_path, edit=lambda d, timing=timing: d.update(timing=timing), name=f"flow{k}.json")
         with pytest.raises(rp.Abort, match="one flowing motion"):
@@ -1583,3 +1583,19 @@ def test_a_start_that_differs_only_in_heading_is_typed_too(tmp_path: Path, monke
         robot, op = SimRobot(), Operator(place=reply)
         assert _run(monkeypatch, plan, robot, operator=op) == code, reply
         assert op.asked[0] == "place" and (code == 0 or (op.asked == ["place"] and not robot.log))
+
+
+def test_a_chassis_cancel_that_raises_is_said_as_failed_in_a_stop_and_go_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                              caplog: pytest.LogCaptureFixture) -> None:
+    """The same requests as before (hold, then the cancel call); only the message changes: it must not say that the
+    chassis task was cancelled when cancel_task raised."""
+    def cancel_task(self):
+        self.robot.log.append("cancel")
+        raise RuntimeError("PNC is not answering")
+    monkeypatch.setattr(PosePnc, "cancel_task", cancel_task)
+    robot = SimRobot(drift={R4: 0.05})
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, _doc(tmp_path), robot, pnc_state=2) == 2                  # 2: still driving
+    assert robot.log == ["drive:+0.000,+0.000,-90.0", "g2_scoop:HOLD", "cancel"]
+    assert "The chassis cancel FAILED (RuntimeError: PNC is not answering)" in caplog.text
+    assert "hardware E-STOP now" in caplog.text and "chassis task was cancelled" not in caplog.text
