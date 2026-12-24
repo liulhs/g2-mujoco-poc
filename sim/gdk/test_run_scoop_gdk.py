@@ -426,6 +426,8 @@ def _wrist_plan(tmp_path: Path, j7_deg: float, j4_deg: float = -90.0, joint: str
     (dict(j7_deg=72.0), True), (dict(j7_deg=-72.0, joint=L7), True),
     (dict(j7_deg=72.5), False), (dict(j7_deg=-73.0, joint=L7), False),
     (dict(j7_deg=80.0), False),
+    (dict(j7_deg=60.0, j4_deg=-114.0), True), (dict(j7_deg=0.0, j4_deg=-114.5), False),      # the elbow, same way
+    (dict(j7_deg=0.0, j4_deg=-120.0, joint=L7), False), (dict(j7_deg=0.0, j4_deg=-140.0, camera="forearm"), True),
     (dict(j7_deg=120.0, camera="forearm"), True), (dict(j7_deg=120.0, camera="none"), True),   # no mount on the flange
     (dict(j7_deg=80.0, wide=WIDE), False), (dict(j7_deg=-80.0, joint=L7, wide=WIDE), False),   # no wider bound, stated or not
     (dict(j7_deg=60.0, wide=WIDE), False), (dict(j7_deg=60.0, wide="yes"), False), (dict(j7_deg=60.0, wide={}), False),

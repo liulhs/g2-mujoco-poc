@@ -620,7 +620,9 @@ def check_flange_mount(g2_model, ik, chk, tool: dict, mount: dict, docs: dict) -
     w = np.array([n in ik.WRIST_J7 for n in names])
     plain_hi = np.array([min(h, ik.SHOULDER_J2_MAX) if n in ik.SHOULDER_J2 else h
                          for n, h in zip(names, rng[:, 1] - ik.LIMIT_MARGIN)])
-    j7 = float(np.deg2rad(72.0))
+    j7, j4 = float(np.deg2rad(72.0)), float(np.deg2rad(-114.0))
+    e = np.array([n in ik.ELBOW_J4 for n in names])
+    o = ~w & ~e                                  # every other joint
     qx = {**q, ik.ARM_R[6]: float(np.deg2rad(80.0)), ik.ARM_L[6]: float(np.deg2rad(-85.0))}
     solved = ik.solve_multi(chk, {}, qx, {n: q[n] for n in q if n not in ik.ARM_R + ik.ARM_L},
                             joints=ik.ARM_R + ik.ARM_L, max_nfev=2)
@@ -628,11 +630,15 @@ def check_flange_mount(g2_model, ik, chk, tool: dict, mount: dict, docs: dict) -
     check(ik.has_flange_camera(m) and w.sum() == 2 and ik.FLANGE_CAMERA_J7_MAX == j7
           and np.allclose(hi[w], j7, atol=1e-12) and np.allclose(lo[w], -j7, atol=1e-12)
           and np.all(rng[w, 1] - ik.LIMIT_MARGIN > j7) and np.all(rng[w, 0] + ik.LIMIT_MARGIN < -j7)
-          and np.allclose(lo[~w], rng[~w, 0] + ik.LIMIT_MARGIN) and np.allclose(hi[~w], plain_hi[~w])
+          and e.sum() == 2 and ik.FLANGE_CAMERA_J4_VALID == j4 and np.allclose(lo[e], j4, atol=1e-12)
+          and np.all(rng[e, 0] + ik.LIMIT_MARGIN < j4) and np.allclose(hi[e], plain_hi[e])
+          and np.allclose(lo[o], rng[o, 0] + ik.LIMIT_MARGIN) and np.allclose(hi[o], plain_hi[o])
           and all(abs(solved[n]) <= j7 + 1e-12 for n in ik.WRIST_J7)
           and abs(ik.wrist_excess(m, qx) - np.deg2rad(13.0)) < 1e-12 and ik.wrist_excess(m, q) == 0.0,
           f"wrist bound: ik.bounds() gives both arms' joint 7 exactly -72 .. +72 deg (the joint itself: "
-          f"{np.rad2deg(rng[w][0, 0]):.1f} .. {np.rad2deg(rng[w][0, 1]):.1f}) and leaves every other bound as it was; a "
+          f"{np.rad2deg(rng[w][0, 0]):.1f} .. {np.rad2deg(rng[w][0, 1]):.1f}) and both elbows (joint 4) no deeper than "
+          f"-114 deg, where that wrist bound was measured to (the joint itself: {np.rad2deg(rng[e][0, 0]):.1f}), and "
+          f"leaves every other bound as it was; a "
           f"solve seeded at 80 / -85 deg returns {np.rad2deg(solved[ik.ARM_R[6]]):.1f} / "
           f"{np.rad2deg(solved[ik.ARM_L[6]]):.1f} deg; wrist_excess() reports the 13 deg of that seed")
 

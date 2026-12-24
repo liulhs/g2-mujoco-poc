@@ -82,6 +82,10 @@ DIG_SPEED = 1.0                # set by --dig-speed
 LIFT_SPEED = 1.0               # set by --lift-speed
 FAST = False                   # set by --fast
 DIRECT_POUR = False            # set by --direct-pour
+# The steps between level and the end of a dump are held to their targets. Not with the flange camera: its elbow
+# bound keeps some of them a few degrees off the interpolated pitch, and only the rules, the pitch band of each
+# move and the end of the dump count there.
+HOLD_POUR_STEPS = g2_model.CAMERA != "flange"
 RULE_OVERRIDES: dict = {}      # set by --camera-above / --arm-above / --adapter-above
 UNFOLD_MAX_Z = 1.9             # m, the scoops stay below this on the way out of the reset pose when a path allows
 POUR = os.environ.get("POUR", "auto")       # auto, together, one
@@ -790,8 +794,7 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
                 break
         print(f"      dump end {'+'.join(sides)}: pitch {end['pitch']}, lip {end['inset'] * 1e3:.0f} mm past the near rim, "
               f"{end['dz'] * 1e3:.0f} mm above it{'' if found else ' (NOT reached)'}", flush=True)
-        # the steps between level and the end are points on the way: their targets guide the solver and are not
-        # held against the result (the rules, the pitch band of each move and the end of the dump are)
+        # the steps between level and the end are points on the way (held to their targets or not: HOLD_POUR_STEPS)
         steps, qk = [], q_end
         for k in range(n_dump - 1, -1, -1):      # walk back from the end of the dump to level
             tg = targets(k / n_dump)
@@ -834,7 +837,7 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
             last = k == n_dump
             P.goto(f"DUMP{tag}" if last else f"DUMP{tag}~{k}",
                    f"tip the {'scoops' if len(sides) == 2 else NAMES[sides[0]] + ' scoop'} nose down: dump" if last else "tipping",
-                   qd, plane_ctx, tg if last else None, loaded=not (last and last_pour), pitch_free=True)
+                   qd, plane_ctx, tg if last or HOLD_POUR_STEPS else None, loaded=not (last and last_pour), pitch_free=True)
         for s in sides:
             dump_names[s] = f"DUMP{tag}"
         P.empty += sides
@@ -846,7 +849,7 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
             continue
         for k, qd, tg in reversed(steps[:1] if DIRECT_POUR else steps[:-1]):     # the same way back
             P.goto(f"LEVEL{tag}" if k == 0 else f"LEVEL{tag}~{n_dump - k}", "level again" if k == 0 else "levelling",
-                   qd, plane_ctx, tg if k == 0 else None, not last_pour, pitch_free=not last_pour)
+                   qd, plane_ctx, tg if k == 0 or HOLD_POUR_STEPS else None, not last_pour, pitch_free=not last_pour)
         if not last_pour:
             P.goto(f"HOLD{tag}", "both scoops level, one still loaded", {**q_pre, **dock}, plane_ctx, None, True, pitch_free=True)
     dock = docks[-1]

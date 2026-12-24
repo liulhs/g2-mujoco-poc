@@ -91,6 +91,7 @@ SYNC_VERSION = 2
 # The wrist roll (arm joint 7) that keeps the stacked camera mount off its own arm: the bound of ik.py for a flange
 # plan. The runner's own number: a plan cannot widen it, and there is no option that does.
 FLANGE_J7_MAX = math.radians(72.0)
+FLANGE_J4_MIN = math.radians(-114.0)       # the elbow (arm joint 4) down to which that wrist bound was measured
 WRIST_TOL = 1e-4               # rad, the plan's joints are rounded
 DEFAULT_SPEED = 0.15       # rad/s
 JOINT_CAP = 0.05           # rad: no joint may be farther off the line than this, whatever the plan's rows say
@@ -337,8 +338,8 @@ def load_scoop_plan(path: Path) -> ScoopPlan:
 
 
 def _check_wrist(name: str, doc: dict) -> None:
-    """A flange plan keeps the wrist roll of both arms inside the bound of the camera mount. The moves are straight
-    in joint space, so the waypoints bound them."""
+    """A flange plan keeps the wrist roll of both arms inside the bound of the camera mount, and the elbows where
+    that bound was measured. The moves are straight in joint space, so the waypoints bound them."""
     if "wrist_j7_wide" in doc:
         raise Abort(f"{name} was planned with a wider wrist bound (wrist_j7_wide): this runner takes flange plans "
                     f"inside {math.degrees(FLANGE_J7_MAX):g} deg only, without an exception")
@@ -351,6 +352,12 @@ def _check_wrist(name: str, doc: dict) -> None:
                 raise Abort(f"{name}: at {w['name']} the wrist roll {arm[6]} is at {math.degrees(abs(roll)):.1f} deg; "
                             f"the camera mount on the flange allows {math.degrees(FLANGE_J7_MAX):g} deg (past it the "
                             "mount is not known to clear its own arm)")
+            elbow = float(w["joints"][arm[3]])
+            if elbow < FLANGE_J4_MIN - WRIST_TOL:
+                raise Abort(f"{name}: at {w['name']} the elbow {arm[3]} is at {math.degrees(elbow):.1f} deg; the wrist "
+                            f"bound of the camera mount on the flange was measured down to "
+                            f"{math.degrees(FLANGE_J4_MIN):g} deg only (deeper, the mount is not known to clear its "
+                            "own arm)")
 
 
 def check_camera(plan: ScoopPlan, stated: str | None, needed: bool) -> None:
