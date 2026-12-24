@@ -49,8 +49,10 @@ REFUSED until the questions in FLOW_QUESTIONS are answered on the robot (FLOW_AN
   every FLOW_PERIOD with the posture FLOW_LEAD ahead as the target. tau runs at a time scale r <= 1 in place of
   the plan's time: path and chassis coupling are functions of s, so everything the plan checked holds at any r.
   --speed sets the largest r (speed / the plan's joint speed limit). r is lowered while the joints use much of
-  the bound, and changes only as fast as the plan's acceleration limits allow (rdot_bounds); nothing waits for
-  "arrived" inside a run.
+  the bound or lag so far along the path that the next rounded corner would take them there, and changes only
+  as fast as the plan's joint acceleration limits allow (rdot_bounds); nothing waits for "arrived" inside a run.
+  The chassis is NOT on this time scale: every chassis leg is one relative_move, as for other plans, with the
+  controller's own speed profile.
 - The measured joints are compared with the line of the move the command is on and of the moves it was on up to
   FLOW_TRAIL ago; inside a rounded corner the neighbouring move's line counts too, and the smaller measure is
   taken. The corner itself uses up to 0.2 of the bound and nothing is subtracted for it. Above ABORT_SHARE: abort.
@@ -62,11 +64,13 @@ REFUSED until the questions in FLOW_QUESTIONS are answered on the robot (FLOW_AN
   as before; the arms may pass the end of a leg only when it has finished (they brake to rest there along the
   path while it has not), so arms and chassis are only ever combined inside one move, which is what its bound
   covers.
-- --flow full: no rest at the stations. It needs --pose-call: the pose is read every period, the arms' and the
-  chassis' lag against the command are measured in seconds of plan time, r is lowered while the chassis is
-  behind the arms and the run aborts when the two are more than FLOW_LAG_ABORT of the plan's checked 0.2 s apart;
-  the stop pose of a station is read when its leg ends, and the arms brake to rest before the station while it is
-  not inside the accepted error. Without --pose-call it is refused.
+- --flow full: no rest at the stations. It needs --pose-call: the pose is read every period and gives where the
+  chassis is on its leg. The arms may pass the end of a leg once the chassis is within FLOW_LAG_SLOW of the plan's
+  checked 0.2 s of arriving there (plan time), instead of waiting for the task to report done; how far arms and
+  chassis are apart across a waypoint is measured in seconds of plan time, r is lowered while the chassis is
+  behind, and the run aborts above FLOW_LAG_ABORT of the 0.2 s. A chassis off the line of its leg by more than the
+  accepted pose error aborts. The stop pose of a station is read when its leg ends, and the arms brake to rest
+  before the station while it has not been read inside the accepted error. Without --pose-call it is refused.
 - Before the start: a move whose bound is under a steady error of FLOW_STEADY on every joint is refused by name;
   the joint error measured at rest on the first posture is laid on every move of the run with its corner, and a
   move it would take above FLOW_START_SHARE is refused by name.
@@ -163,9 +167,11 @@ FLOW_LEAD = 0.04           # s of plan time the target is ahead of the command: 
 FLOW_TRAIL = 0.2           # s of plan time: the measured joints may be on a move the command was on this long ago
 FLOW_SLOW_SHARE = 0.6      # of the bound: above it the time scale is lowered, down to FLOW_MIN_RATE at ABORT_SHARE
 FLOW_MIN_RATE = 0.1
-FLOW_RAMP_UP = 1.0         # 1/s: the time scale rises and falls no faster than this (and than the plan's
+FLOW_RAMP_UP = 2.0         # 1/s: the time scale rises and falls no faster than this (and than the plan's
 FLOW_RAMP_DOWN = 2.0       # acceleration limits allow); a stop at a waypoint and an abort use all the limits allow
-FLOW_SNAP = 1e-3           # s of plan time before a stop inside which the command is put on the stop
+FLOW_LATE_ROW = 5          # requests in a row that came after the target of the one before ran out: abort
+FLOW_SNAP = 1e-4           # s of plan time before a stop inside which the command is put on the stop (a small step)
+FLOW_SUB = 0.004           # s: the time scale is integrated in steps no longer than this
 FLOW_READ_GAP = 0.05       # s at the plan's own speed between two joint state reads; more aborts
 FLOW_DEAD = 0.003          # rad of path: joints this near the command count as not lagging
 FLOW_ALONG_SHARE = 0.5     # of the accepted pose error: a chassis this near the command along its leg is not lagging
@@ -174,6 +180,8 @@ FLOW_STEADY = 0.003        # rad on every joint: a move whose bound is under thi
 FLOW_TIGHT_SHARE = 0.6     # a move that such an error takes above this is named before the start (the planner's share)
 FLOW_START_SHARE = 0.75    # the error measured at rest at the start, laid on a move with its corner, must stay under this
 FLOW_BRAKE_TIMEOUT = 5.0   # s
+FLOW_CORNER_SHARE = 0.2    # the most of a move's bound a rounded corner may use by itself (plan_scoop.py's ROUND_SHARE)
+FLOW_TRACE: list | None = None     # tests: a list here receives (time, plan time of the command, time scale) per request
 # What is not known about the real controller and decides whether a flowing plan can be driven this way. Real
 # execution of a flowing plan is refused while one of them is not in FLOW_ANSWERED. No argument changes that: an
 # answer is written here, with the test that measured it, by whoever read it on the robot.
@@ -515,6 +523,12 @@ def load_scoop_plan(path: Path) -> ScoopPlan:
                         bool(a.get("dig") or b.get("dig") or a.get("loaded") or b.get("loaded")),
                         None if ab is None else (float(ab["pitch_deg"]), float(ab["lip_m"])), float(hold)))
     if flow is not None:
+        for k, sg in enumerate(segs):
+            share = max(measure(sg.rows, flow.corner_off(j)) for j in (k, k + 1))
+            if share > FLOW_CORNER_SHARE + 0.005:
+                raise Abort(f"{path.name}: the rounded corners of {wps[k]['name']} -> {sg.name} use {share:.2f} of that "
+                            f"move's bound by themselves; the planner rounds a corner inside {FLOW_CORNER_SHARE:g} of it, "
+                            "and the runner's limits count on that. Plan it again")
         for k, w in enumerate(wps):
             if abs(flow.hold(k) - float(w.get("hold_s", 0.0) or 0.0)) > 1e-9:
                 raise Abort(f"{path.name}: the rest on {w['name']} (hold_s {w.get('hold_s', 0.0)!r}) is not the one of "
@@ -1319,6 +1333,7 @@ class FlowDriver:
         self.tau, self.rate, self.caps = self.p.t_leave(fr.first), 0.0, []
         self.t_piece = self.tau
         self.late, self.waited = 0, 0.0                 # requests that came late; s the command stood still inside a piece
+        self.span = (0.0, self.p.S[-1], 0.0, self.p.S[-1])    # full flow: where the pose source has the chassis (_span)
 
     # ---- where things are ------------------------------------------------------------------------------------------
     def where(self) -> str:
@@ -1420,10 +1435,12 @@ class FlowDriver:
             self.leg = dict(d=d, pending=list(self.every[d].legs))
             self._send_part(self.leg)
 
-    def _span(self) -> tuple[float, float]:
+    def _span(self) -> tuple[float, float, float, float]:
         """Full flow: the stretch of the path (s from, s to) on which the plan has the chassis where the pose
-        source sees it, within FLOW_ALONG_SHARE of the accepted pose error along its way. A chassis off its line
-        by more than the accepted error aborts."""
+        source sees it, within FLOW_ALONG_SHARE of the accepted pose error along its way; and the stretch (s from,
+        s to) of the arms' path that the bound of the chassis' own move covers with the chassis anywhere on it
+        (a leg under way: its move; a chassis at rest: the moves that begin or end at that rest pose). A chassis
+        off its line by more than the accepted error aborts."""
         p = self.p
         x, y, yaw = self.pose.plan_pose()
         if not all(math.isfinite(v) for v in (x, y, yaw)):
@@ -1434,7 +1451,9 @@ class FlowDriver:
             if off_m > tol_m or off_deg > tol_deg:
                 raise Abort(f"the chassis is {off_m * 100:.1f} cm and {off_deg:.1f} deg off the place the plan has it "
                             f"resting at ({self.pose.call}): outside the accepted {tol_m * 100:g} cm and {tol_deg:g} deg")
-            return self.rest_s, (p.S[self.next_drive] if self.next_drive is not None else p.S[-1])
+            nd = self.next_drive
+            return (self.rest_s, p.S[nd] if nd is not None else p.S[-1],
+                    p.S[self.rest_lo], p.S[nd + 1] if nd is not None else p.S[-1])
         d = self.leg["d"]
         leg, (tol_m, tol_deg) = p.leg_of(d), self.segs[d].stop_error
         b0, db = leg["B0"], leg["dB"]
@@ -1452,18 +1471,55 @@ class FlowDriver:
         span = leg["sb"] - leg["sa"]
         lo = self.rest_s if prog - slack <= 0 else leg["sa"] + span * smoothstep_inv(prog - slack)
         hi = p.S[d + 1] if prog + slack >= 1 else leg["sa"] + span * smoothstep_inv(prog + slack)
-        return min(lo, hi), min(hi, p.S[d + 1])
+        return min(lo, hi), min(hi, p.S[d + 1]), p.S[d], p.S[d + 1]
 
-    def lags(self, s_m: float) -> tuple[float, float]:
-        """Full flow: (arm lag, chassis lag) behind the command, in seconds of plan time (negative: ahead)."""
+    def lags(self, s_m: float) -> tuple[float, float, float]:
+        """Full flow: (arm lag, chassis lag, apart), in seconds of plan time. The lags are behind the command
+        (negative: ahead). `apart` is what the plan's check limits: how far the arms are ahead of the chassis
+        (negative: behind it) ACROSS a waypoint. While both are on one move it is 0: that move's bound covers
+        every combination of the two."""
         p = self.p
         s_c = p.s_at(self.tau)
         t_c = p.t_at(s_c)
+        lo, hi, c_lo, c_hi = self.span
 
-        def lag(lo: float, hi: float) -> float:
-            return t_c - p.t_at(hi) if s_c > hi else t_c - p.t_at(lo) if s_c < lo else 0.0
+        def lag(a: float, b: float) -> float:
+            return t_c - p.t_at(b) if s_c > b else t_c - p.t_at(a) if s_c < a else 0.0
 
-        return lag(s_m - FLOW_DEAD, s_m + FLOW_DEAD), lag(*self._span())
+        # the joints at a waypoint are on its rounded corner, off both lines: where they are along the path is known
+        # only to the size of that corner there
+        slack = [FLOW_DEAD + p.blend[p.segment(x) + (1 if x >= p.S[-1] or abs(x - p.S[p.segment(x)]) > 1e-9 else 0)]
+                 for x in (c_lo, c_hi)]
+        apart = (0.0 if c_lo - slack[0] <= s_m <= c_hi + slack[1] else
+                 p.t_at(s_m) - p.t_at(hi) if s_m > c_hi else p.t_at(s_m) - p.t_at(lo))
+        return lag(s_m - FLOW_DEAD, s_m + FLOW_DEAD), lag(lo, hi), apart
+
+    def _may_pass(self, k: int) -> bool:
+        """May the command pass waypoint k, where the chassis leg of the move before ends? Mixed: when that leg
+        has finished. Full: at a station, when it has finished and its stop pose was read inside the accepted
+        error; between two legs, as soon as the chassis is within FLOW_LAG_SLOW of the checked lag of arriving."""
+        d, fr, p = k - 1, self.fr, self.p
+        if fr.mode == "mixed":
+            return d in self.done
+        if k in fr.stations:
+            return d in self.confirmed
+        if d in self.done:
+            return True
+        return (self.leg is not None and self.leg["d"] == d
+                and p.t_at(p.S[k]) - p.t_at(self.span[1]) <= FLOW_LAG_SLOW * fr.lag)
+
+    def corner_ahead(self, s_m: float, b: int) -> float:
+        """What the arms' lag along the path will cost at the next rounded corner: joints that are behind the
+        command by ds when it turns into the next move are off that move's line by about ds times the change of
+        direction. As a share of the bound of the two moves that meet there (the next waypoint of the run, however
+        far: the lag does not go away by itself)."""
+        p = self.p
+        s_c = p.s_at(self.tau)
+        k = p.segment(s_c) + 1
+        if not 0 < k < b or s_c <= s_m:
+            return 0.0
+        e = [(s_c - s_m) * abs(x - y) for x, y in zip(p.v[k], p.v[k - 1])]
+        return measure(self.segs[k - 1].rows + self.segs[k].rows, e)
 
     # ---- the stream ------------------------------------------------------------------------------------------------
     def _request(self, q: tuple[float, ...] | None, t_cap: float, detail: str) -> float:
@@ -1478,26 +1534,30 @@ class FlowDriver:
         t0 = time.time()
         self.g2.send(target, vel, FLOW_LEAD + 2.0, detail)
         self.lead = lead
+        if FLOW_TRACE is not None:
+            FLOW_TRACE.append((t0, self.tau, self.rate))
         return time.time() - t0
 
-    def _advance(self, dt: float, want: float, caps: list) -> None:
+    def _advance(self, dt: float, want: float | None, caps: list) -> None:
         """Move the command on by dt of real time: the time scale goes toward `want` no faster than the ramps and
-        the plan's acceleration limits allow, stays under every braking curve in `caps`, and the command does not
-        pass the first stop of those."""
-        if dt <= 0:
-            return
-        lo, hi = self.p.rdot_bounds(self.tau, self.rate)
-        step = min(max((want - self.rate) / dt, max(lo, -FLOW_RAMP_DOWN)), min(hi, FLOW_RAMP_UP))
-        self._follow(dt, min(max(self.rate + step * dt, 0.0), 1.0), caps)
-
-    def _follow(self, dt: float, new: float, caps: list) -> None:
-        t_cap = min(c.t_stop for c in caps)
-        for _ in range(3):
-            new = min(new, min(c(self.tau + 0.5 * (self.rate + new) * dt) for c in caps))
-        tau = min(self.tau + 0.5 * (self.rate + new) * dt, t_cap)
-        if t_cap - tau < FLOW_SNAP:
-            tau, new = t_cap, 0.0
-        self.tau, self.rate = tau, new
+        the plan's joint acceleration limits allow (None: straight to rest), stays under every braking curve in
+        `caps`, and the command does not pass the first stop of those."""
+        n = max(1, math.ceil(dt / FLOW_SUB))
+        for _ in range(n if dt > 0 else 0):
+            h = dt / n
+            lo, hi = self.p.rdot_bounds(self.tau, self.rate, chassis=False)
+            if want is None:                             # an abort: all the deceleration the limits allow
+                step = lo
+            else:
+                step = min(max((want - self.rate) / h, max(lo, -FLOW_RAMP_DOWN)), min(hi, FLOW_RAMP_UP))
+            new = min(max(self.rate + step * h, 0.0), 1.0)
+            t_cap = min(c.t_stop for c in caps)
+            for _ in range(3):
+                new = min(new, min(c(self.tau + 0.5 * (self.rate + new) * h) for c in caps))
+            tau = min(self.tau + 0.5 * (self.rate + new) * h, t_cap)
+            if t_cap - tau < FLOW_SNAP:
+                tau, new = t_cap, 0.0
+            self.tau, self.rate = tau, new
 
     def piece(self, a: int, b: int) -> float:
         """Drive the motion from its rest on waypoint a to rest on waypoint b. Returns the largest measure seen.
@@ -1513,13 +1573,14 @@ class FlowDriver:
     def _piece(self, a: int, b: int) -> float:
         p, fr, g2 = self.p, self.fr, self.g2
         self.tau, self.rate, self.t_piece = p.t_leave(a), 0.0, p.t_leave(a)
-        self.lead = self.tau
-        end = p.brake_curve(p.t_arrive(b), self.tau)
-        # the waypoints inside the piece the command may have to wait before: the end of a chassis leg (mixed: until
-        # the leg has finished; full: a station, until its stop pose was read inside the accepted error)
-        gates = {d + 1: p.brake_curve(p.t_arrive(d + 1), self.tau) for d in self.drives
-                 if a <= d and d + 1 < b and (fr.mode == "mixed" or d + 1 in fr.stations)}
+        self.lead, late_row = self.tau, 0
+        end = p.brake_curve(p.t_arrive(b), self.tau, chassis=False)
+        # the waypoints inside the piece the command may have to wait before: the end of every chassis leg (_may_pass)
+        gates = {d + 1: p.brake_curve(p.t_arrive(d + 1), self.tau, chassis=False) for d in self.drives
+                 if a <= d and d + 1 < b}
         want, worst, q = fr.rate, 0.0, None
+        if p.motion(self.tau)[1] == 0.0:                 # a rest of the plan itself: its own time law starts from rest
+            self.rate = fr.rate
         now = time.time()
         last = read_at = changed_at = wait_from = now
         blocked = 0.0
@@ -1531,16 +1592,22 @@ class FlowDriver:
                             f"states come too slowly to watch a flowing motion (more than {FLOW_READ_GAP} s at the "
                             "plan's speed)")
             read_at = now
-            self.caps = [end] + [c for k, c in gates.items()
-                                 if not (k - 1 in self.done and (fr.mode == "mixed" or k - 1 in self.confirmed))]
+            if fr.mode == "full":
+                self.span = self._span()
+            self.caps = [end] + [c for k, c in gates.items() if c.t_stop >= self.tau and not self._may_pass(k)]
             if now - last > FLOW_LEAD + 0.5 * FLOW_PERIOD and self.rate > 0:
                 # the last target ran out before this request: the arms are on it, or coming to rest on it. Go on
                 # from there, from rest
-                self.late += 1
+                self.late, late_row = self.late + 1, late_row + 1
                 LOG.warning("  a request came %.0f ms after the one before, %s: the motion starts again from the last "
                             "target", (now - last) * 1e3, self.where())
                 self.tau, self.rate = self.lead, 0.0
+                if late_row >= FLOW_LATE_ROW:
+                    raise Abort(f"{late_row} requests in a row came more than {FLOW_LEAD * 1e3:.0f} ms after the one "
+                                f"before (the last {(now - last) * 1e3:.0f} ms), {self.where()}: reading the joints and "
+                                f"sending a request take too long to stream a motion every {FLOW_PERIOD * 1e3:.0f} ms")
             else:
+                late_row = 0 if self.rate > 0 else late_row
                 self._advance(now - last, want, self.caps)
             last = now
             self.chassis(q, b)
@@ -1550,23 +1617,26 @@ class FlowDriver:
                 raise Abort(f"the joints left the planned path {self.where()}: they use {occ:.2f} of the bound of the "
                             f"move to {self.segs[j].name} (abort at {ABORT_SHARE}): "
                             f"{worst_joints(self.segs[j].rows, self._off(q, j))}")
-            moving = self.rate > 0 and p.motion(self.tau)[1] > 1e-6
+            # a move with the arms still (the chassis alone under way) shows the same readings in a healthy robot
+            moving = self.rate * max(abs(v) for v, _, _ in p.rows(self.tau)[:len(COMMANDED)]) > STILL_SPEED
             if q != before or not moving or blocked:
                 changed_at = now
             elif now - changed_at >= FROZEN:
                 raise Abort(f"the joint readings have not changed at all for {now - changed_at:.2f} s {self.where()}, "
                             "while the arms are commanded to move: the joint states are frozen (or no joint moves); "
                             "the posture is not known")
-            want = fr.rate * min(1.0, max(FLOW_MIN_RATE, 1.0 - (1.0 - FLOW_MIN_RATE) * (occ - FLOW_SLOW_SHARE)
+            # slower while the joints use much of the bound, or lag so far along the path that the next corner
+            # would take them there
+            use = occ + self.corner_ahead(s_m, b)
+            want = fr.rate * min(1.0, max(FLOW_MIN_RATE, 1.0 - (1.0 - FLOW_MIN_RATE) * (use - FLOW_SLOW_SHARE)
                                           / (ABORT_SHARE - FLOW_SLOW_SHARE)))
             if fr.mode == "full":
-                arm, cha = self.lags(s_m)
-                apart = cha - arm                         # above 0: the chassis is behind the arms
+                arm, cha, apart = self.lags(s_m)          # apart above 0: the chassis is behind the arms
                 if abs(apart) > FLOW_LAG_ABORT * fr.lag:
-                    raise Abort(f"arms and chassis are {abs(apart):.2f} s of plan time apart {self.where()} (the "
-                                f"{'chassis' if apart > 0 else 'arms'} behind: arms {arm:+.2f} s, chassis {cha:+.2f} s "
-                                f"behind the command): the plan was checked for {fr.lag:g} s, and the run aborts at "
-                                f"{FLOW_LAG_ABORT:g} of that")
+                    raise Abort(f"arms and chassis are {abs(apart):.2f} s of plan time apart across a waypoint "
+                                f"{self.where()} (the {'chassis' if apart > 0 else 'arms'} behind; against the command "
+                                f"the arms are {arm:+.2f} s and the chassis {cha:+.2f} s behind): the plan was checked "
+                                f"for {fr.lag:g} s, and the run aborts at {FLOW_LAG_ABORT:g} of that")
                 want *= min(1.0, max(0.0, (FLOW_LAG_STOP * fr.lag - apart) / ((FLOW_LAG_STOP - FLOW_LAG_SLOW) * fr.lag)))
             if self.tau >= end.t_stop and self.rate == 0.0:
                 break
@@ -1587,7 +1657,7 @@ class FlowDriver:
         end = p.posture(p.S[b])
         rows = self.segs[b - 1].rows + (self.segs[b].rows if b < self.fr.last else ())
         worst, arrived, t0 = 0.0, None, time.time()
-        self.caps = [p.brake_curve(self.tau, self.tau)]
+        self.caps = [p.brake_curve(self.tau, self.tau, chassis=False)]
         while True:
             now = time.time()
             q = g2.read()
@@ -1631,12 +1701,12 @@ class FlowDriver:
             if self.rate <= 0.0:
                 return ""
             t0 = last = time.time()
-            s0, caps = p.s_at(self.tau), self.caps or [p.brake_curve(p.duration)]
+            s0, caps = p.s_at(self.tau), self.caps or [p.brake_curve(p.duration, chassis=False)]
             while self.rate > 0.0 and time.time() - t0 < FLOW_BRAKE_TIMEOUT:
                 time.sleep(FLOW_PERIOD)
                 now = time.time()
                 dt, last = min(now - last, FLOW_LEAD), now
-                self._follow(dt, max(0.0, self.rate + p.rdot_bounds(self.tau, self.rate)[0] * dt), caps)
+                self._advance(dt, None, caps)
                 try:
                     q = g2.read()
                 except BaseException:
@@ -1807,15 +1877,33 @@ def dry_run(plan: ScoopPlan, steps: list[Step], vmax: float, every: list[Step]) 
 
 
 FLOW_WARNINGS = (
-    "A flowing plan has run on the FAKE robot only. --execute on it is refused until the questions below are "
-    "answered on the robot.",
+    "A flowing plan has run on the FAKE robot only. --execute on it is refused until the questions listed "
+    "here are answered on the robot.",
     "At speed the runner cannot keep a joint that stops by itself inside the bound: it slows the motion when the "
     "joints use much of the bound and brakes along the path above the abort limit, and both take time. Start slow "
     "(--speed 0.05): the whole motion is then scaled down, on the same path.",
-    "The acceleration limits the time scale is changed inside are those of the joints and of the chassis. The "
+    "The acceleration limits the time scale is changed inside are those of the joints (the chassis runs each leg "
+    "as one relative_move with the controller's own speed profile). The "
     "limit on the lip of a loaded scoop is kept by the plan's own timing; a change of the time scale adds (rate of "
     "change x lip speed) to it, which the runner cannot compute (it has no model of the robot).",
 )
+
+
+def flow_braked(plan: ScoopPlan, fr: FlowRun) -> list[str]:
+    """The chassis leg ends of this run where the plan does not rest and the runner may bring the arms to rest:
+    every one in mixed mode (the arms pass only when the leg has finished), the stations in full flow. With the
+    fastest joint there and how long before it the brake begins, in plan time."""
+    p, out = fr.path, []
+    for d in range(fr.first, fr.last):
+        k = d + 1
+        if plan.segs[d].kind == "arm" or (fr.mode == "full" and k not in fr.stations):
+            continue
+        curve = p.brake_curve(p.t_arrive(k), p.t_leave(fr.first), chassis=False)
+        if not curve.rest:
+            fastest = max(abs(v) for v, _, _ in p.rows(p.t_arrive(k) - 1e-6, False))
+            out.append(f"{p.names[k]} (joints up to {fastest:.2f} rad/s, braked in the last "
+                       f"{p.t_arrive(k) - curve.ts[0]:.2f} s of plan time)")
+    return out
 
 
 def flow_piece_line(plan: ScoopPlan, fr: FlowRun, a: int, b: int) -> str:
@@ -1874,10 +1962,16 @@ def flow_dry_run(plan: ScoopPlan, fr: FlowRun, vmax: float, every: list[Step], s
     if fr.mode == "mixed" and inner:
         LOG.info("Inside a run the arms pass the end of a chassis leg only when that leg has finished; while it has "
                  "not, they brake to rest there along the path: %s", ", ".join(inner))
-        LOG.info("The chassis stops at those ends are %s.", "read by --pose-call and must be inside the accepted "
-                 "error, or the run aborts" if fr.mode == "full" or False else
-                 "NOT confirmed by the operator (the motion does not rest there); with --pose-call they are read "
-                 "and a stop outside the accepted error aborts the run")
+        LOG.info("The chassis stops at those ends are NOT confirmed by the operator (the motion does not rest "
+                 "there); with --pose-call they are read and a stop outside the accepted error aborts the run.")
+    braked = flow_braked(plan, fr)
+    if braked:
+        LOG.info("NOT KEPT by a stop the plan did not plan: the plan passes these chassis leg ends with the arms "
+                 "moving, and the runner brakes the arms to rest there (inside the joint acceleration limits, on the "
+                 "checked path) until it may go on: %s. The limit on the lip acceleration of a loaded scoop is kept "
+                 "by the plan's own timing only; a brake this short can be outside it where a scoop is loaded (the runner has no model to compute it). Planner "
+                 "change that removes this: make these waypoints rests of the plan (timing.flow.stops).",
+                 "; ".join(braked))
     LOG.info("Chassis pose error the plan accepts (the arm moves at a stop were checked only inside it):")
     for line in stops(plan, steps, every):
         LOG.info("  %s", line)
@@ -1949,7 +2043,7 @@ def run_flow(g2: ScoopG2, plan: ScoopPlan, fr: FlowRun, every: list[Step], pose:
             at = f"before {run} was sent"
             LOG.info(flow_piece_line(plan, fr, a, b))
             if plunge is not None and a <= plunge < b:
-                _require(input(f"  This run PLUNGES into the product ({plan.segs[plunge].name}) without another stop. "
+                _require(input(f"  This run holds the FIRST PLUNGE into the product ({plan.segs[plunge].name}) and does not stop before it. "
                                f"Type {DIG_PHRASE}: "), DIG_PHRASE)
             elif not no_step:
                 input("  Enter = send this run (E-STOP to stop it), Ctrl-C = abort before sending ")

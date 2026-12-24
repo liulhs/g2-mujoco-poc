@@ -27,6 +27,7 @@ STILL = 1e-6               # as sim/flow.py
 RDOT_MAX = 10.0            # 1/s: the fastest change of the time scale, where no limit of the plan says less
 ACCEL_SHARE = 0.985        # the time scale is changed inside this share of the plan's acceleration limits
 BRAKE_SHARE = 0.95         # a braking curve is laid out for this share, so that following it in steps stays inside
+REST_SDOT = 1e-6           # rad/s of path speed under which the plan is at rest
 BRAKE_STEP = 0.004         # s of plan time, the grid of a braking curve
 LIMIT_KEYS = ("joint_v", "body_v", "joint_a", "lin_v", "lin_a", "yaw_v", "yaw_a")
 
@@ -264,13 +265,15 @@ class FlowPath:
         return self.t_arrive(k) + self.hold(k)
 
     # ---- speeds and accelerations of the planned motion ------------------------------------------------------------
-    def rows(self, t: float) -> list[tuple[float, float, float]]:
-        """(speed, acceleration, acceleration limit) at plan time t of every joint, then of the chassis along its
-        line and about its axis, as the plan drives them."""
+    def rows(self, t: float, chassis: bool = True) -> list[tuple[float, float, float]]:
+        """(speed, acceleration, acceleration limit) at plan time t of every joint, then (chassis=True) of the
+        chassis along its line and about its axis, as the plan drives them."""
         s, sd, sdd = self.motion(t)
         _, _, dq, db, ddq, ddb = self.at_s(s)
         lim = self.limits
         out = [(d * sd, dd * sd * sd + d * sdd, lim["joint_a"]) for d, dd in zip(dq, ddq)]
+        if not chassis:
+            return out
         lin1 = math.hypot(db[0], db[1])
         if lin1 > 1e-12:                               # the chassis moves along one line: a scalar along it
             lin2 = (db[0] * ddb[0] + db[1] * ddb[1]) / lin1
@@ -300,28 +303,37 @@ class FlowPath:
         return out
 
     # ---- time scaling ----------------------------------------------------------------------------------------------
-    def rdot_bounds(self, t: float, r: float, share: float = ACCEL_SHARE) -> tuple[float, float]:
-        """The range (lo <= 0 <= hi) of dr/dt at plan time t and time scale r that keeps every joint and the
-        chassis inside `share` of the plan's acceleration limits: |r^2 * a + dr/dt * v| <= limit."""
+    def rdot_bounds(self, t: float, r: float, share: float = ACCEL_SHARE, chassis: bool = True) -> tuple[float, float]:
+        """The range (lo <= 0 <= hi) of dr/dt at plan time t and time scale r that keeps every joint, and the
+        chassis when it is driven by the same time scale (chassis=True), inside `share` of the plan's acceleration
+        limits: |r^2 * a + dr/dt * v| <= limit."""
         lo, hi = -RDOT_MAX, RDOT_MAX
-        for v, a, limit in self.rows(t):
+        for v, a, limit in self.rows(t, chassis):
             if abs(v) < 1e-9:
                 continue
             x, y = (-share * limit - r * r * a) / v, (share * limit - r * r * a) / v
             lo, hi = max(lo, min(x, y)), min(hi, max(x, y))
         return min(lo, 0.0), max(hi, 0.0)
 
-    def brake_curve(self, t_stop: float, t_from: float = 0.0) -> "BrakeCurve":
+    def brake_curve(self, t_stop: float, t_from: float = 0.0, chassis: bool = True) -> "BrakeCurve":
         """The highest time scale at each plan time before t_stop from which the motion can still be brought to
-        rest AT t_stop inside the acceleration limits (d(r^2)/d tau = 2 dr/dt, integrated backwards)."""
+        rest AT t_stop inside the acceleration limits (d(r^2)/d tau = 2 dr/dt, integrated backwards). Where the
+        plan itself rests at t_stop its own time law brings the motion to rest there at any time scale: the curve
+        is 1 up to the stop."""
+        if self.motion(t_stop)[1] <= REST_SDOT:
+            return BrakeCurve([t_stop], [1.0], rest=True)
         ts, xs = [t_stop], [0.0]
         t, x = t_stop, 0.0
         while x < 1.0 and t > t_from:
             t_prev = max(t - BRAKE_STEP, t_from)
             step = t - t_prev
-            # the range depends on r: once with the r of the later point, once with the r that gives; the lower counts
-            first = x - 2.0 * self.rdot_bounds(t_prev, math.sqrt(x), BRAKE_SHARE)[0] * step
-            second = x - 2.0 * self.rdot_bounds(t_prev, math.sqrt(min(first, 1.0)), BRAKE_SHARE)[0] * step
+            # The range depends on r, and the plan's accelerations jump where a corner begins: the deceleration of
+            # a step is the least of what its two ends allow (just inside it), with the r of the later point and
+            # with the r that gives.
+            ends = (t_prev + 1e-9, t - 1e-9)
+            first = x - 2.0 * max(self.rdot_bounds(e, math.sqrt(x), BRAKE_SHARE, chassis)[0] for e in ends) * step
+            r = math.sqrt(min(first, 1.0))
+            second = x - 2.0 * max(self.rdot_bounds(e, r, BRAKE_SHARE, chassis)[0] for e in ends) * step
             t, x = t_prev, min(first, second)
             ts.append(t)
             xs.append(min(x, 1.0))
@@ -331,11 +343,13 @@ class FlowPath:
 class BrakeCurve:
     """r(tau) of a braking curve: 1 before it begins, 0 at and after its stop."""
 
-    def __init__(self, ts: list[float], xs: list[float]) -> None:
-        self.ts, self.xs = ts, xs
+    def __init__(self, ts: list[float], xs: list[float], rest: bool = False) -> None:
+        self.ts, self.xs, self.rest = ts, xs, rest
         self.t_stop = ts[-1]
 
     def __call__(self, t: float) -> float:
+        if self.rest:
+            return 1.0
         if t >= self.t_stop:
             return 0.0
         if t <= self.ts[0]:

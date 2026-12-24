@@ -1126,8 +1126,8 @@ def test_a_rest_added_after_planning_is_refused(tmp_path: Path) -> None:
 
 
 def test_a_flowing_plan_is_refused_whatever_else_it_says(tmp_path: Path) -> None:
-    """plan_scoop.py --flow: one motion through the waypoints. The runner stops at every waypoint, so it must not
-    take such a plan, with or without the older smooth mark."""
+    """A plan marked as flowing whose timing.flow the runner cannot read as one flowing motion is refused, with or
+    without the older smooth mark (what a readable one needs: test_run_scoop_flow.py)."""
     for k, timing in enumerate((dict(smooth=True, flow=dict(runs=[])), dict(flow=dict(runs=[])))):
         plan = _doc(tmp_path, edit=lambda d, timing=timing: d.update(timing=timing), name=f"flow{k}.json")
         with pytest.raises(rp.Abort, match="one flowing motion"):
