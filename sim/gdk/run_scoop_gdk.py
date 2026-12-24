@@ -61,7 +61,11 @@ REFUSED until the questions in FLOW_QUESTIONS are answered on the robot (FLOW_AN
   FLOW_TRAIL ago; inside a rounded corner the neighbouring move's line counts too, and the smaller measure is
   taken. The corner itself uses up to 0.2 of the bound and nothing is subtracted for it. Above ABORT_SHARE: abort.
 - An abort brakes ALONG the planned path (the largest deceleration inside the acceleration limits) and cancels
-  the chassis task at once; then the arms are asked to hold.
+  the chassis task at once. Once a flowing run has sent a request, every way out of it (abort, Ctrl-C, error; in
+  motion or at rest, in a hold, at a pose check, between two runs) ends with ONE hold at the last target on the
+  planned path, never at a joint reading: nobody can tell whether a reading after a flowing motion is fresh, and
+  a stale one is behind the arms and out of step. The message says how far the last reading is from that target.
+  Before the first flowing request the abort is the one of other plans.
 - --flow mixed (the default, the first mode meant for a robot): the motion rests at every stop of the plan, and at
   the chassis stops before arm work (the bin, the hopper), where the stop pose is confirmed as for other plans
   (POSE-OK, or --pose-call) and DIG is typed before the run that plunges. --execute needs --pose-call in this
@@ -1085,7 +1089,7 @@ class ScoopG2(rp.G2):
         self.legs_started = 0                                # chassis legs this run has started
         self.leg_running = False
         self.braked = ""                                     # what an abort in a flowing run did before stop()
-        self.keep_path_hold = ""                             # why the joint readings during that brake were not fresh
+        self.flow_target: tuple[float, ...] | None = None    # the last target of a flowing run (stop() holds there)
         super().__init__(gdk)
 
     def read(self) -> tuple[float, ...]:
@@ -1144,29 +1148,56 @@ class ScoopG2(rp.G2):
         return old_id
 
     def stop(self) -> str:
-        """What every abort does: ask the arms to hold where they are measured (the last good reading if a new
-        one fails) and cancel the chassis task. Returns what was done, for the message. Nothing is sent when this
-        run has not asked for any motion yet. An abort in a flowing run has braked the arms along the path before
-        (FlowDriver.brake); that is said first. When the joint readings during that brake were not fresh (frozen,
-        not finite, not to be had), no hold at a reading is sent: the arms are somewhere on the path near the
-        braked command, and a stale reading is where they were, behind them and out of step."""
-        if self.braked:
-            return f"{self.braked} {self._stop(self.keep_path_hold)}"
-        return self._stop()
+        """What every abort does. Returns what was done, for the message. Nothing is sent when this run has not
+        asked for any motion yet.
 
-    def _stop(self, keep: str = "") -> str:
+        Stop-and-go plans, and a flowing plan before its first flowing request: ask the arms to hold where they are
+        measured (the last good reading if a new one fails) and cancel the chassis task.
+
+        Once a flowing run has sent a request (flow_target), EVERY way out ends with a hold at the last target on
+        the planned path: an abort, Ctrl-C or an error, in motion (FlowDriver.brake has brought the target to rest
+        along the path first) or at rest, in a hold, at a pose check, between two runs. No hold at a joint reading
+        is sent: after a flowing motion nobody can tell whether a reading is fresh, and a stale one is where the
+        arms were, behind them and out of step. How far the last reading is from the target is said instead."""
+        if self.flow_target is None:
+            return self._stop()
+        try:
+            self.send(self.flow_target, (HOLD_SPEED,) * len(COMMANDED), 2.0, "g2_scoop:HOLD on the path")
+            done = ("The arms were asked to hold at the last target on the planned path (after a flowing motion no "
+                    "hold at a joint reading is sent: a reading may be stale).")
+        except BaseException as exc:
+            done = (f"The hold request at the last target on the planned path FAILED ({type(exc).__name__}: {exc}); "
+                    "that target is still the last request the arms have.")
+        try:
+            q, source = self.read(), "The joint reading taken now"
+        except BaseException:
+            q, source = self.last_good, "A new joint reading could not be had; the last good one"
+        if q is None:
+            done += " There is no joint reading to compare with it."
+        else:
+            e = [x - y for x, y in zip(q, self.flow_target)]
+            order = sorted(range(len(e)), key=lambda i: -abs(e[i]))[:3]
+            done += (f" {source} is up to {max(abs(x) for x in e):.4f} rad from that target ("
+                     + ", ".join(f"{COMMANDED[i]} {e[i]:+.4f}" for i in order) + "): if the reading is true and "
+                     "does not go to 0, that joint is blocked and still pressed toward the target with this error "
+                     "(hardware E-STOP); it may also be a stale reading.")
+        return f"{self.braked} {done} {self._chassis_stop()}".strip()
+
+    def _chassis_stop(self) -> str:
+        if self.legs_started:
+            self.cancel_chassis()
+            return ("The chassis task was cancelled." if self.leg_running
+                    else "A chassis cancel was sent too (no leg of this run was under way).")
+        return "No chassis leg had been started in this run."
+
+    def _stop(self) -> str:
         if not self.commanded:
             return "No motion had been requested in this run, so nothing was sent to the robot."
-        q = None
-        if not keep:
-            try:
-                q, source = self.read(), "the posture measured now"
-            except BaseException:
-                q, source = self.last_good, "the last good joint reading (a new one could not be had)"
-        if keep:
-            done = (f"NO hold at a measured posture was sent, because {keep}: the last request to the arms stays "
-                    "the hold at the braked command on the planned path.")
-        elif q is None:
+        try:
+            q, source = self.read(), "the posture measured now"
+        except BaseException:
+            q, source = self.last_good, "the last good joint reading (a new one could not be had)"
+        if q is None:
             done = "NO hold request could be sent: there is no joint reading at all."
         else:
             try:
@@ -1174,13 +1205,7 @@ class ScoopG2(rp.G2):
                 done = f"The arms were asked to hold at {source}."
             except BaseException as exc:
                 done = f"The hold request FAILED ({type(exc).__name__}: {exc})."
-        if self.legs_started:
-            self.cancel_chassis()
-            done += (" The chassis task was cancelled." if self.leg_running
-                     else " A chassis cancel was sent too (no leg of this run was under way).")
-        else:
-            done += " No chassis leg had been started in this run."
-        return done
+        return f"{done} {self._chassis_stop()}"
 
     def settle(self, step: Step) -> None:
         """Bring the joints from within the plan's bound of the first posture onto it."""
@@ -1591,6 +1616,7 @@ class FlowDriver:
             extra = max(0.0, self.behind[i] - FLOW_NOISE) / FLOW_LEAD if q is not None else 0.0
             vel.append(min(max(abs(x - y) / FLOW_LEAD + extra, STILL_SPEED), self.vmax))
         t0 = time.time()
+        self.g2.flow_target = target       # from here on every way out of the run holds on the path (ScoopG2.stop)
         if self.vel_was is not None:      # a velocity changes no faster than the plan's joint acceleration limit
             step = self.a_max * max(t0 - self.vel_was[0], FLOW_PERIOD)
             vel = [min(max(v, w - step), w + step) for v, w in zip(vel, self.vel_was[1])]
@@ -1731,10 +1757,13 @@ class FlowDriver:
         end = p.posture(p.S[b])
         rows = self.segs[b - 1].rows + (self.segs[b].rows if b < self.fr.last else ())
         worst, arrived, t0 = 0.0, None, time.time()
+        moved = self.q_seen                  # the last reading while the target moved
+        same = moved is not None
         self.caps = [p.brake_curve(self.tau, self.tau, chassis=False)]
         while True:
             now = time.time()
             q = g2.read()
+            same = same and q == moved
             busy = self.leg is not None
             self.chassis(q, b)
             occ, _, j = self.occupancy(q, a, b)
@@ -1758,6 +1787,10 @@ class FlowDriver:
                 if not legs_done:
                     raise Abort(f"the chassis leg that ends on {p.names[b]} did not finish (or was never started: the "
                                 f"joints were not inside its bound) {now - t0:.0f} s after the arms came to rest there")
+                if same:
+                    raise Abort(f"the joint readings have not changed at all since the target was still moving, "
+                                f"{now - t0:.1f} s ago, and are off the rest posture on {p.names[b]} "
+                                f"({worst_joints(rows, e)}): the joint states are frozen; the posture is not known")
                 raise Abort(f"the joints do not come to rest on {p.names[b]}, {now - t0:.1f} s after the command did: "
                             f"there they use {measure(rows, e):.2f} of the bound of the moves that meet there "
                             f"({ARRIVE_SHARE} is needed: {worst_joints(rows, e)})")
@@ -1768,7 +1801,7 @@ class FlowDriver:
     def brake(self) -> str:
         """An abort in motion: cancel the chassis task, then take the time scale to 0 as fast as the plan's
         acceleration limits allow, the command staying on the planned path and before every stop it was held
-        to; then ask the arms to hold on the path. Returns what was done, for the message."""
+        to. The hold at that last target is ScoopG2.stop's, which follows. Returns what was done, for the message."""
         g2, p = self.g2, self.p
         try:
             if g2.legs_started:
@@ -1777,7 +1810,6 @@ class FlowDriver:
                 return ""
             t0 = time.time()
             s0, caps = p.s_at(self.tau), self.caps or [p.brake_curve(p.duration, chassis=False)]
-            seen, changed, q = self.q_seen, False, None
             while self.rate > 0.0 and time.time() - t0 < FLOW_BRAKE_TIMEOUT:
                 # the law goes on from the last request, by the time that has really passed since it
                 time.sleep(max(0.0, FLOW_PERIOD - (time.time() - self.t_last)))
@@ -1791,17 +1823,10 @@ class FlowDriver:
                 self.t_last = now
                 try:
                     q = g2.read()
-                    changed, seen = changed or (seen is not None and q != seen), q
                 except BaseException:
                     q = None
                 self._request(q, "g2_scoop:flow brake")
             self.cmd = self.tau
-            g2.send(p.posture(p.s_at(self.tau)), (HOLD_SPEED,) * len(COMMANDED), 2.0, "g2_scoop:HOLD on the path")
-            # only a reading that is there and still changes says where the arms are now
-            g2.keep_path_hold = ("" if q is not None and changed else
-                                 "the joint states could not be read as the brake ended (or were not finite)"
-                                 if q is None else
-                                 "the joint readings did not change while the arms were braked (frozen or stale)")
             return (f"The arms were braked along the planned path: the command came to rest {time.time() - t0:.2f} s "
                     f"and {p.s_at(self.tau) - s0:.3f} rad of path later, {self.where()}.")
         except BaseException as exc:

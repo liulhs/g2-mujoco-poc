@@ -151,8 +151,9 @@ class FlowRobot(SimRobot):
     from which it does not move. `halt_chassis_at`: share of a leg at which the chassis stops for good."""
 
     def __init__(self, chassis: float = 1.0, lose: tuple = (), late: dict | None = None, stall: dict | None = None,
-                 coast: float = 0.0, **kw) -> None:
-        self.job = None
+                 coast: float = 0.0, read_lag: float = 0.0, **kw) -> None:
+        self.job, self.read_lag = None, 0.0
+        self.lagging = read_lag
         super().__init__(**kw)
         self.chassis, self.lose, self.late_by, self.stall, self.coast = chassis, set(lose), late or {}, stall or {}, coast
         self.flow_sent: list[tuple[float, str, tuple, tuple]] = []      # (time, detail, positions, velocities)
@@ -176,12 +177,21 @@ class FlowRobot(SimRobot):
         self._pose, self.job = list(value), None
 
     def advance(self, dt: float) -> None:
+        lag, self.read_lag = self.read_lag, 0.0        # the trace keeps the true joints
+        self._advance(dt)
+        self.read_lag = lag
+
+    def _advance(self, dt: float) -> None:
         for n, t in self.stall.items():
             if self.t >= t:
                 self.factor[n] = 0.0
         super().advance(dt)
         if self.job is not None and not self.job.get("over"):
             self.during.setdefault(self.job["n"], []).append(self.measured())
+
+    def measured(self) -> tuple[float, ...]:
+        back = round(self.read_lag / TICK)             # read_lag: the joint states are this old, but still change
+        return self.trace[-back] if back and len(self.trace) >= back else super().measured()
 
     def joint_control_request(self, req) -> int:
         if "flow" in req.detail:
@@ -612,21 +622,121 @@ def test_readings_that_stop_changing_in_a_run_abort(tmp_path: Path, monkeypatch:
         assert _run(monkeypatch, plan, robot) == 2
     assert "frozen" in caplog.text or "left the planned path" in caplog.text
     # the stale reading is where the arms WERE: no hold is sent there. The last request is the hold on the path
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+def _held_on_the_path(robot: FlowRobot, plan: Path, text: str, off: float = 2e-3) -> None:
+    """The one way out of a flowing run: the last request to the arms is ONE hold, at the last target the run sent
+    (on the planned path), never at a reading; the message says so and how far the reading is from it; and the
+    true joints come to rest there, inside the bound."""
     holds = [e for e in robot.log if e.startswith("g2_scoop:HOLD")]
-    assert holds == ["g2_scoop:HOLD on the path"] and "measured now" not in caplog.text
-    assert "NO hold at a measured posture was sent" in caplog.text and "did not change while the arms were braked" in caplog.text
-    assert "stays the hold at the braked command on the planned path" in caplog.text
-    assert max(abs(robot.q[n] - robot.target[n]) for n in rp.COMMANDED) < 2e-3 and _true_use(robot, plan) < rs.ABORT_SHARE
+    assert holds == ["g2_scoop:HOLD on the path"] and [e for e in robot.log if e.startswith("g2_scoop")][-1] == holds[0]
+    assert tuple(robot.target[n] for n in rp.COMMANDED) == robot.flow_sent[-1][2]
+    assert "hold at the last target on the planned path" in text and "measured now" not in text
+    assert "rad from that target (idx" in text and "hardware E-STOP" in text
+    robot.advance(3.0)
+    assert max(abs(robot.q[n] - robot.target[n]) for n in rp.COMMANDED) < off and _true_use(robot, plan) < rs.ABORT_SHARE
 
 
-def test_an_abort_with_fresh_readings_still_holds_at_the_measured_posture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                                                         caplog: pytest.LogCaptureFixture) -> None:
+def test_an_abort_with_healthy_readings_holds_on_the_path_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                              caplog: pytest.LogCaptureFixture) -> None:
     plan, robot = _flow_doc(tmp_path), FlowRobot()
     _interrupt(monkeypatch, _in_corner(3))
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 130
-    holds = [e for e in robot.log if e.startswith("g2_scoop:HOLD")]
-    assert holds == ["g2_scoop:HOLD on the path", "g2_scoop:HOLD"] and "hold at the posture measured now" in caplog.text
+    assert "braked along the planned path" in caplog.text
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+def test_frozen_readings_then_late_requests_abort_at_rest_and_hold_on_the_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """The time scale is 0 when the abort comes (the late requests put it there), so nothing is braked; the stale
+    reading is far behind the true joints and must not be held."""
+    plan = _flow_doc(tmp_path)
+    robot = FlowRobot(late={n: 0.08 for n in range(300, 306)})
+    robot.fault = dict(kind="frozen", when=lambda r: r.n_flow >= 292)
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
+    assert "requests in a row came" in caplog.text and "braked along" not in caplog.text
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+def test_readings_frozen_just_before_a_rest_are_named_and_the_hold_is_on_the_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    plan = _flow_doc(tmp_path)
+    path = rs.load_scoop_plan(plan).flow
+    seen = []
+
+    def near_the_rest(r) -> bool:           # 0.2 s before the first run's target rests on DRIVE_TO_BIN
+        seen.append(r.t)
+        return r.t > 2.0 + path.t_arrive(1) - 0.2
+    robot = FlowRobot(fault=dict(kind="frozen", when=near_the_rest))
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
+    assert "the joint states are frozen" in caplog.text and "do not come to rest" not in caplog.text
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+def test_a_reading_that_lags_but_still_changes_is_not_held_either(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                  caplog: pytest.LogCaptureFixture) -> None:
+    plan, robot = _flow_doc(tmp_path), FlowRobot()
+    real = rs.FlowDriver._request
+
+    def request(self, q, detail):           # from the middle of the back-off leg the joint states are 0.4 s old
+        if _mid_leg(5)(self):
+            robot.read_lag = 0.4
+        return real(self, q, detail)
+    monkeypatch.setattr(rs.FlowDriver, "_request", request)
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
+    assert robot.read_lag == 0.4
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+@pytest.mark.parametrize("where", ["a rest", "a hold", "between two runs"])
+def test_every_other_way_out_of_a_flowing_run_holds_on_the_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                caplog: pytest.LogCaptureFixture, where: str) -> None:
+    plan, robot = _flow_doc(tmp_path), FlowRobot()
+    if where == "a rest":                    # Ctrl-C while the target rests on a waypoint and the joints settle
+        real, n = rs.FlowDriver._request, []
+
+        def request(self, q, detail):
+            n.append(detail)
+            if "flow rest" in detail and "HOVER" not in detail and sum("flow rest" in d for d in n) > 3 and len(n) > 400:
+                raise KeyboardInterrupt
+            return real(self, q, detail)
+        monkeypatch.setattr(rs.FlowDriver, "_request", request)
+    elif where == "a hold":                  # in the rest the plan asks for at the end of the tip
+        def rest(self, step):
+            raise KeyboardInterrupt
+        monkeypatch.setattr(rs.ScoopG2, "rest", rest)
+    else:                                    # after the first run, before the next is sent
+        real_ok, calls = rs.ScoopG2.check_ok, []
+
+        def check_ok(self):
+            calls.append(1)
+            if robot.flow_sent:
+                raise rp.Abort("the robot reports a fault")
+            return real_ok(self)
+        monkeypatch.setattr(rs.ScoopG2, "check_ok", check_ok)
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") in (2, 130)
+    assert robot.flow_sent and "braked along" not in caplog.text
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+def test_before_the_first_flowing_request_an_abort_is_the_one_of_other_plans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                             caplog: pytest.LogCaptureFixture) -> None:
+    """The settle onto the first posture has been requested, no flowing request yet: main's hold at the reading."""
+    plan, robot = _flow_doc(tmp_path), FlowRobot()
+
+    def check_ok(self):
+        raise rp.Abort("the robot reports a fault")
+    monkeypatch.setattr(rs.ScoopG2, "check_ok", check_ok)
+    robot.q[R1] += 0.004                     # off the first posture: the settle is requested
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before", start=False) == 2
+    assert not robot.flow_sent and "on the planned path" not in caplog.text
 
 
 @pytest.mark.parametrize("late, said", [
@@ -667,9 +777,8 @@ def test_a_bad_joint_reading_in_a_run_brakes_without_readings(tmp_path: Path, mo
     plan, robot = _flow_doc(tmp_path), FlowRobot(fault=dict(kind=kind, joint=R1, when=lambda r: r.t > 3.5))
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot) == 2
-    assert "braked along the planned path" in caplog.text and "NO hold at a measured posture was sent" in caplog.text
-    assert "could not be read as the brake ended" in caplog.text
-    assert [e for e in robot.log if e.startswith("g2_scoop:HOLD")] == ["g2_scoop:HOLD on the path"]
+    assert "braked along the planned path" in caplog.text and "A new joint reading could not be had" in caplog.text
+    _held_on_the_path(robot, plan, caplog.text)
     assert "cancel" in robot.log and _true_use(robot, plan) < rs.ABORT_SHARE
     assert _sent_accel(robot) <= 3.0 * 1.02 and _accel(robot) <= 3.0 * 1.25
 
@@ -787,6 +896,7 @@ def test_mixed_mode_with_a_pose_call_a_station_outside_the_accepted_error_stops_
         assert _run(monkeypatch, plan, robot, "--pose-call", "Slam.get_pose", operator=Operator(recheck="leave it")) == 2
     assert "OUTSIDE the accepted" in caplog.text and "recheck" in robot.operator.asked
     assert not any("HOVER" in d for _, d, _, _ in robot.flow_sent) and "pose" not in robot.operator.asked
+    _held_on_the_path(robot, plan, caplog.text)          # the way out at a pose check
 
 
 def test_mixed_mode_with_a_pose_call_a_leg_end_between_the_stations_is_read_too(
