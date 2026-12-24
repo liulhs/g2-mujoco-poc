@@ -27,6 +27,8 @@ the cutout sill. So:
   (up to STATE_PERIOD apart) the joints travel at most READ_SHARE of the bound; reads farther apart abort.
 - A move is done when the joints have stayed on its end posture for DWELL, within ARRIVE_SHARE of the bound of
   this move and of the next step.
+- A waypoint with hold_s (the end of a tip): after the move the arms rest on its end posture for that long,
+  watched against the move's bound, before the next step is offered. More than MAX_HOLD is refused.
 - During a chassis leg the arms must hold their posture within ABORT_SHARE of the leg's bound; this is checked
   before the leg starts, too.
 - Every joint reading is checked: a missing joint, a value that is not a finite number, or a read that raises
@@ -114,6 +116,7 @@ HOLD_SPEED = 0.05          # rad/s in the hold request of an abort
 SETTLE_TIMEOUT = 5.0       # s
 FROZEN = 0.3               # s: joint readings that do not change at all for this long, in a move under way, abort
 DWELL = 0.1                # s the joints are watched on the end posture of a move before it counts as done
+MAX_HOLD = 10.0            # s, the longest rest on a waypoint a plan may ask for (hold_s)
 POSE_ERROR_M = 0.03        # the largest chassis pose error a plan may accept at a stop (plan_scoop.py's budget)
 POSE_ERROR_DEG = 2.0
 REPLAY_TRACKING = 0.05     # rad, replay.py's own limits for REPLAY_OK
@@ -144,6 +147,7 @@ class Seg:
     dig: bool = False
     carries: bool = False                       # a scoop is loaded or in the product
     at_bound: tuple[float, float] | None = None   # deg of scoop pitch, m of lip height: the most at the bound
+    hold: float = 0.0                           # s the arms rest on the end posture before the next move (end of a tip)
 
     @property
     def phase(self) -> str:
@@ -310,6 +314,12 @@ def load_scoop_plan(path: Path) -> ScoopPlan:
                         "the runner only slows moves down")
         qa, qb = (tuple(float(w["joints"][n]) for n in COMMANDED) for w in (a, b))
         moves = any(abs(y - x) > STILL for x, y in zip(qa, qb))
+        hold = b.get("hold_s", 0.0)
+        if not (_finite(hold) and 0 <= hold <= MAX_HOLD):
+            raise Abort(f"{name}: hold_s {hold!r} is not a rest of 0 to {MAX_HOLD:g} s")
+        if hold > 0 and (b.get("kind") == "drive" or not moves):
+            raise Abort(f"{name}: a rest (hold_s) on a waypoint that no arm move ends at; the runner rests only "
+                        "after an arm move")
         rel = None
         if b.get("kind") == "drive":
             if "relative_move" not in b:
@@ -332,7 +342,7 @@ def load_scoop_plan(path: Path) -> ScoopPlan:
         segs.append(Seg(name, b.get("note", ""), kind, qa, qb, base[0], base[1], rel, rows, stop_error, float(scale),
                         bool(a.get("dig") or b.get("dig")),
                         bool(a.get("dig") or b.get("dig") or a.get("loaded") or b.get("loaded")),
-                        None if ab is None else (float(ab["pitch_deg"]), float(ab["lip_m"]))))
+                        None if ab is None else (float(ab["pitch_deg"]), float(ab["lip_m"])), float(hold)))
     return ScoopPlan(doc, segs, doc["expected_arm"], tool, bool(doc.get("layout", {}).get("measured")), path, sha,
                      _pose_error("the start", top.get("start_pose_error")))
 
@@ -830,6 +840,19 @@ class ScoopG2(rp.G2):
                 raise Abort(f"no progress {now - sent_at:.1f} s after the last waypoint, {where}: the joints do not "
                             f"come near enough to the next one to send it ({worst_joints(seg.rows, e)})")
 
+    def rest(self, step: Step) -> None:
+        """The rest a plan asks for after an arm move (hold_s, the end of a tip): nothing is sent, the joints are
+        watched on the end posture for that long, against the bound of the move that brought them there."""
+        seg = step.seg
+        t0 = time.time()
+        while time.time() - t0 < seg.hold:
+            time.sleep(POLL)
+            e = [x - y for x, y in zip(self.read(), seg.qb)]
+            dev = measure(seg.rows, e)
+            if dev > ABORT_SHARE:
+                raise Abort(f"the arms left the posture they rest on after {seg.name}: they use {dev:.2f} of the "
+                            f"move's bound (abort at {ABORT_SHARE}): {worst_joints(seg.rows, e)}")
+
     def _watch_hold(self, step: Step, when: str) -> None:
         e = [x - y for x, y in zip(self.read(), step.seg.qb)]
         dev = measure(step.seg.rows, e)
@@ -908,7 +931,8 @@ def describe(step: Step, total: int = 0) -> str:
     nr = f"{step.number}/{total} " if total else ""
     arm = f"{d.duration:5.1f}s in {d.n} waypoints {d.spacing:.4f} rad apart, {_allows(step.seg)}" if d else ""
     if step.kind == "arm":
-        return f"{nr}[arms   ] -> {step.name:18s} {arm}: {step.seg.note}"
+        rest = f", then rests {step.seg.hold:g} s" if step.seg.hold > 0 else ""
+        return f"{nr}[arms   ] -> {step.name:18s} {arm}{rest}: {step.seg.note}"
     dx, dy, dyaw = step.seg.rel
     leg = f"relative_move dx={dx:+.3f} m dy={dy:+.3f} m dyaw={math.degrees(dyaw):+6.1f} deg in {len(step.legs)} part(s)"
     if step.kind == "combo":
@@ -997,6 +1021,9 @@ def dry_run(plan: ScoopPlan, steps: list[Step], vmax: float, every: list[Step]) 
             dx, dy, dyaw = s.seg.rel
             text += (f"; chassis dx={dx:+.3f} m dy={dy:+.3f} m dyaw={math.degrees(dyaw):+.1f} deg"
                      + (" with the arms moving" if s.kind == "combo" else ""))
+        rests = sum(s.seg.hold for s in g if s.kind == "arm")
+        if rests > 0:
+            text += f"; rests {rests:g} s on the end posture"
         flags = " [in the bin]" if any(s.seg.dig for s in g) else ""
         LOG.info("  %-16s %2d move(s) %s%s", g[0].phase, len(g), text, flags)
     ds = [s.dense for s in steps if s.dense]
@@ -1178,6 +1205,9 @@ def main(argv: list[str] | None = None) -> int:
             at = f"in move {s.number} of {total} ({s.name})"
             if s.kind == "arm":
                 dev = g2.move_in_step(s)
+                if s.seg.hold > 0:
+                    at = f"in the rest after move {s.number} of {total} ({s.name})"
+                    g2.rest(s)
             elif s.kind == "combo":
                 dev = g2.combo(s)
             else:

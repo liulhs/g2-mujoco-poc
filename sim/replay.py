@@ -32,7 +32,7 @@ BASE_LIN_ACCEL = float(os.environ.get("BASE_LIN_ACCEL", "0.5"))   # m/s^2, chass
 BASE_YAW_ACCEL = float(os.environ.get("BASE_YAW_ACCEL", "1.0"))   # rad/s^2
 MIN_MOVE_TIME = 0.5     # s, shortest move
 GRIPPER_TIME = 1.0      # s per open/close
-SETTLE_TIME = 0.15      # s hold at each waypoint
+SETTLE_TIME = 0.15      # s hold at each waypoint (longer where the waypoint has hold_s)
 KP, KV = 30000.0, 2500.0  # waist/leg servo gains (stiff high-ratio actuators)
 MOTION_OUT = os.environ.get("MOTION_OUT", "")
 # SIMULATION ONLY, off by default: lead the arm servos' targets by kv / kp times the planned joint speed. Together
@@ -183,7 +183,7 @@ def schedule(wps: list[dict], joints: list[str], smooth: bool = False) -> list[t
                     gk = group_keys(dur)
             keys.extend(gk)
             t = t0 + dur
-        t += SETTLE_TIME
+        t += max(SETTLE_TIME, float(wps[j - 1].get("hold_s", 0.0)))     # a plan may ask for a longer rest (end of a tip)
         keys.append((t, qs[-1], wps[j - 1]["name"]))
         q_prev = qs[-1]
         i = j
