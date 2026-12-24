@@ -177,3 +177,73 @@ def test_a_leg_with_several_arm_postures_has_the_chassis_where_the_flow_drives_i
     assert inner == pytest.approx(want, abs=2e-5)
     W = [[w["joints"][n] for n in flow.DOFS] for w in P.wps]
     flow.Flow(W, [0.0, 0.01, 0.0], flow.chassis_legs(P.wps))                    # accepted: one leg, the waypoint on it
+
+
+def _above(rig, here, ahead=0.86, z=1.34, pitch=-30.0):
+    """Arm joints of a posture with the scoops higher and nose down, as over a bin."""
+    base = {n: here[n] for n in ik.BASE}
+    q = rig.solve_arms(base, ps.rel_targets(rig, base, ahead, z, dict(r=pitch, l=pitch)), here, Ctx())
+    return {n: q[n] for n in ik.BODY + ik.ARM_L + ik.ARM_R + ik.HEAD}
+
+
+def test_a_leg_with_moving_arms_must_leave_the_runner_room(rig, carry, monkeypatch):
+    asked = []
+    share = [0.9]
+
+    def steady_share(rigs, qa, qb, ctx_for, combo):
+        asked.append((qa, qb, combo))
+        return share[0]
+
+    monkeypatch.setattr(sync_margin, "steady_share", steady_share)
+    P = _planner(rig, carry, bends=())
+    here = P.q()
+    pose = ps.base_q((ps.START[0] - 6.0, ps.START[1], 0.0))
+    arms = {n: here[n] for n in ik.BODY + ik.ARM_L + ik.ARM_R + ik.HEAD}
+    arms[R4], arms[L4] = here[R4] - 0.2, here[L4] + 0.2
+    assert P.combo("BACK", "", pose, Ctx(), arms, "BEND") and not asked          # without --flow: nothing is asked
+    monkeypatch.setattr(ps, "FLOW", True)
+    P = _planner(rig, carry, bends=())
+    assert not P.combo("BACK", "", pose, Ctx(), arms, "BEND")                    # the checks pass, the bound is too tight
+    assert [w["name"] for w in P.wps] == ["CARRY"] and P.ok
+    qa, qb, combo = asked[-1]
+    assert combo and qa == here and qb[R4] == round(arms[R4], 5) and qb["base_x"] == round(pose["base_x"], 5)
+    assert not P.flow_leg("BACK", "", pose, Ctx(), [{**here, R4: here[R4] - 0.1, L4: here[L4] + 0.1}, arms], "BEND")
+    assert [w["name"] for w in P.wps] == ["CARRY"]
+    share[0] = sync_margin.ABORT_SHARE                                           # just inside
+    assert P.combo("BACK", "", pose, Ctx(), arms, "BEND")
+    assert [w["name"] for w in P.wps] == ["CARRY", "BACK"]
+
+
+def test_a_leg_over_the_wall_raises_and_lowers_the_scoops_away_from_the_bin(rig, carry, monkeypatch):
+    monkeypatch.setattr(ps, "FLOW", True)
+    asked = []
+    monkeypatch.setattr(sync_margin, "steady_share", lambda rigs, qa, qb, ctx_for, combo: asked.append(1) or 0.3)
+    P = _planner(rig, carry, bends=())
+    P.carry_arms = {n: P.q()[n] for n in ik.BODY + ik.ARM_L + ik.ARM_R + ik.HEAD}
+    here = P.q()
+    up = _above(rig, here)
+    tools = rig.tool["r"] + rig.tool["l"]
+
+    def low(q):
+        rig.set(q)
+        return rig.low_point(tools)
+
+    assert low({**here, **up}) > low(here) + 0.1
+    pose = ps.base_q((ps.START[0] + 6.0, ps.START[1], 0.0))
+    assert P.over_wall("IN", "", pose, Ctx(), up, "ABOVE", to_bin=True)
+    assert [w["name"] for w in P.wps] == ["CARRY", "IN~1", "IN"] and all(w.get("chassis_leg") == "IN" for w in P.wps[1:])
+    assert len(asked) == 2                                                       # each piece of the leg was asked about
+    via, end = P.wps[1]["joints"], P.wps[2]["joints"]
+    assert low(via) >= low(end) - 0.005                                          # raised on the first piece of the leg,
+    assert here["base_x"] + 0.01 < via["base_x"] < pose["base_x"] - 0.01           # with the chassis still on its way
+    W = [[w["joints"][n] for n in flow.DOFS] for w in P.wps]
+    flow.Flow(W, [0.0, 0.01, 0.0], flow.chassis_legs(P.wps))                    # one leg, the posture on it
+    # and away from the bin: the scoops stay up for the first piece
+    assert P.over_wall("OUT", "", ps.base_q((ps.START[0], ps.START[1], 0.0)), Ctx(), P.carry_arms, "CARRY_AGAIN")
+    assert [w["name"] for w in P.wps][3:] == ["OUT~1", "OUT"]
+    assert low(P.wps[3]["joints"]) >= low(end) - 0.005 and low(P.wps[4]["joints"]) < low(end) - 0.1
+    # no posture leaves the runner room: nothing is added
+    monkeypatch.setattr(sync_margin, "steady_share", lambda *a: 0.9)
+    P2 = _planner(rig, carry, bends=())
+    assert not P2.over_wall("IN", "", pose, Ctx(), up, "ABOVE", to_bin=True)
+    assert [w["name"] for w in P2.wps] == ["CARRY"] and P2.ok

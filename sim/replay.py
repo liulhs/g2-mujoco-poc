@@ -261,7 +261,9 @@ def target_at(keys: list, t: float) -> tuple[np.ndarray, str]:
 
 def flow_of(doc: dict) -> "flow.Flow | None":
     """The one flowing motion of a plan made with plan_scoop.py --flow (None for any other plan). Refused when the
-    plan was made for limits above the ones this replay drives every other plan with."""
+    plan was made for limits above the ones this replay drives every other plan with, and when the motion the plan
+    stores (the speeds on its grid) is above the limits the plan itself names: the limits are what the plan says,
+    the stored speeds are what gets driven."""
     fl = doc.get("timing", {}).get("flow")
     if not fl:
         return None
@@ -270,7 +272,13 @@ def flow_of(doc: dict) -> "flow.Flow | None":
     above = {k: (fl["limits"].get(k), v) for k, v in mine.items() if not fl["limits"].get(k, np.inf) <= v + 1e-9}
     if above:
         raise SystemExit(f"the plan's flowing motion was made for limits above this replay's (plan, replay): {above}")
-    return flow.Flow.from_doc(doc)
+    F = flow.Flow.from_doc(doc)
+    reached = flow.peaks(F)
+    over = flow.above(reached, fl["limits"])
+    if over:
+        raise SystemExit("the motion stored in the plan is above the limits the plan names (reached, limit): "
+                         f"{ {k: (v, fl['limits'][k]) for k, v in over.items()} }")
+    return F
 
 
 def flow_report(F: "flow.Flow", doc: dict, t: np.ndarray, qpos: np.ndarray, bowls: np.ndarray, names: list[str]) -> dict:
