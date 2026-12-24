@@ -219,6 +219,7 @@ def test_true_distances_at_the_corners_of_the_bound_next_to_the_head(monkeypatch
     pe = sm.POSE_ERRORS[0]
     corner = np.array([RAISE_CORNER.get(n, 0.0) * 1e-3 for n in sm.JOINTS])
     monkeypatch.setattr(sm, "DESCENTS", 0)                                      # the earlier search: no walk
+    monkeypatch.setattr(sm, "PAIR_WALKS", False)
     before = sm.bound(rig, RAISE_FROM, RAISE_TO, Ctx(), pose_error=pe)
     assert before["least"]["distance_m"] > before["least"]["floor_m"]           # it found nothing under the floor ...
     spare, pair = _least_at_the_corners(rig, RAISE_TO, before["rows"])
@@ -235,12 +236,61 @@ def test_true_distances_at_the_corners_of_the_bound_next_to_the_head(monkeypatch
         assert spare >= 0.0, (t, spare, pair)
         spare, where = _true_least(rig, q, b["rows"], pe, seed=int(t * 100))
         assert spare >= 0.0, (t, spare, where)
-    # stricter only: nothing the new bound allows was outside the earlier one
-    rng = np.random.default_rng(3)
-    for _ in range(300):
-        e = rng.normal(size=len(sm.JOINTS)) * (rng.random(len(sm.JOINTS)) < 0.5)
-        if np.any(e):
-            assert sm.measure(b["rows"], e) >= sm.measure(before["rows"], e) * (1.0 - 1e-9)
+    # What holds is the floors, not the rows: after a cut the rows are merged down differently, and a deviation
+    # inside the new bound may use more than 1 of an earlier row (seen: 1.124 on this move). Nothing is asserted
+    # about that.
+
+
+# The chassis leg to the bin with the scoops moving to the posture above it, of the same plan.
+TO_BIN_FROM = {"base_x": 2.1336, "base_y": 1.524, "base_yaw": 0.0, "idx01_body_joint1": -0.34119, "idx02_body_joint2":
+    0.41352, "idx03_body_joint3": -0.21768, "idx04_body_joint4": 0.0, "idx05_body_joint5": 0.0, "idx21_arm_l_joint1":
+    -0.25746, "idx22_arm_l_joint2": -1.81412, "idx23_arm_l_joint3": 1.56495, "idx24_arm_l_joint4": -1.59536,
+    "idx25_arm_l_joint5": -1.81422, "idx26_arm_l_joint6": -0.00023, "idx27_arm_l_joint7": 1.12343,
+    "idx61_arm_r_joint1": 0.25746, "idx62_arm_r_joint2": -1.81412, "idx63_arm_r_joint3": -1.56495,
+    "idx64_arm_r_joint4": -1.59536, "idx65_arm_r_joint5": 1.81422, "idx66_arm_r_joint6": -0.00023,
+    "idx67_arm_r_joint7": -1.12343, "idx11_head_joint1": 0.0, "idx12_head_joint2": 0.0, "idx13_head_joint3": 0.0}
+TO_BIN_TO = {"base_x": 2.9078, "base_y": 1.6256, "base_yaw": 0.0, "idx01_body_joint1": -0.87297, "idx02_body_joint2":
+    1.52171, "idx03_body_joint3": -0.82027, "idx04_body_joint4": 0.0, "idx05_body_joint5": 0.0, "idx21_arm_l_joint1":
+    -0.26133, "idx22_arm_l_joint2": -1.8238, "idx23_arm_l_joint3": 1.88452, "idx24_arm_l_joint4": -0.69721,
+    "idx25_arm_l_joint5": -1.97118, "idx26_arm_l_joint6": 4e-05, "idx27_arm_l_joint7": -0.73579,
+    "idx61_arm_r_joint1": 0.26133, "idx62_arm_r_joint2": -1.8238, "idx63_arm_r_joint3": -1.88452,
+    "idx64_arm_r_joint4": -0.69721, "idx65_arm_r_joint5": 1.97118, "idx66_arm_r_joint6": 4e-05,
+    "idx67_arm_r_joint7": 0.73579, "idx11_head_joint1": 0.0, "idx12_head_joint2": 0.0, "idx13_head_joint3": 0.0}
+# the deviation an independent check found on the bound of this leg (arms arrived, chassis at 0.4615 of its way), mrad
+TO_BIN_CORNER = {"idx02_body_joint2": 50.0, "idx03_body_joint3": 27.47, "idx04_body_joint4": -50.0,
+                 "idx05_body_joint5": 50.0, "idx22_arm_l_joint2": 50.0, "idx24_arm_l_joint4": -4.26}
+
+
+@pytest.mark.skipif(g2_model.CAMERA != "flange", reason="the postures are of a plan with the camera mount on the flange")
+def test_a_pair_whose_row_was_made_heavier_stays_under_test() -> None:
+    """The left scoop's ramp passes over the bin wall 117 mm up on the line. Its row was made heavier once, after
+    which the rows said the pair was safe and it was not tested again: on that bound it came to 23.4 mm (floor
+    25 mm) with four joints at the 50 mrad cap, the arms arrived and the chassis under way. Now the pair stays
+    under test, and is walked on from its worst deviation over arm and chassis progress."""
+    rig = ss.Rig(bin_height_in=30, jib_corner="front_right")
+    b = sm.bound(rig, TO_BIN_FROM, TO_BIN_TO, Ctx(), combo=True)
+    assert b["rows"] is not None and b["least"]["distance_m"] >= b["least"]["floor_m"]
+    corner = np.array([TO_BIN_CORNER.get(n, 0.0) * 1e-3 for n in sm.JOINTS])
+    on_bound = corner / sm.measure(b["rows"], corner)
+    for sb in (0.40, 0.4615, 0.50):
+        q = {k: TO_BIN_FROM[k] + (sb if k in ik.BASE else 1.0) * (TO_BIN_TO[k] - TO_BIN_FROM[k]) for k in TO_BIN_FROM}
+        there = _pairs(rig, q, None, on_bound)
+        assert min(v[0] for v in there) >= 0.0, (sb, min(there, key=lambda v: v[0])[2])
+        spare, pair = _least_at_the_corners(rig, q, b["rows"])
+        assert spare >= 0.0, (sb, spare, pair)
+
+
+def test_a_chassis_leg_with_moving_arms_is_a_grid_of_both_progresses(reset) -> None:
+    far = {**reset, "base_x": reset["base_x"] + 1.0, ik.ARM_R[0]: reset[ik.ARM_R[0]] + 0.3}
+    qs = list(sm.postures(reset, far, combo=True))
+    nb, na = sm._grid(qs, True)
+    assert nb * na == len(qs) and nb >= sm.GRID and na >= sm.GRID
+    assert sm._grid(qs, False) == (1, len(qs))
+    q = sm._on_grid(qs, (nb, na), (0.5 * (nb - 1), na - 1.0))               # chassis half way, arms arrived
+    assert q["base_x"] == pytest.approx(reset["base_x"] + 0.5) and q[ik.ARM_R[0]] == pytest.approx(far[ik.ARM_R[0]])
+    q = sm._on_grid(qs, (nb, na), (nb - 1.0, 0.25 * (na - 1)))              # chassis arrived, arms a quarter
+    assert q["base_x"] == pytest.approx(far["base_x"]) and q[ik.ARM_R[0]] == pytest.approx(reset[ik.ARM_R[0]] + 0.075)
+    assert sm._place((nb, na), 2 * na + 3, 0.5) == (2.0, 3.5) and sm._place((nb, na), 3 * na - 1, 0.5) == (2.0, na - 1.0)
 
 
 def test_the_walk_goes_to_the_corner_the_deviated_gradient_points_to() -> None:
@@ -252,7 +302,7 @@ def test_the_walk_goes_to_the_corner_the_deviated_gradient_points_to() -> None:
     floor = 0.010
 
     def pairs_of(mixed: float):
-        def pairs(qi, t, off, e):
+        def pairs(place, off, e):
             dist = 0.020 - 0.1 * e[0] - mixed * e[0] * e[1]
             g = np.zeros(nj)
             g[0], g[1] = -0.1 - mixed * e[1], -mixed * e[0]
@@ -261,12 +311,34 @@ def test_the_walk_goes_to_the_corner_the_deviated_gradient_points_to() -> None:
 
     start = np.zeros(nj)
     start[0] = sm.JOINT_CAP                                                    # the corner by the gradient on the line: 15 mm
-    qs = [{}, {}, {}]
-    assert sm._walk(pairs_of(0.0), qs, 1, 0.0, None, start, rows) is None      # distance linear in the joints: nothing nearer
-    (dist, fl, what), qi, t, e = sm._walk(pairs_of(4.0), qs, 1, 0.0, None, start, rows)
+    assert sm._walk(pairs_of(0.0), (1, 3), (0.0, 1.0), None, start, rows) is None      # distance linear in the joints: nothing nearer
+    (dist, fl, what), place, e = sm._walk(pairs_of(4.0), (1, 3), (0.0, 1.0), None, start, rows)
     assert what == "a x b" and fl == floor and dist == pytest.approx(0.005)    # 5 mm, under the floor
     assert e[0] == pytest.approx(sm.JOINT_CAP) and e[1] == pytest.approx(sm.JOINT_CAP) and not np.any(e[2:])
     assert sm.measure(rows, e) <= 1.0 + 1e-9
+
+
+def test_the_walk_is_aimed_at_its_pair_and_goes_along_both_progresses() -> None:
+    """Two pairs. "far" starts 40 mm over its floor and comes under it only with joints 2 and 3 off and the chassis
+    a sample further; "near" is nearer its floor everywhere and never under it. A walk without an aim follows
+    "near" and finds nothing; the walk aimed at "far" finds it, half-steps along the chassis progress."""
+    nj = len(sm.JOINTS)
+    rows = np.full((1, nj), 0.1)
+    floor = 0.010
+
+    def pairs(place, off, e):
+        g_near, g_far = np.zeros(nj), np.zeros(nj)
+        g_near[0] = -0.1
+        g_far[2], g_far[3] = -0.5 - 4.0 * e[3], -4.0 * e[2]
+        far = 0.050 - 0.008 * place[0] - 0.5 * e[2] - 4.0 * e[2] * e[3]
+        return [(0.020 - 0.1 * e[0], floor, g_near, "near"), (far, floor, g_far, "far")]
+
+    start = np.zeros(nj)
+    start[2] = sm.JOINT_CAP
+    assert sm._walk(pairs, (5, 3), (0.0, 2.0), None, start, rows) is None
+    (dist, _fl, what), place, e = sm._walk(pairs, (5, 3), (0.0, 2.0), None, start, rows, "far")
+    assert what == "far" and dist < floor + sm.PAD and place[0] >= 1.0 and place[1] == 2.0
+    assert e[2] == pytest.approx(sm.JOINT_CAP) and e[3] == pytest.approx(sm.JOINT_CAP)
 
 
 def test_a_larger_pose_error_leaves_the_joints_less(rig, reset) -> None:
