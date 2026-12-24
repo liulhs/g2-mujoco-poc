@@ -20,6 +20,7 @@ NJ = len(rp.COMMANDED)
 NO_GRIPPER = dict(left_end_model="", right_end_model="none")
 TICK = 0.002               # s, time step of the fake joints
 LOOSE = [[1.0 / (NJ * rs.ALL_CAP)] * NJ]      # the loosest bound a plan may state: the caps alone
+X0, Y0 = 84 * 0.0254, 60 * 0.0254    # the default start place of plan_scoop.py, m
 MAP_START = (5.0, -2.0, 1.0)   # where the fake localization has the robot at the start: not the plan's frame
 
 
@@ -54,7 +55,7 @@ def _doc(tmp_path: Path, tool: str = "revf2_a", edit=None, name: str = "scoop.js
            rel: tuple | None = None, group: str | None = None, **joints: float) -> None:
         q.update(joints)
         w = dict(name=name, note=f"note of {name}", kind=kind, ok=True, dig=dig, loaded=loaded,
-                 joints={**q, "base_x": base[0], "base_y": base[1], "base_yaw": base[2]})
+                 joints={**q, "base_x": X0 + base[0], "base_y": Y0 + base[1], "base_yaw": base[2]})
         if rel:
             w["relative_move"] = dict(dx_m=rel[0], dy_m=rel[1], dyaw_rad=rel[2])
         if group:
@@ -76,7 +77,8 @@ def _doc(tmp_path: Path, tool: str = "revf2_a", edit=None, name: str = "scoop.js
     r, l = rs.OPTIONS.get(tool, ("A", "A"))
     doc = dict(task="scoop cycle", expected_arm="crs", expected_end_effector=tool, all_ok=True,
                tools=dict(r=dict(option=r), l=dict(option=l)), layout=dict(measured=True, assumed=dict(
-                   bin_height_in=30.0, product_surface_below_rim_m=0.1)),
+                   bin_height_in=30.0, product_surface_below_rim_m=0.1),
+                   stations_in_deg=dict(start=[84.0, 60.0, 90.0], bin=[84.0 + 0.5 / 0.0254, 60.0, 0.0])),
                workcell=dict(bin_height_in=30.0, model=dict(SOURCE_BIN=dict(w=48.0, d=48.0, h=30.0),
                                                             BIN_CUTOUT=dict(w=0.0, sill=24.0, side="w", x=0.0))),
                dig=dict(params=dict(depth=0.08, push=0.14, entry_pitch_deg=-28.0, exit_pitch_deg=-20.0),
@@ -250,9 +252,10 @@ class PosePnc(FakePnc):
 class Operator:
     """Answers the runner's prompts by what they ask; `replies` overrides one kind of prompt."""
     KINDS = ((rs.BIN_PHRASE, "bin"), (rp.ESTOP_PHRASE, "estop"), ("RELOCALIZED", "reloc"), ("FIRST PLUNGE", "dig"),
-             (rs.POSE_PHRASE, "pose"), (rs.RECHECK, "recheck"), (rs.START_OFFSET, "offset"))
+             (rs.POSE_PHRASE, "pose"), (rs.RECHECK, "recheck"), (rs.START_OFFSET, "offset"),
+             (rs.START_PLACE, "place"))
     RIGHT = dict(offset="0 0 0", bin=rs.BIN_PHRASE, estop=rp.ESTOP_PHRASE, reloc="RELOCALIZED", dig=rs.DIG_PHRASE,
-                 pose=rs.POSE_PHRASE, recheck=rs.RECHECK, enter="")
+                 pose=rs.POSE_PHRASE, recheck=rs.RECHECK, enter="", place="85 60")
 
     def __init__(self, **replies) -> None:
         self.replies, self.asked = replies, []
@@ -1422,3 +1425,126 @@ def test_a_start_offset_that_is_missing_or_outside_the_accepted_error_aborts(tmp
 def test_without_a_pose_source_no_start_offset_is_asked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     robot = SimRobot()
     assert _run(monkeypatch, _doc(tmp_path), robot) == 0 and "offset" not in robot.operator.asked
+
+
+# ---- where the robot must stand ----------------------------------------------------------------------------------
+def _moved_start(dx_in: float = 1.0, dyaw_deg: float = 0.0):
+    """The plan as plan_scoop.py writes it with another START_POSE_IN: every chassis pose and the record move."""
+    def edit(d: dict) -> None:
+        for w in d["waypoints"]:
+            w["joints"]["base_x"] += dx_in * 0.0254
+            w["joints"]["base_yaw"] += math.radians(dyaw_deg)
+        st = d["layout"]["stations_in_deg"]
+        st["start"] = [84.0 + dx_in, 60.0, 90.0 + dyaw_deg]
+    return edit
+
+
+def test_the_default_start_place_is_the_planners() -> None:
+    text = (Path(rs.__file__).resolve().parents[1] / "plan_scoop.py").read_text()
+    assert f'"START_POSE_IN", "{",".join(f"{v:g}" for v in rs.DEFAULT_START_IN)}"' in text
+
+
+def test_the_dry_run_says_where_the_robot_must_stand(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("INFO", logger="g2_scoop"):
+        assert rs.main(["--plan", str(_doc(tmp_path))]) == 0
+    assert "The plan starts at x 84 in, y 60 in (2.134 m, 1.524 m), heading 90 deg." in caplog.text
+    assert "lower-left inside corner of the room" in caplog.text and "chassis centre" in caplog.text
+    assert "Accepted there: within 3 cm and 2 deg. The runner cannot measure where the robot stands" in caplog.text
+    assert "bin: x 103.685 in, y 60 in (2.634 m, 1.524 m), heading 0 deg" in caplog.text      # the later stations
+    assert "NOT the default mark" not in caplog.text
+    caplog.clear()
+    with caplog.at_level("INFO", logger="g2_scoop"):
+        assert rs.main(["--plan", str(_doc(tmp_path, edit=_moved_start()))]) == 0
+    assert "The plan starts at x 85 in, y 60 in (2.159 m, 1.524 m), heading 90 deg." in caplog.text
+    assert ("NOT the default mark: the default start place is x 84 in, y 60 in (2.134 m, 1.524 m), heading 90 deg; "
+            "this plan's is 2.54 cm from it. A robot on the default mark is outside") in caplog.text
+    caplog.clear()
+    with caplog.at_level("INFO", logger="g2_scoop"):                    # a run that starts later in the plan
+        assert rs.main(["--plan", str(_doc(tmp_path, edit=_moved_start())), "--from", "HOVER"]) == 0
+    assert "This run starts at HOVER, later in the plan: the chassis must stand at x 104.685 in, y 60 in" in caplog.text
+    assert "Accepted there: within 3 cm and 2 deg" in caplog.text and "NOT the default mark" in caplog.text
+    caplog.clear()
+    with caplog.at_level("INFO", logger="g2_scoop"):                    # a start that is only turned
+        assert rs.main(["--plan", str(_doc(tmp_path, edit=_moved_start(0.0, 3.0)))]) == 0
+    assert "this plan's is 0.00 cm from it and turned 3 deg" in caplog.text
+
+
+def test_a_run_from_the_default_mark_is_not_asked_for_the_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                caplog: pytest.LogCaptureFixture) -> None:
+    robot, op = SimRobot(), Operator()
+    with caplog.at_level("INFO", logger="g2_scoop"):
+        assert _run(monkeypatch, _doc(tmp_path), robot, operator=op) == 0
+    assert "place" not in op.asked and "The plan starts at x 84 in, y 60 in" in caplog.text
+    assert "The runner cannot measure where the robot stands" in caplog.text
+
+
+def test_another_start_place_is_typed_by_the_operator_before_anything_moves(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                             caplog: pytest.LogCaptureFixture) -> None:
+    plan = _doc(tmp_path, edit=_moved_start())
+    robot, op = SimRobot(), Operator()
+    with caplog.at_level("INFO", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, operator=op) == 0
+    assert op.asked[0] == "place" and op.asked.count("place") == 1              # first prompt, with every other one kept
+    assert {"bin", "estop", "reloc", "dig", "pose"} <= set(op.asked)
+    assert "NOT the default mark" in caplog.text and "2.54 cm from it" in caplog.text
+    for reply in ("84 60", "85", "", "yes", "85 60 90", "60 85", "85 61"):       # the old mark, and anything that is not the place
+        robot, op = SimRobot(), Operator(place=reply)
+        caplog.clear()
+        with caplog.at_level("INFO", logger="g2_scoop"):
+            assert _run(monkeypatch, plan, robot, operator=op) == 2
+        assert op.asked == ["place"] and not robot.log, reply
+        assert "is not the plan's x 85 in, y 60 in" in caplog.text
+    for reply in ("85, 60", " 85.0  60.00 "):
+        robot = SimRobot()
+        assert _run(monkeypatch, plan, robot, operator=Operator(place=reply)) == 0
+
+
+@pytest.mark.parametrize("extra", [("--no-step", "--i-have-run-this-before"), ("--from", "HOVER", "--until", "PUSH"),
+                                   ("--accept-assumed-layout",), ("--sequential",)])
+def test_no_flag_skips_the_start_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: tuple) -> None:
+    """Also for a run with no chassis leg in it (HOVER to PUSH): its marks are this plan's too."""
+    plan = _doc(tmp_path, edit=_moved_start())
+    robot, op = SimRobot(), Operator(place="84 60")
+    if "--from" in extra:
+        _at_hover(robot)
+    assert _run(monkeypatch, plan, robot, *extra, operator=op) == 2
+    assert op.asked == ["place"] and not robot.log
+
+
+def _at_hover(robot: SimRobot) -> None:
+    """Put the fake robot on the posture where HOVER starts."""
+    _at_carry(robot)
+    robot.q[R2] = -0.2
+    robot.target = dict(robot.q)
+
+
+def test_a_window_without_a_chassis_leg_runs_once_the_place_is_typed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    robot, op = SimRobot(), Operator()
+    _at_hover(robot)
+    assert _run(monkeypatch, _doc(tmp_path, edit=_moved_start()), robot, "--from", "HOVER", "--until", "PUSH", operator=op) == 0
+    assert op.asked[0] == "place" and "reloc" not in op.asked and robot.sent("PLUNGE")
+
+
+@pytest.mark.parametrize("edit, why", [
+    (lambda d: d["layout"].pop("stations_in_deg"), "does not record where the robot must stand"),
+    (lambda d: d["layout"]["stations_in_deg"].pop("start"), "does not record where the robot must stand"),
+    (lambda d: d["layout"]["stations_in_deg"].update(start=[84.0, 60.0]), "does not record where the robot must stand"),
+    (lambda d: d["layout"]["stations_in_deg"].update(start=[84.0, "60", 90.0]), "does not record where the robot must stand"),
+    (lambda d: d["layout"]["stations_in_deg"].update(start=[85.0, 60.0, 90.0]), "is not the chassis pose of its first waypoint RESET"),
+    (lambda d: d["layout"]["stations_in_deg"].update(start=[84.0, 60.0, 0.0]), "is not the chassis pose of its first waypoint RESET"),
+    (lambda d: d["waypoints"][0]["joints"].update(base_x=X0 + 0.0254), "is not the chassis pose of its first waypoint RESET"),
+])
+def test_a_plan_whose_start_place_is_missing_or_not_its_first_pose_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                             caplog: pytest.LogCaptureFixture, edit, why: str) -> None:
+    plan = _doc(tmp_path, edit=edit)
+    with pytest.raises(rs.Abort, match=why):
+        rs.load_scoop_plan(plan)
+    with caplog.at_level("INFO", logger="g2_scoop"):
+        assert rs.main(["--plan", str(plan)]) == 2                              # the dry run refuses it too
+    robot, op = SimRobot(), Operator()
+    assert _run(monkeypatch, plan, robot, operator=op) == 2 and not robot.log and not op.asked
+
+
+def test_a_heading_a_full_turn_away_is_the_same_place(tmp_path: Path) -> None:
+    plan = rs.load_scoop_plan(_doc(tmp_path, edit=lambda d: d["layout"]["stations_in_deg"].update(start=[84.0, 60.0, -270.0])))
+    assert rs.off_default(plan.start_in) is None
