@@ -185,6 +185,10 @@ class SimRobot:
         self.status, self.status_reads = status, []
         self.status_cost, self.status_on_main, self.lock = 0.0, 0, None    # s a status call takes (or a callable, inf: hangs)
         self.low_latency, self.planned, self.plan_busy = [], [], -1.0      # what must stay empty
+        # the chassis cancel: s the call takes (inf: it never returns; (s, error): it raises after s), every call
+        # (when, on the streaming thread?), the runner's cancel objects, and what lets a call that hangs go at the end
+        self.cancel_cost, self.cancel_calls, self.cancels, self.lock2 = 0.0, [], [], None
+        self.cancel_stop, self.no_thread = threading.Event(), False
 
     def advance(self, dt: float) -> None:
         for _ in range(max(1, round(dt / TICK)) if dt > 0 else 0):
@@ -202,6 +206,8 @@ class SimRobot:
             self.trace.append(self.measured())
         if self.lock is not None:
             self.lock.tick()
+        if self.lock2 is not None and self.lock2.watch is not None:
+            self.lock2.tick()
 
     def measured(self) -> tuple[float, ...]:
         return tuple(self.q[n] + self.steady.get(n, 0.0) for n in rp.COMMANDED)
@@ -344,8 +350,28 @@ def _sent(robot: SimRobot, only: str | None = None) -> tuple[float, float]:
     return acc, spd
 
 
+def cancel_call(robot) -> None:
+    """What a fake Pnc.cancel_task does after it has told the chassis: it takes robot.cancel_cost of the robot's
+    time before it returns (or raises, or never returns). In the runner's cancel thread that time passes without
+    holding up the stream (Lockstep, as for the status thread); on the streaming thread it holds it up."""
+    main = threading.current_thread() is threading.main_thread()
+    robot.cancel_calls.append((robot.t, main))
+    cost, error = robot.cancel_cost if isinstance(robot.cancel_cost, tuple) else (robot.cancel_cost, None)
+    if cost and main:
+        assert math.isfinite(cost), "a cancel that never returns, called on the streaming thread"
+        robot.advance(cost)
+    elif cost and robot.lock2 is not None:
+        robot.lock2.wait_until(robot.t + cost)
+    if error is not None:
+        raise error
+
+
 class PosePnc(FakePnc):
     """FakePnc whose legs move the fake localization pose, off by the robot's pose_error per leg."""
+
+    def cancel_task(self) -> None:
+        super().cancel_task()
+        cancel_call(self.robot)
 
     def relative_move(self, req) -> None:
         super().relative_move(req)
@@ -393,6 +419,9 @@ def free_the_fake_robots():
         for name in ("trace", "servo_sent", "efforts", "log", "status_reads"):
             getattr(robot, name).clear()
         robot.lock = None
+        robot.cancel_stop.set()             # a cancel call that never returns is let go
+        robot.lock2 = None
+        robot.cancels.clear()
         getattr(robot, "during", {}).clear()
     ROBOTS.clear()
     gc.collect()
@@ -466,6 +495,20 @@ def install_fake(monkeypatch: pytest.MonkeyPatch, robot: SimRobot, operator: Ope
     monkeypatch.setattr(rs.StatusWatch, "start", start)
     monkeypatch.setattr(rs.StatusWatch, "stop", stop)
     monkeypatch.setattr(rs.StatusWatch, "_pause", lambda self, seconds: lock.wait_until(robot.t + seconds))
+    # the cancel thread, on the robot's clock in the same way; the stream goes on once the call is under way
+    lock2 = robot.lock2 = Lockstep(robot)
+    real_cancel = rs.ChassisCancel.start
+
+    def cancel_start(self) -> None:
+        if robot.no_thread:
+            raise RuntimeError("can't start new thread")
+        lock2.watch = types.SimpleNamespace(thread=self.thread, _stop=robot.cancel_stop)
+        robot.cancels.append(self)
+        real_cancel(self)
+        with lock2.cv:
+            while self.thread.is_alive() and lock2.due is None and not self.finished.is_set():
+                lock2.cv.wait(0.002)
+    monkeypatch.setattr(rs.ChassisCancel, "start", cancel_start)
     monkeypatch.setattr(rs.time, "sleep", robot.advance)
     monkeypatch.setattr(rs.time, "monotonic", lambda: robot.t)
     # the wall clock is another clock, and a test may make it jump (robot.wall): the runner must not read it
@@ -485,6 +528,8 @@ def never_the_wrong_interface(robot: SimRobot) -> None:
     went to joint_servo_control), and no planned joint move (joint_control_request) was sent."""
     assert robot.low_latency == [] and robot.planned == []
     assert robot.status_on_main == 0          # the status is read in a thread of its own, never by the stream
+    # the chassis cancel: once at most in a run, and never on the thread that streams
+    assert robot.log.count("cancel") <= 1 and not any(main for _, main in robot.cancel_calls)
 
 
 def _run(monkeypatch: pytest.MonkeyPatch, plan: Path, robot: SimRobot, *extra: str, operator: Operator | None = None,
@@ -1924,7 +1969,7 @@ def test_a_chassis_cancel_that_raises_is_said_as_failed_in_a_stop_and_go_plan(tm
     robot = SimRobot(drift={R4: 0.05})
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, _doc(tmp_path), robot, pnc_state=2) == 2                  # 2: still driving
-    assert robot.log == ["drive:+0.000,+0.000,-90.0", "cancel", "cancel"]
+    assert robot.log == ["drive:+0.000,+0.000,-90.0", "cancel"]         # once: a cancel that failed is not tried again
     assert "The chassis cancel FAILED (RuntimeError: PNC is not answering)" in caplog.text
     assert "hardware E-STOP now" in caplog.text and "chassis task was cancelled" not in caplog.text
 
@@ -2463,8 +2508,11 @@ def test_the_status_thread_sends_nothing_and_ends_in_every_way_out(tmp_path: Pat
             assert robot.status_reads and (not robot.servo_sent or robot.status_reads[0] < robot.servo_sent[0][0])
     assert len(seen) >= 4
     src = Path(rs.__file__).read_text()
-    body = src[src.index("class StatusWatch:"):src.index("# ---- the robot ----")]
+    body = src[src.index("class StatusWatch:"):src.index("class ChassisCancel:")]
     assert "servo" not in body.split('"""')[2] and "cancel" not in body and "relative_move" not in body
+    # the cancel thread: the one call it was given, nothing else of the robot
+    body = src[src.index("class ChassisCancel:"):src.index("# ---- the robot ----")].split('"""')[2]
+    assert body.count("self.call()") == 1 and not [w for w in ("servo", "relative_move", "robot", "pnc", "gdk") if w in body]
 
 
 def test_the_status_watch_itself_in_real_time() -> None:

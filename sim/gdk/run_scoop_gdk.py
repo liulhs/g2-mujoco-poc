@@ -257,6 +257,8 @@ FLOW_STEADY = 0.003        # rad on every joint: a move whose bound is under thi
 FLOW_TIGHT_SHARE = 0.6     # a move that such an error takes above this is named before the start (the planner's share)
 FLOW_START_SHARE = 0.75    # the error measured at rest at the start, laid on a move with its corner, must stay under this
 FLOW_BRAKE_TIMEOUT = 5.0   # s
+CANCEL_LIMIT = 1.0         # s after Pnc.cancel_task was called (in its own thread): no answer by then is a failed cancel
+CANCEL_POLL = 0.005        # s between two looks at whether it has answered, once the arm target is at rest
 FLOW_CORNER_SHARE = 0.2    # the most of a move's bound a rounded corner may use by itself (plan_scoop.py's ROUND_SHARE)
 FLOW_LOOK = 0.3            # s: the motion is slowed for the use of the bound this far ahead at the rate it grows
 FLOW_SMOOTH = 0.1          # s: the rate at which the use of the bound grows is smoothed over this
@@ -280,7 +282,10 @@ SERVO_QUESTIONS = {
     "status from a second thread": "may get_motion_control_status be called from a second thread while the first "
                                    "sends joint_servo_control and reads get_joint_states (the runner reads the "
                                    "status in a thread of its own every 150 ms, so that a slow call cannot hold up "
-                                   "a target), and how long does that call take",
+                                   "a target), and how long does that call take. The same for Pnc.cancel_task: an "
+                                   "abort in motion calls it once from a short thread of its own while the first "
+                                   "thread sends the braking targets; may it be, how long does the call take, and "
+                                   "what does it return",
     "effort readings": "is the effort in get_joint_states live for every arm joint, how often is it renewed and does "
                        "the timestamp move with it, how large is it at rest and in the test motion with the scoops "
                        "on, and how large are single-sample spikes (the guard: 65 % of rated, median of three); "
@@ -1405,6 +1410,38 @@ class StatusWatch:
             self._pause(max(0.0, STATUS_PERIOD - (time.monotonic() - t0)))
 
 
+class ChassisCancel:
+    """One call of Pnc.cancel_task, in a daemon thread of its own: the chassis is told to stop the moment an abort
+    begins, and however long the call takes it holds up no braking target of the arms (called in line before the
+    first braking target, a call of 15 ms cost all of them). The thread makes this one call, stores how it ended
+    and ends; it sends nothing else and decides nothing. The stream looks at `finished` once the arm target is at
+    rest (ScoopG2._chassis_stop). A call that never returns is left behind: a daemon thread does not keep the
+    process alive."""
+
+    def __init__(self, call: Any) -> None:
+        self.call = call
+        self.t0 = time.monotonic()                  # when the call was issued
+        self.took: float | None = None              # s the call took, once it is over
+        self.error = ""                             # what it raised, or what it returned if that says "not done"
+        self.finished = threading.Event()
+        self.thread = threading.Thread(target=self._run, name="g2_scoop-cancel", daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def _run(self) -> None:
+        try:
+            rc = self.call()
+            # the call is documented without a result; a result code other than success, or False, is a refusal
+            if not (rc is None or rc is True or (not isinstance(rc, bool) and rc == 0)):
+                self.error = f"cancel_task returned {rc!r}"
+        except BaseException as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            self.took = time.monotonic() - self.t0
+            self.finished.set()
+
+
 # ---- the robot -----------------------------------------------------------------------------------------------------
 class ScoopG2(rp.G2):
     """run_poc_gdk.G2 with a stream of servo targets for the arms and the torso. No method here touches a gripper,
@@ -1416,8 +1453,8 @@ class ScoopG2(rp.G2):
         self.legs_started = 0                                # chassis legs this run has started
         self.leg_running = False
         self.braked = ""                                     # what an abort in motion did before stop()
-        self.cancel_failed = ""                              # the error of the last chassis cancel, if it raised
-        self.cancel_done = False                             # the chassis task was cancelled since the last leg began
+        self.cancel: ChassisCancel | None = None             # the chassis cancel issued since the last leg began
+        self.cancel_failed = ""                              # why that cancel could not be issued in its thread
         self.last_target: tuple[float, ...] | None = None    # the last servo target sent: what the arms hold
         self.targets = 0                                     # servo targets sent in this run
         self.guard: TorqueGuard | None = None                # armed by start_guard(), then fed by every read
@@ -1647,7 +1684,7 @@ class ScoopG2(rp.G2):
         req.target.position.x, req.target.position.y = dx, dy
         req.target.orientation.z, req.target.orientation.w = math.sin(dyaw / 2), math.cos(dyaw / 2)
         self.commanded = self.leg_running = True
-        self.legs_started, self.cancel_done = self.legs_started + 1, False
+        self.legs_started, self.cancel, self.cancel_failed = self.legs_started + 1, None, ""
         self.pnc.relative_move(req)
         return old_id
 
@@ -1681,27 +1718,53 @@ class ScoopG2(rp.G2):
         return f"{self.braked} {done} {self._chassis_stop()}".strip()
 
     def cancel_chassis(self) -> None:
-        """As rp.G2.cancel_chassis (the same call, the same warning), and it is remembered when the call raised."""
-        self.cancel_failed = ""
-        if self.pnc is not None and hasattr(self.pnc, "cancel_task"):
-            try:
-                self.pnc.cancel_task()
-                self.cancel_done = True
-            except Exception as exc:
-                LOG.warning("cancel_task raised %s", exc)
-                self.cancel_failed = f"{type(exc).__name__}: {exc}"
+        """Tell the chassis to stop: Pnc.cancel_task, issued at once from a thread of its own (ChassisCancel), and
+        only once for a leg: a second call here does nothing. This returns at once, so it may be called with the
+        arms still moving; how the call ended is collected by _chassis_stop when the arm target is at rest."""
+        if self.cancel is not None or self.cancel_failed:
+            return
+        if self.pnc is None or not hasattr(self.pnc, "cancel_task"):
+            self.cancel_failed = "this GDK build has no Pnc.cancel_task"
+            return
+        cancel = ChassisCancel(self.pnc.cancel_task)
+        try:
+            cancel.start()
+            self.cancel = cancel
+        except Exception as exc:                 # no thread to be had: said, and nothing is called in line here
+            LOG.warning("the chassis cancel could not be issued in a thread of its own: %s", exc)
+            self.cancel_failed = f"its thread could not be started, {type(exc).__name__}: {exc}"
 
     def _chassis_stop(self) -> str:
-        if self.legs_started:
-            if not self.cancel_done:             # once is enough: the brake has cancelled a leg that was under way
-                self.cancel_chassis()
-            if self.cancel_failed:
-                return (f"The chassis cancel FAILED ({self.cancel_failed}): the chassis task was NOT cancelled"
-                        + (" and a leg was under way: hardware E-STOP now." if self.leg_running
-                           else " (no leg of this run was under way): hardware E-STOP if the chassis moves."))
-            return ("The chassis task was cancelled." if self.leg_running
-                    else "A chassis cancel was sent too (no leg of this run was under way).")
-        return "No chassis leg had been started in this run."
+        """The chassis part of every abort message. The cancel was issued when the brake began if a leg was under
+        way then; otherwise it is issued here, with the arms at rest (once is enough, and the same way: a call
+        that hangs must not hang the abort). Its answer is waited for up to CANCEL_LIMIT after the call."""
+        if not self.legs_started:
+            return "No chassis leg had been started in this run."
+        self.cancel_chassis()
+        c, failed, known = self.cancel, self.cancel_failed, True
+        if c is not None:
+            try:
+                while not c.finished.is_set() and time.monotonic() - c.t0 < CANCEL_LIMIT:
+                    time.sleep(CANCEL_POLL)
+                if c.finished.is_set():
+                    failed = c.error
+                else:
+                    failed, known = f"cancel_task has given no answer {time.monotonic() - c.t0:.2f} s after the call", False
+            except KeyboardInterrupt:
+                if c.finished.is_set():
+                    failed = c.error
+                else:
+                    failed, known = (f"the wait for the answer of cancel_task was ended by Ctrl-C "
+                                     f"{time.monotonic() - c.t0:.2f} s after the call, without an answer"), False
+        if failed:
+            LOG.warning("chassis cancel: %s", failed)
+            return (f"The chassis cancel FAILED ({failed}): "
+                    + ("the chassis task was NOT cancelled" if known else "it is NOT known whether the chassis task was cancelled")
+                    + (" and a leg was under way: hardware E-STOP now." if self.leg_running
+                       else " (no leg of this run was under way): hardware E-STOP if the chassis moves."))
+        took = f" cancel_task answered after {c.took * 1e3:.0f} ms." if c is not None and c.took is not None else ""
+        return ("The chassis task was cancelled." if self.leg_running
+                else "A chassis cancel was sent too (no leg of this run was under way).") + took
 
     def settle(self, first: Step) -> None:
         """Bring the joints from within the plan's bound of the first posture onto it: a short stream on the
@@ -1767,6 +1830,7 @@ class FlowDriver:
         self.q_seen: tuple[float, ...] | None = None    # the last joint reading of a run
         self.t_last = time.monotonic()                       # when the time law was last moved on (a request follows it)
         self.v_sent = 0.0                                    # rad/s: the speed of the last target sent (fastest joint)
+        self.tau_sent: float | None = None                   # the plan time of the last target this driver sent
         self.ran_out: tuple[float, float, float] | None = None   # the last target that ran out at speed: when, how
         #                                                      old it was by then (s), its speed (rad/s)
         self.read_took = 0.0                                 # s: how long the last joint state read of the stream took
@@ -2010,6 +2074,7 @@ class FlowDriver:
         """Send the target: the posture the time law has reached (self.tau)."""
         p = self.p
         self.g2.servo(p.posture(p.s_at(self.tau)), detail)
+        self.tau_sent = self.tau             # where on the path the last target that went out is
         # the speed of this target (rad/s, its fastest joint): what the stream ends at if no target follows
         self.v_sent = self.rate * max(abs(v) for v, _, _ in p.rows(self.tau, False))
 
@@ -2242,10 +2307,10 @@ class FlowDriver:
         SERVO_GAP), or a braking target comes that late, the arms have stopped on it by themselves; no braking
         target follows, and the message says that, not "braked"."""
         g2, p = self.g2, self.p
-        sent = 0
+        sent = held = 0
         try:
             if g2.leg_running:
-                g2.cancel_chassis()
+                g2.cancel_chassis()          # at once, and in a thread of its own: it costs no braking target
             if self.silent:                  # no arm moves in this piece and nothing of it was sent: nothing to brake
                 self.rate = 0.0
                 return ""
@@ -2255,7 +2320,7 @@ class FlowDriver:
                 return self._at_rest(t0)     # the last target is at rest
             s0, caps = p.s_at(self.tau), self.caps or [p.brake_curve(p.duration, chassis=False)]
             quick = self.read_took <= SERVO_READ_SPARE
-            if age < SERVO_PERIOD:           # the first braking target: one period after the last target, or at
+            if age < SERVO_PERIOD - 1e-6:    # the first braking target: one period after the last target, or at
                 time.sleep(SERVO_PERIOD - age)       # once when that is over already (never sooner: no burst)
             pace = Pacer()                   # the grid of the brake starts with its first target
             while self.rate > 0.0 or sent == 0:
@@ -2264,6 +2329,7 @@ class FlowDriver:
                 if age > SERVO_GAP or now - t0 >= FLOW_BRAKE_TIMEOUT:
                     break
                 self._advance(age, None, caps)
+                held += self._inside_step()
                 self._mark(now)
                 self.t_last = now
                 self._request("g2_scoop:brake")
@@ -2281,7 +2347,9 @@ class FlowDriver:
             if self.rate <= 0.0 and sent:
                 self.cmd = self.tau
                 return (f"The arms were braked along the planned path: the target came to rest "
-                        f"{time.monotonic() - t0:.2f} s and {p.s_at(self.tau) - s0:.3f} rad of path later, {self.where()}.")
+                        f"{time.monotonic() - t0:.2f} s and {p.s_at(self.tau) - s0:.3f} rad of path later, {self.where()}."
+                        + (f" ({held} braking target(s) were put nearer on the path than the time law had them, to stay "
+                           "inside the step limit from the last target that went out.)" if held else ""))
             # the stream ended with the target short of rest: the arms stop on the last target by themselves
             v_end = self.v_sent if sent else v_end
             self.rate = 0.0
@@ -2293,13 +2361,42 @@ class FlowDriver:
                    if age > SERVO_GAP else f"the target was not at rest after {FLOW_BRAKE_TIMEOUT:g} s of braking")
             end = (f"the stream ended with the target at {v_end:.2f} rad/s (its fastest joint), {self.where()}, and "
                    "the arms stopped on that target by themselves")
+            if age > SERVO_GAP and g2.cancel is not None and not g2.cancel.finished.is_set():
+                # it runs in its own thread and should hold up nothing; if the library lets only one call run at a
+                # time, it did
+                end += (" (the chassis cancel call was still under way in its thread: if a target waited for it, that "
+                        "is the cause)")
             if not sent:
                 return f"No braking target was sent: {why} when the brake began, so {end}."
             return (f"Braking along the planned path was cut short after {sent} braking target(s), "
                     f"{p.s_at(self.tau) - s0:.3f} rad of path on: {why}, so {end}.")
         except BaseException as exc:
-            return (f"Braking the arms along the planned path FAILED ({type(exc).__name__}: {exc}) after {sent} braking "
+            why = "Ctrl-C again, during the brake" if isinstance(exc, KeyboardInterrupt) else f"{type(exc).__name__}: {exc}"
+            return (f"Braking the arms along the planned path FAILED ({why}) after {sent} braking "
                     "target(s): the stream ended with the target still moving, the arms stop on it by themselves.")
+
+    def _inside_step(self) -> int:
+        """Keep a braking target inside the step limit of the interface (ScoopG2.servo refuses a larger step, and
+        that would end the brake with the target at speed). The step is counted from the last target that went
+        out. After a target was lost in the send call, at gaps of 20 ms, the time law is more than SERVO_STEP
+        past that one: the target is then put on the path between the two, as far on as the limit allows, and the
+        law brakes on from there. The limit is not widened; the target is never before the last one sent.
+        Returns 1 when the target was held back."""
+        g2, p = self.g2, self.p
+        ref, lo = g2.last_target, self.tau_sent
+        limit = SERVO_STEP * 0.999
+
+        def step(tau: float) -> float:
+            return max(abs(x - y) for x, y in zip(p.posture(p.s_at(tau)), ref))
+
+        if ref is None or lo is None or lo >= self.tau or step(self.tau) <= limit or step(lo) > limit:
+            return 0                         # inside the limit, or the last target is not one of this path
+        hi = self.tau
+        for _ in range(40):                  # lo is inside the limit, hi is not
+            mid = 0.5 * (lo + hi)
+            lo, hi = (mid, hi) if step(mid) <= limit else (lo, mid)
+        self.tau = lo
+        return 1
 
     def _at_rest(self, now: float) -> str:
         """The words of a brake that found the target at rest. Where it is at rest because a late target ended the

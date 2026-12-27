@@ -24,8 +24,9 @@ import run_poc_gdk as rp
 import run_scoop_gdk as rs
 from plan_hash import plan_hash
 from test_run_poc_gdk import SERVO_MODE, _navi_req
+from test_run_scoop_gdk import _run as _run_step
 from test_run_scoop_gdk import (B5, L1, LOOSE, NJ, R1, R2, R4, SLOW_READS, TICK, X0, Y0, OneFrozen, Operator, Prompts,
-                                SimRobot, _every, stream_end,
+                                SimRobot, _at_carry, _doc, _every, cancel_call, stream_end,
                                 _gaps, _jitter, _now_and_then, _row, _sent, _slow_after, _sync, free_the_fake_robots, same_stream,  # noqa: F401 (the fixture)
                                 every_typed_gate_says_what_to_type, install_fake, never_the_wrong_interface)
 
@@ -249,6 +250,7 @@ class FlowPnc:
             r.cancelled_at = r.t
             r.pose = r.pose
         self.state = rp.TASK_CANCELED
+        cancel_call(r)
 
 
 def _install(monkeypatch: pytest.MonkeyPatch, robot: FlowRobot, operator: Operator, answered: bool = True,
@@ -1345,7 +1347,7 @@ def test_a_chassis_cancel_that_raises_is_said_as_failed(tmp_path: Path, monkeypa
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 130
     assert "The chassis cancel FAILED (RuntimeError: PNC is not answering)" in caplog.text and "hardware E-STOP now" in caplog.text
-    assert "chassis task was cancelled" not in caplog.text and robot.log[-1] == "cancel"
+    assert "chassis task was cancelled" not in caplog.text and robot.log.count("cancel") == 1     # not tried again
 
 
 # ---- 15. the torque guard and the status watch in a flowing run -------------------------------------------------
@@ -1615,6 +1617,250 @@ def test_slow_state_reads_in_a_flowing_run_do_not_take_the_braking_targets_away(
     assert 0.5 * float(speed) < v <= float(speed) * (1 + 1e-6)                        # the stream was at speed
     assert ("does not keep its pace" in caplog.text) == braked
     _held_on_the_path(robot, plan, caplog.text)
+
+
+# ---- 19. the chassis cancel of an abort in motion costs no braking target ---------------------------------------------
+NEVER = math.inf
+CANCELS = [0.0, 0.005, 0.015, 0.020, 0.030, 0.100, 0.600, "raises", NEVER]
+
+
+def _leg_at_speed(v: float):
+    """A chassis leg is under way and the arms are at speed: the target moves at v rad/s or more."""
+    return lambda d: d.leg is not None and d.leg["state"] == "running" and d.v_sent >= v
+
+
+def _abort_in_a_leg(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, robot, kind: str, cause: str, when=None,
+                    cancel=0.0) -> tuple[int, Path]:
+    """One run that is aborted in a chassis leg with the arms at speed. kind: "full" / "mixed" (the flowing plan,
+    0.5 rad/s) or "step" (the plan driven move by move, in its leg with the arms moving, 0.25 rad/s). cause:
+    "Ctrl-C", "torque" (a torque trip) or "status" (a motion control error). Returns the exit code and the plan."""
+    robot.cancel_cost = (0.01, RuntimeError("PNC is not answering")) if cancel == "raises" else cancel
+    when = when or _leg_at_speed(0.24 if kind == "step" else 0.4)
+    if cause == "Ctrl-C":
+        _interrupt(monkeypatch, when)
+    elif cause == "torque":
+        load = {}
+        robot.torque = lambda r: load
+        _when_then(monkeypatch, when, lambda: load.update({W6: 9.0}))
+    else:
+        now = {"status": (0, "", SERVO_MODE)}
+        robot.status = lambda r: now["status"]
+        _when_then(monkeypatch, when, lambda: now.update(status=(17, "arm overload", SERVO_MODE)))
+    if kind == "step":
+        plan = _doc(tmp_path)
+        _at_carry(robot)
+        return _run_step(monkeypatch, plan, robot, "--from", "DRIVE_TO_BIN", "--speed", "0.25", pnc_state=2), plan
+    plan = _flow_doc(tmp_path)
+    return _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before", "--flow", kind,
+                *(("--pose-call", "Slam.get_pose") if kind == "full" else ())), plan
+
+
+def _robot_for(kind: str):
+    return SimRobot() if kind == "step" else FlowRobot()
+
+
+def _braked_to_rest(robot, text: str, accel: float, first_gap: float = rs.SERVO_PERIOD) -> list[int]:
+    """The braking targets as the fake robot got them: the last targets of the run, one every 10 ms (the first
+    `first_gap` after the last target that went out), each step no larger than the one before, down to rest,
+    inside the acceleration limit; and the message says braked. Returns their indices."""
+    sent = robot.servo_sent
+    brakes = [i for i, x in enumerate(sent) if x[1] == "g2_scoop:brake"]
+    assert "braked along the planned path" in text and "No braking target" not in text and "cut short" not in text
+    assert len(brakes) >= 3 and brakes == list(range(brakes[0], len(sent)))
+    gaps = [sent[i][0] - sent[i - 1][0] for i in brakes]
+    assert gaps[0] == pytest.approx(first_gap, abs=1e-9) and all(abs(g - rs.SERVO_PERIOD) < 1e-9 for g in gaps[1:])
+    speed = [max(abs(y - x) for x, y in zip(sent[i - 1][2], sent[i][2])) / (sent[i][0] - sent[i - 1][0])
+             for i in range(brakes[0] - 1, len(sent))]
+    assert all(b <= a + 1e-9 for a, b in zip(speed, speed[1:])) and speed[-1] <= accel * rs.SERVO_PERIOD * 1.5
+    assert _sent(robot)[0] <= accel * 1.02
+    return brakes
+
+
+def _cancel_said(robot, text: str, cancel) -> None:
+    """One cancel call, from the cancel thread, issued before the first braking target; and the message says how
+    it ended: answered after so many ms, or FAILED with the E-STOP advice (it raised, or gave no answer in 1 s)."""
+    t_brake = next(t for t, d, _ in robot.servo_sent if d == "g2_scoop:brake")
+    assert robot.log.count("cancel") == 1 and len(robot.cancel_calls) == 1 and len(robot.cancels) == 1
+    t_call, on_main = robot.cancel_calls[0]
+    assert not on_main and t_call <= t_brake and robot.log.index("cancel") < robot.log.index("g2_scoop:brake")
+    c = robot.cancels[0]
+    assert c.thread.daemon and c.thread.name == "g2_scoop-cancel"
+    if cancel == "raises":
+        assert ("The chassis cancel FAILED (RuntimeError: PNC is not answering): the chassis task was NOT cancelled and a "
+                "leg was under way: hardware E-STOP now.") in text
+    elif cancel == NEVER:
+        assert re.search(r"The chassis cancel FAILED \(cancel_task has given no answer 1\.0\d s after the call\): it is NOT "
+                         r"known whether the chassis task was cancelled and a leg was under way: hardware E-STOP now\.", text)
+        assert not c.finished.is_set() and c.thread.is_alive()       # left behind: a daemon thread
+    else:
+        # the fake clock moves in the steps of the stream: the answer is seen at the next of them (10 ms at most)
+        took = re.search(r"The chassis task was cancelled\. cancel_task answered after (\d+) ms\.", text)
+        assert took and cancel * 1e3 - 0.5 <= int(took.group(1)) <= cancel * 1e3 + 12
+    if cancel in ("raises", NEVER):
+        assert "The chassis task was cancelled" not in text
+    else:
+        assert "FAILED" not in text and c.finished.is_set()
+
+
+@pytest.mark.parametrize("cancel", CANCELS)
+@pytest.mark.parametrize("cause, code", [("Ctrl-C", 130), ("torque", 2), ("status", 2)])
+@pytest.mark.parametrize("kind", ["full", "mixed", "step"])
+def test_a_chassis_cancel_of_any_length_costs_no_braking_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                              caplog: pytest.LogCaptureFixture, kind: str, cause: str,
+                                                              code: int, cancel) -> None:
+    """An abort in a chassis leg with the arms at speed. The cancel call takes 0 to 600 ms, raises, or never
+    returns: it is issued at once, in its own thread, and the braking targets go out every 10 ms down to rest all
+    the same (called in line, a call of 15 ms cost every one of them and the arms stopped dead from 0.5 rad/s).
+    The message says how the cancel ended. Nothing is sent after the brake, also while the answer is waited for."""
+    robot = _robot_for(kind)
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        got, plan = _abort_in_a_leg(monkeypatch, tmp_path, robot, kind, cause, cancel=cancel)
+    assert got == code
+    text = caplog.text
+    # the request that Ctrl-C interrupted did not go out: the first braking target is one slot later
+    brakes = _braked_to_rest(robot, text, rs.STEP_ACCEL if kind == "step" else 3.0,
+                             first_gap=(2 if cause == "Ctrl-C" else 1) * rs.SERVO_PERIOD)
+    sent = robot.servo_sent
+    v = max(abs(y - x) for x, y in zip(sent[brakes[0] - 2][2], sent[brakes[0] - 1][2])) / (sent[brakes[0] - 1][0] - sent[brakes[0] - 2][0])
+    assert v > (0.2 if kind == "step" else 0.3)                      # the arms were at speed
+    _cancel_said(robot, text, cancel)
+    if kind != "step":
+        assert robot.cancelled_at is not None and robot.cancelled_at <= sent[brakes[0]][0]
+        _held_on_the_path(robot, plan, text)
+    else:
+        n = len(sent)
+        robot.advance(2.0)
+        assert len(robot.servo_sent) == n and "No further joint target is sent" in text
+
+
+def test_a_second_ctrl_c_while_the_cancel_is_waited_for_is_said(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                caplog: pytest.LogCaptureFixture) -> None:
+    """The cancel call does not return; the operator presses Ctrl-C again 0.3 s after the brake. The arms were
+    braked, the abort message is whole, the exit code is that of the first Ctrl-C, and the cancel is said as not
+    answered."""
+    class Again(FlowRobot):
+        def advance(self, dt: float) -> None:
+            super().advance(dt)
+            if self.cancel_calls and self.t > self.cancel_calls[0][0] + 0.4 and not getattr(self, "again", False):
+                self.again = True
+                raise KeyboardInterrupt
+
+    robot = Again()
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        got, plan = _abort_in_a_leg(monkeypatch, tmp_path, robot, "mixed", "Ctrl-C", cancel=NEVER)
+    assert got == 130 and robot.again
+    _braked_to_rest(robot, caplog.text, 3.0, first_gap=2 * rs.SERVO_PERIOD)
+    assert re.search(r"The chassis cancel FAILED \(the wait for the answer of cancel_task was ended by Ctrl-C 0\.4\d s after "
+                     r"the call, without an answer\): it is NOT known whether the chassis task was cancelled and a leg was "
+                     r"under way: hardware E-STOP now\.", caplog.text)
+    assert robot.log.count("cancel") == 1
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+def test_a_second_ctrl_c_in_the_brake_is_said_and_the_cancel_is_still_collected(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """Ctrl-C again at the third braking target, with a cancel call of 100 ms under way: the brake ends there and
+    says so (not "braked"), the cancel is not issued again, and its answer is still waited for and said."""
+    class Again(FlowRobot):
+        def joint_servo_control(self, req, *args, **kw) -> int:
+            if self.detail == "g2_scoop:brake" and self.log.count("g2_scoop:brake") == 2 and not getattr(self, "again", False):
+                self.again = True
+                raise KeyboardInterrupt
+            return super().joint_servo_control(req, *args, **kw)
+
+    robot = Again()
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        got, plan = _abort_in_a_leg(monkeypatch, tmp_path, robot, "mixed", "Ctrl-C", cancel=0.1)
+    assert got == 130 and robot.again
+    assert "Braking the arms along the planned path FAILED (Ctrl-C again, during the brake) after 2 braking target(s)" in caplog.text
+    assert "braked along the planned path" not in caplog.text and robot.log.count("g2_scoop:brake") == 2
+    assert robot.log.count("cancel") == 1 and re.search(r"The chassis task was cancelled\. cancel_task answered after 1[01]\d ms\.",
+                                                        caplog.text)
+    n = len(robot.servo_sent)
+    robot.advance(2.0)
+    assert len(robot.servo_sent) == n
+
+
+def test_no_thread_for_the_cancel_is_said_as_failed_and_the_arms_are_braked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                           caplog: pytest.LogCaptureFixture) -> None:
+    """The cancel thread cannot be started: the call is not made in line (it could hold up the brake or hang the
+    abort); the arms are braked and the message says that the chassis was NOT cancelled."""
+    robot = FlowRobot()
+    robot.no_thread = True
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        got, plan = _abort_in_a_leg(monkeypatch, tmp_path, robot, "mixed", "torque")
+    assert got == 2 and "cancel" not in robot.log
+    _braked_to_rest(robot, caplog.text, 3.0)
+    assert ("The chassis cancel FAILED (its thread could not be started, RuntimeError: can't start new thread): the chassis "
+            "task was NOT cancelled and a leg was under way: hardware E-STOP now.") in caplog.text
+
+
+@pytest.mark.parametrize("rc, ok", [(None, True), (0, True), (True, True), (False, False), (7, False), ("busy", False)])
+def test_a_cancel_that_is_refused_is_said_as_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                    caplog: pytest.LogCaptureFixture, rc, ok: bool) -> None:
+    """What cancel_task returns: nothing, or a success code, is a cancel; False or another code is a refusal."""
+    def cancel_task(self):
+        self.robot.log.append("cancel")
+        return rc
+    monkeypatch.setattr(FlowPnc, "cancel_task", cancel_task)
+    robot = FlowRobot()
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        got, plan = _abort_in_a_leg(monkeypatch, tmp_path, robot, "mixed", "torque")
+    assert got == 2 and robot.log.count("cancel") == 1
+    assert ("The chassis task was cancelled." in caplog.text) == ok
+    assert (f"The chassis cancel FAILED (cancel_task returned {rc!r}): the chassis task was NOT cancelled and a leg was under "
+            "way: hardware E-STOP now.") in caplog.text or ok
+
+
+def test_an_abort_at_rest_cancels_once_and_does_not_hang_on_a_call_that_never_returns(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """No leg under way when the run is aborted (a wrong answer at the pose check after the first leg): the cancel is issued once,
+    in its thread as well, and a call that never returns ends in the message after 1 s, not in a hang."""
+    robot = SimRobot()
+    robot.cancel_cost = NEVER
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run_step(monkeypatch, _doc(tmp_path), robot, operator=Operator(pose="no")) == 2    # after the first leg
+    assert robot.log == ["drive:+0.000,+0.000,-90.0", "cancel"] and robot.cancel_calls[0][1] is False
+    assert re.search(r"The chassis cancel FAILED \(cancel_task has given no answer 1\.0\d s after the call\): it is NOT "
+                     r"known whether the chassis task was cancelled \(no leg of this run was under way\): hardware E-STOP "
+                     r"if the chassis moves\.", caplog.text)
+
+
+@pytest.mark.parametrize("cost, held", [(0.0, False), (0.008, True), (0.012, True), (0.014, True)])
+def test_the_brake_after_a_target_lost_in_the_send_call_stays_inside_the_step_limit(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, cost: float, held: bool) -> None:
+    """The servo call raises with the stream at 0.5 rad/s: that target did not go out. With a target every 10 ms the
+    first braking target is 10 mrad from the last that went out; with reads of 8 to 14 ms (gaps of 20 ms) the time
+    law is 15 mrad on, above the step limit of 13.75, and the brake used to be refused there and end with the
+    target at speed. The braking target is now put on the path inside the limit and the brake goes on to rest."""
+    class Breaks(FlowRobot):
+        slow_from = broke = None
+
+        def joint_servo_control(self, req, *args, **kw) -> int:
+            if self.slow_from is not None and self.n_sent >= self.slow_from + 4 and not self.broke:
+                self.broke = True
+                raise RuntimeError("link down")
+            return super().joint_servo_control(req, *args, **kw)
+
+    robot = Breaks(read_cost=lambda r: cost if r.slow_from is not None else 0.0)
+    plan = _flow_doc(tmp_path)
+    _when_then(monkeypatch, lambda d: d.v_sent >= 0.48, lambda: setattr(robot, "slow_from", robot.n_sent))
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 3
+    text, sent = caplog.text, robot.servo_sent
+    assert "unexpected error, RuntimeError: link down" in text and "braked along the planned path" in text
+    assert "FAILED" not in text and "is a jump" not in text
+    assert ("put nearer on the path than the time law had them, to stay inside the step limit" in text) == held
+    brakes = [i for i, x in enumerate(sent) if x[1] == "g2_scoop:brake"]
+    assert len(brakes) >= 5 and brakes == list(range(brakes[0], len(sent)))
+    steps = [max(abs(y - x) for x, y in zip(sent[i - 1][2], sent[i][2])) for i in brakes]
+    assert max(steps) <= rs.SERVO_STEP and (steps[0] > 0.013) == held              # at the limit, not over it
+    assert all(b <= a + 1e-9 for a, b in zip(steps[1:], steps[2:])) and steps[-1] <= 3.0 * rs.SERVO_PERIOD ** 2 * 1.5
+    assert all(abs(sent[i][0] - sent[i - 1][0] - rs.SERVO_PERIOD) < 1e-9 for i in brakes[1:])
+    # never backwards: every braking target is further along the path than the one before
+    r2 = [x[2][rp.COMMANDED.index(R2)] for x in sent[brakes[0] - 1:]]
+    assert all(b <= a + 1e-12 for a, b in zip(r2, r2[1:]))
+    _held_on_the_path(robot, plan, text)
 
 
 def test_a_slot_lost_now_and_then_in_a_flowing_run_is_accepted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
