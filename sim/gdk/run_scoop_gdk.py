@@ -180,9 +180,12 @@ SERVO_CONTROL_PERIOD = 0.012   # s, control_period of every request: a little ab
 SERVO_GAP = 0.025          # s: a target this long after the one before still goes on with the time law (one lost
 #                            slot is 0.020); later, the arm is taken to be at rest on the last target: a late request
 SERVO_MIN_GAP = 0.004      # s: no target goes out sooner than this after a slot was missed (the slot is skipped)
+SERVO_READ_SPARE = SERVO_PERIOD - SERVO_MIN_GAP   # s: a joint state read longer than this costs the next target its
+#                            slot. The brake reads the state only while the reads are shorter (FlowDriver.brake)
 SERVO_STEP = rp.MAX_SPEED * SERVO_GAP * 1.1    # rad: the largest change of a joint from one request to the next
 SERVO_LAG = 0.03           # s the joints are expected behind the target: one control period, the servo, the reading
-# A stream that cannot keep its pace is aborted (braked on the path), whatever the cause:
+# A stream that cannot keep its pace is aborted (braked on the path where its last target has not run out), whatever
+# the cause:
 SERVO_LATE_MANY, SERVO_LATE_SPAN = 3, 2.0      # this many late targets (above SERVO_GAP) within so many s: each one is
 #                            a dead stop of the arm from speed and a start from rest, so one may be chance, three are not
 SERVO_SLOW_GAP = 0.015     # s: a gap above this is a missed slot (the grid gives 0.010; above the control period)
@@ -1763,6 +1766,10 @@ class FlowDriver:
         self.t_piece = self.cmd = self.tau
         self.q_seen: tuple[float, ...] | None = None    # the last joint reading of a run
         self.t_last = time.monotonic()                       # when the time law was last moved on (a request follows it)
+        self.v_sent = 0.0                                    # rad/s: the speed of the last target sent (fastest joint)
+        self.ran_out: tuple[float, float, float] | None = None   # the last target that ran out at speed: when, how
+        #                                                      old it was by then (s), its speed (rad/s)
+        self.read_took = 0.0                                 # s: how long the last joint state read of the stream took
         self.hist: list[tuple[float, float]] = []       # (time, plan time of the target) of the last requests
         self.late, self.waited = 0, 0.0                 # requests that came late; s the command stood still inside a piece
         self.late_at: list[float] = []                  # when the last late targets came
@@ -2003,6 +2010,8 @@ class FlowDriver:
         """Send the target: the posture the time law has reached (self.tau)."""
         p = self.p
         self.g2.servo(p.posture(p.s_at(self.tau)), detail)
+        # the speed of this target (rad/s, its fastest joint): what the stream ends at if no target follows
+        self.v_sent = self.rate * max(abs(v) for v, _, _ in p.rows(self.tau, False))
 
     def _advance(self, dt: float, want: float | None, caps: list) -> None:
         """Move the target on by dt of real time: the time scale goes toward `want` no faster than the ramps and
@@ -2069,6 +2078,7 @@ class FlowDriver:
         while True:
             t = time.monotonic()
             before, q = q, g2.read()                     # the effort of this reading goes to the torque guard
+            self.read_took = time.monotonic() - t
             self.q_seen = q
             if silent and (t - read_at) * self.rate > FLOW_READ_GAP:
                 # (where the arms move, a gap this long is a late target first: the arms have stopped on the last one)
@@ -2131,6 +2141,8 @@ class FlowDriver:
                 # the last target ran out long before this request: the arms are at rest on it. Go on from there,
                 # from rest. Counted whatever the time scale was (a request after a late one finds it 0)
                 self.late += 1
+                if self.v_sent > MOVING_SPEED:           # for the message of an abort that finds the target at rest
+                    self.ran_out = (now, gap, self.v_sent)
                 self.late_at = [x for x in self.late_at if now - x <= SERVO_LATE_SPAN] + [now]
                 LOG.warning("  a target came %.0f ms after the one before, %s: the motion starts again from rest on the "
                             "last target", gap * 1e3, self.where())
@@ -2220,40 +2232,85 @@ class FlowDriver:
     def brake(self) -> str:
         """An abort in motion: cancel the chassis leg under way, then take the time scale to 0 as fast as the plan's
         acceleration limits allow, the target staying on the planned path and before every stop it was held to.
-        After the last of these targets nothing more is sent (ScoopG2.stop). Returns what was done, for the message."""
+        After the last of these targets nothing more is sent (ScoopG2.stop). Returns what was done, for the message.
+
+        The braking targets come first. Each goes out in its slot before anything else is done, and the joint state
+        is read after it, only for the record of the torque guard (nothing read here can stop the brake), and only
+        while the reads are quick: once one took more than SERVO_READ_SPARE (the last of the stream, or one in the
+        brake) there are no more, since a longer read costs the next target its slot and a few of them let the
+        target run out at speed. Where the last target had run out already when the brake begins (it is older than
+        SERVO_GAP), or a braking target comes that late, the arms have stopped on it by themselves; no braking
+        target follows, and the message says that, not "braked"."""
         g2, p = self.g2, self.p
+        sent = 0
         try:
             if g2.leg_running:
                 g2.cancel_chassis()
-            if self.rate <= 0.0:
-                return ""
             if self.silent:                  # no arm moves in this piece and nothing of it was sent: nothing to brake
                 self.rate = 0.0
                 return ""
             t0 = time.monotonic()
+            age, v_end = t0 - self.t_last, self.v_sent
+            if age <= SERVO_GAP and self.rate <= 0.0:
+                return self._at_rest(t0)     # the last target is at rest
             s0, caps = p.s_at(self.tau), self.caps or [p.brake_curve(p.duration, chassis=False)]
-            pace = Pacer(self.t_last)        # the law goes on from the last request, on its grid
-            while self.rate > 0.0 and time.monotonic() - t0 < FLOW_BRAKE_TIMEOUT:
-                pace.wait()
-                try:
-                    g2.read()                # the torque guard goes on seeing the effort; nothing here stops the brake
-                except BaseException:
-                    pass
+            quick = self.read_took <= SERVO_READ_SPARE
+            if age < SERVO_PERIOD:           # the first braking target: one period after the last target, or at
+                time.sleep(SERVO_PERIOD - age)       # once when that is over already (never sooner: no burst)
+            pace = Pacer()                   # the grid of the brake starts with its first target
+            while self.rate > 0.0 or sent == 0:
                 now = time.monotonic()
-                if now - self.t_last > SERVO_GAP:
-                    self.rate = 0.0          # the last target ran out: the arms are at rest on it
-                    self._mark(now, rest=True)
+                age = now - self.t_last
+                if age > SERVO_GAP or now - t0 >= FLOW_BRAKE_TIMEOUT:
                     break
-                self._advance(now - self.t_last, None, caps)
+                self._advance(age, None, caps)
                 self._mark(now)
                 self.t_last = now
                 self._request("g2_scoop:brake")
+                sent += 1
+                if self.rate <= 0.0:
+                    break
+                if quick:                    # the torque guard goes on seeing the effort
+                    t = time.monotonic()
+                    try:
+                        g2.read()
+                    except BaseException:
+                        pass
+                    quick = time.monotonic() - t <= SERVO_READ_SPARE
+                pace.wait()
+            if self.rate <= 0.0 and sent:
+                self.cmd = self.tau
+                return (f"The arms were braked along the planned path: the target came to rest "
+                        f"{time.monotonic() - t0:.2f} s and {p.s_at(self.tau) - s0:.3f} rad of path later, {self.where()}.")
+            # the stream ended with the target short of rest: the arms stop on the last target by themselves
+            v_end = self.v_sent if sent else v_end
+            self.rate = 0.0
+            self._mark(time.monotonic(), rest=True)
             self.cmd = self.tau
-            return (f"The arms were braked along the planned path: the target came to rest {time.monotonic() - t0:.2f} s "
-                    f"and {p.s_at(self.tau) - s0:.3f} rad of path later, {self.where()}.")
+            if not sent and v_end <= MOVING_SPEED:
+                return self._at_rest(t0)     # it ran out at rest (the target after a late one starts from rest)
+            why = (f"the last target was {age * 1e3:.0f} ms old (a target runs out after {SERVO_GAP * 1e3:.0f} ms)"
+                   if age > SERVO_GAP else f"the target was not at rest after {FLOW_BRAKE_TIMEOUT:g} s of braking")
+            end = (f"the stream ended with the target at {v_end:.2f} rad/s (its fastest joint), {self.where()}, and "
+                   "the arms stopped on that target by themselves")
+            if not sent:
+                return f"No braking target was sent: {why} when the brake began, so {end}."
+            return (f"Braking along the planned path was cut short after {sent} braking target(s), "
+                    f"{p.s_at(self.tau) - s0:.3f} rad of path on: {why}, so {end}.")
         except BaseException as exc:
-            return (f"Braking the arms along the planned path FAILED ({type(exc).__name__}: {exc}): the stream ended "
-                    "with the target still moving, the arms stop on it by themselves.")
+            return (f"Braking the arms along the planned path FAILED ({type(exc).__name__}: {exc}) after {sent} braking "
+                    "target(s): the stream ended with the target still moving, the arms stop on it by themselves.")
+
+    def _at_rest(self, now: float) -> str:
+        """The words of a brake that found the target at rest. Where it is at rest because a late target ended the
+        stream at speed shortly before, that is said: this stop was not a brake along the path either."""
+        if self.ran_out is None or now - self.ran_out[0] > SERVO_LATE_SPAN:
+            return ""
+        t, gap, v = self.ran_out
+        return (f"Nothing was left to brake, the target was at rest: {now - t:.2f} s before, the stream had ended with the "
+                f"target at {v:.2f} rad/s (its fastest joint) when the next target came {gap * 1e3:.0f} ms after it (a "
+                f"target runs out after {SERVO_GAP * 1e3:.0f} ms), and the arms stopped on that target by themselves; "
+                "the motion started again from rest there.")
 
     def stream_line(self) -> str:
         return (f"{self.g2.targets} targets sent; the longest gap between two of a stream {self.gap_max * 1e3:.0f} ms, "

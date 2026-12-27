@@ -24,7 +24,8 @@ import run_poc_gdk as rp
 import run_scoop_gdk as rs
 from plan_hash import plan_hash
 from test_run_poc_gdk import SERVO_MODE, _navi_req
-from test_run_scoop_gdk import (B5, L1, LOOSE, NJ, R1, R2, R4, TICK, X0, Y0, OneFrozen, Operator, Prompts, SimRobot, _every,
+from test_run_scoop_gdk import (B5, L1, LOOSE, NJ, R1, R2, R4, SLOW_READS, TICK, X0, Y0, OneFrozen, Operator, Prompts,
+                                SimRobot, _every, stream_end,
                                 _gaps, _jitter, _now_and_then, _row, _sent, _slow_after, _sync, free_the_fake_robots, same_stream,  # noqa: F401 (the fixture)
                                 every_typed_gate_says_what_to_type, install_fake, never_the_wrong_interface)
 
@@ -1597,6 +1598,22 @@ def test_a_slow_loop_in_a_flowing_run_does_not_go_unseen(tmp_path: Path, monkeyp
     assert ("targets came more than 15 ms after the one before" in caplog.text) == (not late)
     assert ("braked along the planned path" in caplog.text) == (not late)
     assert len(robot.servo_sent) < 100 + 2 * rs.SERVO_SLOW_WINDOW + 100 and _sent_accel(robot) <= 3.0 * 1.02
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+@pytest.mark.parametrize("speed", ["0.25", "0.5"])
+@pytest.mark.parametrize("cost, braked", SLOW_READS)
+def test_slow_state_reads_in_a_flowing_run_do_not_take_the_braking_targets_away(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, cost: float, braked: bool,
+        speed: str) -> None:
+    """As for the step plans: reads of up to 15 ms end in an abort that is braked on time along the path; from 20 ms
+    on the stream ends at speed with the first late target, and the message says that and not braked."""
+    plan, robot = _flow_doc(tmp_path), FlowRobot(read_cost=lambda r: cost if r.n_sent >= 100 else 0.0)
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before", speed=speed) == 2
+    v = stream_end(robot, caplog.text, braked, accel=3.0)
+    assert 0.5 * float(speed) < v <= float(speed) * (1 + 1e-6)                        # the stream was at speed
+    assert ("does not keep its pace" in caplog.text) == braked
     _held_on_the_path(robot, plan, caplog.text)
 
 

@@ -2587,6 +2587,7 @@ def test_three_late_targets_within_two_seconds_abort(tmp_path: Path, monkeypatch
     assert ("3 targets within 2 s came more than 25 ms after the one before" in caplog.text) == (code == 2)
     if code:
         assert "braked along" not in caplog.text and "No further joint target is sent" in caplog.text
+        assert "by themselves" in caplog.text      # every one of these ended the stream at speed: the message says it
         _stopped(robot, caplog.text, braked=False)
 
 
@@ -2626,6 +2627,106 @@ def test_a_slow_loop_does_not_go_unseen(tmp_path: Path, monkeypatch: pytest.Monk
     late = sum(b[0] - a[0] > rs.SERVO_GAP for a, b in zip(robot.servo_sent, robot.servo_sent[1:]) if a[1] == b[1])
     assert late <= 3 and len(robot.servo_sent) < 100 + 2 * rs.SERVO_SLOW_WINDOW + 100       # stopped early, not at the end
     assert _sent(robot)[0] <= rs.STEP_ACCEL * 1.02
+
+
+def stream_end(robot: SimRobot, text: str, braked: bool, accel: float = rs.STEP_ACCEL) -> float:
+    """What was sent, the speed of the target at the end of the stream and the message tell ONE story. Braked: the
+    last targets are braking targets, one every 10 ms from the last target of the motion on, down to rest inside the
+    acceleration limit, and the message says braked. Not braked: no braking target was sent, the message does not
+    say braked, and it gives the speed the target had when the stream ended and how late the next one was, as the
+    recorded targets show them. Returns the speed of the target (fastest joint) when the stream ended."""
+    sent = robot.servo_sent
+
+    def speed(i: int) -> float:
+        (t0, _, a), (t1, _, b) = sent[i - 1], sent[i]
+        return max(abs(y - x) for x, y in zip(a, b)) / (t1 - t0)
+
+    brakes = [i for i, x in enumerate(sent) if x[1] == "g2_scoop:brake"]
+    said = re.search(r"the stream (?:had )?ended with the\s+target at ([0-9.]+) rad/s", text)
+    assert _sent(robot)[0] <= accel * 1.02
+    assert ("braked along the planned path" in text) == braked == bool(brakes) and "FAILED" not in text
+    if braked:
+        assert brakes == list(range(brakes[0], len(sent))) and not said
+        assert all(abs(sent[i][0] - sent[i - 1][0] - rs.SERVO_PERIOD) < 1e-9 for i in brakes)   # on time, every one
+        assert speed(len(sent) - 1) <= accel * rs.SERVO_PERIOD * 1.5                            # down to rest
+        steps = [speed(i) for i in range(brakes[0] - 1, len(sent))]
+        assert all(b <= a + 1e-9 for a, b in zip(steps, steps[1:]))                             # slower and slower
+        return speed(brakes[0] - 1)
+    late = next(i for i in range(1, len(sent)) if sent[i][0] - sent[i - 1][0] > rs.SERVO_GAP and sent[i][1] == sent[i - 1][1]
+                and "[rest]" not in sent[i][1] and speed(i - 1) > rs.MOVING_SPEED)
+    gap = re.search(r"the next target came (\d+) ms after it", text)
+    assert said and gap and "the arms stopped on that target by themselves" in text
+    assert float(said.group(1)) == pytest.approx(speed(late - 1), abs=0.011)
+    assert int(gap.group(1)) == pytest.approx((sent[late][0] - sent[late - 1][0]) * 1e3, abs=1)
+    assert sent[late][2] == sent[late - 1][2] and sent[-1][2] == sent[-2][2]         # from rest again; at rest at the end
+    return speed(late - 1)
+
+
+SLOW_READS = [(0.008, True), (0.014, True), (0.015, True), (0.020, False), (0.024, False), (0.030, False), (0.100, False)]
+
+
+@pytest.mark.parametrize("speed", ["0.25", "0.5"])
+@pytest.mark.parametrize("cost, braked", SLOW_READS)
+def test_slow_state_reads_do_not_take_the_braking_targets_away(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                              caplog: pytest.LogCaptureFixture, cost: float, braked: bool,
+                                                              speed: str) -> None:
+    """From the 100th target on every joint state read takes `cost`. Up to 15 ms a slot is lost each time, the
+    stream is aborted for its pace and the brake sends its targets on time, without reading the state again (a read
+    of 15 ms between two braking targets used to let the first one come too late: none was sent, and the message
+    said braked all the same). From 20 ms on every target is late: the stream ends at speed with the first of them,
+    which the abort says, and it does not say braked. (A read of 15 ms makes the first gap 25 ms and a little, one
+    late target, and gaps of 20 ms after it.)"""
+    plan, robot = _one_move(tmp_path), SimRobot(read_cost=lambda r: cost if r.n_sent >= 100 else 0.0)
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--speed", speed) == 2
+    v = stream_end(robot, caplog.text, braked)
+    top = min(float(speed), 0.25)             # a step plan's bound allows 0.25 rad/s at most, whatever --speed says
+    # the stream was at speed: at full speed, or (15 ms: the first slow read made one late target) on the way back to it
+    assert v == pytest.approx(top, rel=0.02) if cost != 0.015 else 0.5 * top < v <= top
+    assert ("does not keep its pace" in caplog.text) == braked
+    assert ("3 targets within 2 s came" in caplog.text) == (not braked)
+    _stopped(robot, caplog.text, braked=braked)
+
+
+def test_a_target_that_ran_out_before_the_brake_is_not_called_braked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                    caplog: pytest.LogCaptureFixture) -> None:
+    """The third late target comes with the stream at speed again: it is not sent, the last target is 40 ms old when
+    the brake begins. No braking target goes out, and the message says how old the last target was, at what speed
+    the stream ended and that the arms stopped by themselves."""
+    plan, robot = _one_move(tmp_path), SimRobot(late={300: 0.03, 350: 0.03, 400: 0.03})
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--speed", "0.25") == 2
+    sent = robot.servo_sent
+    v = max(abs(y - x) for x, y in zip(sent[-2][2], sent[-1][2])) / (sent[-1][0] - sent[-2][0])
+    said = re.search(r"No braking target was sent: the last target was (\d+) ms old \(a target runs out after 25 ms\) when the "
+                     r"brake began, so the stream ended with the target at ([0-9.]+) rad/s", caplog.text)
+    assert said and int(said.group(1)) == 40 and float(said.group(2)) == pytest.approx(v, abs=0.011) and v > 0.2
+    assert "the arms stopped on that target by themselves" in caplog.text and "braked along" not in caplog.text
+    _stopped(robot, caplog.text, braked=False)
+
+
+def test_a_slow_read_inside_the_brake_ends_it_and_the_message_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                     caplog: pytest.LogCaptureFixture) -> None:
+    """The reads were quick, so the brake reads the state after its first target, and that read takes 100 ms: the
+    target ran out. One braking target was sent; the message does not say the arms were braked to rest."""
+    class Breaks(SimRobot):
+        def joint_servo_control(self, req, *args, **kw) -> int:
+            if self.n_sent == 300 and not getattr(self, "broke", False):
+                self.broke = True
+                raise KeyboardInterrupt
+            return super().joint_servo_control(req, *args, **kw)
+
+    robot = Breaks(read_cost=lambda r: 0.1 if r.servo_sent and r.servo_sent[-1][1] == "g2_scoop:brake" else 0.0)
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, _one_move(tmp_path), robot, "--speed", "0.5") == 130
+    sent = robot.servo_sent
+    v = max(abs(y - x) for x, y in zip(sent[-2][2], sent[-1][2])) / (sent[-1][0] - sent[-2][0])
+    said = re.search(r"Braking along the planned path was cut short after 1 braking target\(s\), [0-9.]+ rad of path on: the "
+                     r"last target was (\d+) ms old .*so the stream ended with the target at ([0-9.]+) rad/s", caplog.text)
+    assert [d for _, d, _ in sent].count("g2_scoop:brake") == 1 and sent[-1][1] == "g2_scoop:brake"
+    assert said and int(said.group(1)) >= 100 and float(said.group(2)) == pytest.approx(v, abs=0.02) and v > 0.2
+    assert "braked along the planned path" not in caplog.text and "stopped on that target by themselves" in caplog.text
+    _stopped(robot, caplog.text, braked=None)
 
 
 def test_the_stream_report_says_what_jitter_there_was(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
