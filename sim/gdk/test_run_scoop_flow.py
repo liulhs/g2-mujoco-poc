@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import random
 import os
 import re
 import sys
@@ -23,8 +24,9 @@ import run_poc_gdk as rp
 import run_scoop_gdk as rs
 from plan_hash import plan_hash
 from test_run_poc_gdk import SERVO_MODE, _navi_req
-from test_run_scoop_gdk import (B5, L1, LOOSE, NJ, R1, R2, R4, TICK, X0, Y0, Operator, SimRobot, _jitter, _row, _sent, _sync,
-                                install_fake, never_the_wrong_interface)
+from test_run_scoop_gdk import (B5, L1, LOOSE, NJ, R1, R2, R4, TICK, X0, Y0, OneFrozen, Operator, Prompts, SimRobot, _every,
+                                _gaps, _jitter, _now_and_then, _row, _sent, _slow_after, _sync, free_the_fake_robots, same_stream,  # noqa: F401 (the fixture)
+                                every_typed_gate_says_what_to_type, install_fake, never_the_wrong_interface)
 
 # The stored plans are not in the repo: G2_FLOW_PLANS names their folders (several: separated like PATH; a plan is
 # taken from the first that has it, its replay report from beside it); without it those tests are skipped.
@@ -625,11 +627,11 @@ def test_frozen_readings_then_late_requests_abort_at_rest_and_hold_on_the_path(
     """The time scale is 0 when the abort comes (the late targets put it there), so nothing is braked; the stale
     reading is far behind the true joints, and nothing is sent at it."""
     plan = _flow_doc(tmp_path)
-    robot = FlowRobot(late={n: 0.08 for n in range(300, 306)})
+    robot = FlowRobot(late={n: 0.08 for n in range(300, 303)})
     robot.fault = dict(kind="frozen", when=lambda r: r.n_sent >= 292)
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
-    assert "targets in a row came" in caplog.text and "braked along" not in caplog.text
+    assert "3 targets within 2 s came" in caplog.text and "braked along" not in caplog.text
     _held_on_the_path(robot, plan, caplog.text)
 
 
@@ -714,21 +716,23 @@ def test_before_the_first_flowing_request_an_abort_leaves_the_arms_on_the_first_
     assert robot.servo_sent[-1][2] == rs.load_scoop_plan(plan).segs[0].qa
 
 
-@pytest.mark.parametrize("late, said", [
-    ({n: 0.08 for n in range(300, 306)}, "5 targets in a row came more than"),               # six in a row
-    ({n: 0.08 for n in range(300, 400, 2)}, "targets (not in a row) came more than"),
+@pytest.mark.parametrize("late, code", [
+    ({n: 0.08 for n in range(300, 303)}, 2),             # three in a row
+    ({300: 0.08, 350: 0.03, 420: 0.05}, 2),              # three within 2 s
+    ({300: 0.08, 301: 0.08}, 0),                         # two: accepted
+    ({200: 0.03, 320: 0.03, 440: 0.03, 560: 0.03}, 0),   # any three of these span more than 2 s
 ])
 def test_late_requests_are_counted_as_they_come(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                                caplog: pytest.LogCaptureFixture, late: dict, said: str) -> None:
-    """In a row means in a row, also when the time scale is 0 after the first of them; every second target late
-    is another rule with its own message. Four in a row go on."""
+                                                caplog: pytest.LogCaptureFixture, late: dict, code: int) -> None:
+    """Three late targets within SERVO_LATE_SPAN abort a flowing run too, across its moves and corners; the target
+    is at rest then (the late target put it there), so nothing is braked."""
     plan, robot = _flow_doc(tmp_path), FlowRobot(late=late)
     with caplog.at_level("ERROR", logger="g2_scoop"):
-        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
-    assert said in caplog.text and ("targets in a row came" in caplog.text) == said.startswith("5 targets in a row")
-    assert ("10 of the last " in caplog.text) == (not said.startswith("5 targets in a row"))
-    four = FlowRobot(late={n: 0.08 for n in range(300, 304)})
-    assert _run(monkeypatch, plan, four, "--no-step", "--i-have-run-this-before") == 0
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == code
+    assert ("3 targets within 2 s came more than 25 ms after the one before" in caplog.text) == (code == 2)
+    if code:
+        assert "braked along" not in caplog.text
+        _held_on_the_path(robot, plan, caplog.text)
 
 
 def test_no_local_path_and_no_missing_test_file_is_named_in_the_runner_files() -> None:
@@ -760,12 +764,12 @@ def test_a_bad_joint_reading_in_a_run_brakes_without_readings(tmp_path: Path, mo
 
 def test_slow_joint_state_reads_stop_a_flowing_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                    caplog: pytest.LogCaptureFixture) -> None:
-    ok = FlowRobot(read_cost=0.008)                         # 8 ms per read: a target every 10 ms still
+    ok = FlowRobot(read_cost=0.005)                         # 5 ms per read: a target every 10 ms still
     assert _run(monkeypatch, _flow_doc(tmp_path), ok, "--until", "HOVER") == 0
     plan, robot = _flow_doc(tmp_path), FlowRobot(read_cost=0.08)
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot) == 2
-    assert ("targets in a row came more than" in caplog.text or "too slowly to watch" in caplog.text) and robot.t < 20.0
+    assert ("targets within 2 s came more than" in caplog.text or "too slowly to watch" in caplog.text) and robot.t < 20.0
 
 
 # ---- 6. requests that are late or lost --------------------------------------------------------------------------
@@ -1455,8 +1459,9 @@ def test_the_targets_sent_for_every_stored_plan_keep_speed_and_acceleration(name
 @pytest.mark.parametrize("name", PLANS)
 def test_with_jitter_a_late_and_a_lost_target_the_stored_plans_keep_the_limits(name: str, speed: str,
                                                                               monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reads that take 0 to 12 ms (targets 4 to 22 ms apart), targets that block 30 and 100 ms, and lost ones."""
-    robot = FlowRobot(read_cost=_jitter(11, 0.012), late={400: 0.03, 1500: 0.1, 2600: 0.03}, lose=(700, 701, 2000))
+    """Reads that take 0 to 5 ms and every eighth one 12 ms (a slot lost now and then: targets 5 to 22 ms apart),
+    targets that block 30 and 100 ms (far apart), and lost ones."""
+    robot = FlowRobot(read_cost=_now_and_then(11, 0.012), late={400: 0.03, 1500: 0.1, 2600: 0.03}, lose=(700, 701, 2000))
     code, plan, loaded = _stored_run(monkeypatch, name, robot, speed=speed)
     acc, spd = _sent(robot)
     assert code == 0 and spd <= float(speed) * (1 + 1e-6) and acc <= _limit(loaded) * 1.02
@@ -1544,3 +1549,84 @@ def test_a_jump_of_the_wall_clock_in_a_flowing_run_changes_nothing(tmp_path: Pat
     assert robot.wall == jump and robot.servo_sent == plain.servo_sent and robot.log == plain.log and robot.t == plain.t
     assert "starts again from rest" not in caplog.text
 
+
+
+# ---- 18. the status thread, the pace of the stream, one frozen effort and the prompts, in a flowing run ----------
+@pytest.mark.parametrize("cost", [0.010, 0.020, 0.050])
+def test_a_status_call_of_any_length_never_delays_a_target_of_a_flowing_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                           cost: float) -> None:
+    """The case that ran 388 s instead of 50 with a 20 ms status call inside the loop: the targets now leave exactly
+    as with a call that takes no time."""
+    plan, plain, robot = _flow_doc(tmp_path), FlowRobot(), FlowRobot()
+    robot.status_cost = cost
+    assert _run(monkeypatch, plan, plain, "--no-step", "--i-have-run-this-before") == 0
+    assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 0
+    same_stream(robot, plain)
+    assert max(_gaps(robot)) <= rs.SERVO_PERIOD + 1e-9 and len(robot.status_reads) > 50
+
+
+@pytest.mark.parametrize("cost", [0.7, math.inf])
+@pytest.mark.parametrize("where", [_in_corner(3), _mid_leg(5)])
+def test_a_status_call_that_hangs_in_a_flowing_run_aborts_and_is_braked_on_the_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, where, cost: float) -> None:
+    plan, robot = _flow_doc(tmp_path), FlowRobot()
+    slow = {}
+    robot.status_cost = lambda r: slow.get("cost", 0.0)
+    _when_then(monkeypatch, where, lambda: slow.update(cost=cost, at=robot.t))
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
+    assert "no new motion control status for 0.6" in caplog.text
+    assert max(_gaps(robot)) <= rs.SERVO_PERIOD + 1e-9 and _sent_accel(robot) <= 3.0 * 1.02
+    if "braked along the planned path" in caplog.text:
+        t_brake = next(t for t, d, _ in robot.flow_sent if "brake" in d)
+        assert rs.STATUS_STALE - rs.STATUS_PERIOD - 0.02 <= t_brake - slow["at"] <= rs.STATUS_STALE + 0.05
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+@pytest.mark.parametrize("what", ["a 20 ms call every 14th cycle", "state reads of 8 to 15 ms", "every fifth slot lost"])
+def test_a_slow_loop_in_a_flowing_run_does_not_go_unseen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                         caplog: pytest.LogCaptureFixture, what: str) -> None:
+    rng = random.Random(5)
+    cost = {"a 20 ms call every 14th cycle": _every(14, 0.02), "every fifth slot lost": _every(5, 0.012),
+            "state reads of 8 to 15 ms": lambda robot: rng.uniform(0.008, 0.015) if robot.n_sent >= 100 else 0.0}[what]
+    plan, robot = _flow_doc(tmp_path), FlowRobot(read_cost=cost)
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
+    late = what == "a 20 ms call every 14th cycle"
+    assert ("3 targets within 2 s came" in caplog.text) == late
+    assert ("targets came more than 15 ms after the one before" in caplog.text) == (not late)
+    assert ("braked along the planned path" in caplog.text) == (not late)
+    assert len(robot.servo_sent) < 100 + 2 * rs.SERVO_SLOW_WINDOW + 100 and _sent_accel(robot) <= 3.0 * 1.02
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+def test_a_slot_lost_now_and_then_in_a_flowing_run_is_accepted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plan, robot = _flow_doc(tmp_path), FlowRobot(read_cost=_every(6, 0.012))        # 17 of 100 gaps are 20 ms
+    assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 0
+    assert _sent_accel(robot) <= 3.0 * 1.02 and robot.peak_speed <= 0.5 * (1 + 1e-6)
+
+
+class FrozenFlow(OneFrozen, FlowRobot):
+    pass
+
+
+def test_the_effort_of_one_joint_frozen_in_a_flowing_run_aborts_and_names_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                             caplog: pytest.LogCaptureFixture) -> None:
+    plan = _flow_doc(tmp_path)
+    robot = FrozenFlow(R1, lambda r: r.n_sent > 50)
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
+    assert f"the effort reading of {R1} has been the very same number" in caplog.text
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+def test_every_typed_gate_of_a_flowing_plan_says_what_to_type(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plan, op = _flow_doc(tmp_path), Prompts()
+    assert _run(monkeypatch, plan, FlowRobot(), operator=op) == 0
+    every_typed_gate_says_what_to_type(op, {"place", "bin", "estop", "reloc", "dig", "pose", "enter"})
+    assert len(op.texts["dig"]) == 1 and op.texts["dig"][0].startswith("  This run holds the FIRST PLUNGE into the product (")
+    assert op.texts["dig"][0].endswith(f"and does not stop before it. Type {rs.DIG_PHRASE}: ")
+    answers = iter([rs.RECHECK, "stop"])
+    op = Prompts(recheck=lambda: next(answers))
+    assert _run(monkeypatch, plan, FlowRobot(pose_error=(0.05, 0.0, 0.0)), "--pose-call", "Slam.get_pose", operator=op) == 2
+    every_typed_gate_says_what_to_type(op, {"offset", "recheck"})

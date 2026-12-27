@@ -2,11 +2,13 @@
 target and take time to move, with effort readings (no robot needed)."""
 from __future__ import annotations
 
+import gc
 import json
 import math
 import random
 import re
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -181,6 +183,7 @@ class SimRobot:
         self.stamps, self.effort_fault, self.torque, self.stiff = stamps, effort, torque, stiff or {}
         self.effort_faulted, self.efforts = False, []             # efforts: (time, {joint: Nm}) as read
         self.status, self.status_reads = status, []
+        self.status_cost, self.status_on_main, self.lock = 0.0, 0, None    # s a status call takes (or a callable, inf: hangs)
         self.low_latency, self.planned, self.plan_busy = [], [], -1.0      # what must stay empty
 
     def advance(self, dt: float) -> None:
@@ -197,6 +200,8 @@ class SimRobot:
                 self.q[n] += max(-lim, min(lim, step))
             self.t += TICK
             self.trace.append(self.measured())
+        if self.lock is not None:
+            self.lock.tick()
 
     def measured(self) -> tuple[float, ...]:
         return tuple(self.q[n] + self.steady.get(n, 0.0) for n in rp.COMMANDED)
@@ -296,7 +301,14 @@ class SimRobot:
         return st
 
     def get_motion_control_status(self):
+        """Takes status_cost s of the robot's time, in which the caller is held up and the robot moves on: the
+        runner calls this from its status thread, never from the thread that streams."""
         self.status_reads.append(self.t)
+        main = threading.current_thread() is threading.main_thread()
+        self.status_on_main += main and self.lock is not None and self.lock.watch is not None      # once the thread runs
+        cost = self.status_cost(self) if callable(self.status_cost) else self.status_cost
+        if cost and self.lock is not None and not main:
+            self.lock.wait_until(self.t + cost)
         code, text, mode = self.status(self) if self.status else (0, "", SERVO_MODE)
         return types.SimpleNamespace(error_code=code, error_msg=text, mode=mode)
 
@@ -369,6 +381,53 @@ class Operator:
         return reply() if callable(reply) else reply
 
 
+ROBOTS: list = []          # the fake robots of the test under way
+
+
+@pytest.fixture(autouse=True)
+def free_the_fake_robots():
+    """A fake robot keeps every posture it went through, every target and every effort it reported: hundreds of MB
+    over a whole stored plan. They are dropped when the test is over, whoever still holds the robot."""
+    yield
+    for robot in ROBOTS:
+        for name in ("trace", "servo_sent", "efforts", "log", "status_reads"):
+            getattr(robot, name).clear()
+        robot.lock = None
+        getattr(robot, "during", {}).clear()
+    ROBOTS.clear()
+    gc.collect()
+
+
+class Lockstep:
+    """The status thread of the runner on the fake robot's clock. The thread is a real one; time is the robot's,
+    which moves only when the streaming thread sleeps or reads. So the two take turns: the status thread waits
+    here until the robot's time has come (its pause between two reads, and the time a read takes), and the
+    streaming thread, each time it has moved the clock, lets the status thread do all that is due before it goes
+    on. What a run does is then the same every time, and a status call takes robot time without taking any from
+    the stream, which is what a second thread means."""
+
+    def __init__(self, robot: SimRobot) -> None:
+        self.robot, self.cv, self.due, self.watch = robot, threading.Condition(), None, None
+
+    def wait_until(self, due: float) -> None:           # the status thread
+        stop = self.watch._stop
+        with self.cv:
+            self.due = due
+            self.cv.notify_all()
+            while self.robot.t < due and not stop.is_set():
+                self.cv.wait(0.02)
+            self.due = None
+
+    def tick(self) -> None:                             # the streaming thread, after the clock has moved
+        w, due = self.watch, self.due
+        if w is None or (due is not None and due > self.robot.t) or threading.current_thread() is w.thread:
+            return
+        with self.cv:
+            self.cv.notify_all()
+            while w.thread.is_alive() and not w._stop.is_set() and (self.due is None or self.due <= self.robot.t):
+                self.cv.wait(0.02)
+
+
 def install_fake(monkeypatch: pytest.MonkeyPatch, robot: SimRobot, operator: Operator, pnc, servo_answered: bool = True) -> None:
     """The fake agibot_gdk, the fake clock and the operator. `servo_answered`: what the FAKE robot answers to the
     questions about the servo interface; the real one has not been asked."""
@@ -391,6 +450,22 @@ def install_fake(monkeypatch: pytest.MonkeyPatch, robot: SimRobot, operator: Ope
                                 JointServoControlReq=Req, Slam=Slam)
     monkeypatch.setitem(sys.modules, "agibot_gdk", gdk)
     monkeypatch.setattr(rs.ScoopG2, "servo", servo)
+    lock = robot.lock = Lockstep(robot)
+    ROBOTS.append(robot)
+    real_start, real_stop = rs.StatusWatch.start, rs.StatusWatch.stop
+
+    def start(self) -> None:
+        lock.watch = self
+        real_start(self)
+
+    def stop(self) -> None:
+        self._stop.set()
+        with lock.cv:
+            lock.cv.notify_all()
+        real_stop(self)
+    monkeypatch.setattr(rs.StatusWatch, "start", start)
+    monkeypatch.setattr(rs.StatusWatch, "stop", stop)
+    monkeypatch.setattr(rs.StatusWatch, "_pause", lambda self, seconds: lock.wait_until(robot.t + seconds))
     monkeypatch.setattr(rs.time, "sleep", robot.advance)
     monkeypatch.setattr(rs.time, "monotonic", lambda: robot.t)
     # the wall clock is another clock, and a test may make it jump (robot.wall): the runner must not read it
@@ -409,6 +484,7 @@ def never_the_wrong_interface(robot: SimRobot) -> None:
     """After every run on the fake robot: the low-latency channel was never asked for (no argument but the request
     went to joint_servo_control), and no planned joint move (joint_control_request) was sent."""
     assert robot.low_latency == [] and robot.planned == []
+    assert robot.status_on_main == 0          # the status is read in a thread of its own, never by the stream
 
 
 def _run(monkeypatch: pytest.MonkeyPatch, plan: Path, robot: SimRobot, *extra: str, operator: Operator | None = None,
@@ -991,9 +1067,9 @@ def test_slow_joint_state_reads_stop_the_run(tmp_path: Path, monkeypatch: pytest
     robot = SimRobot(read_cost=0.05)        # 50 ms per read: no target can follow the one before in time
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, _one_move(tmp_path), robot) == 2
-    assert ("targets in a row came more than" in caplog.text or "too slowly" in caplog.text or "refuses to start" in caplog.text)
+    assert ("targets within 2 s came more than" in caplog.text or "too slowly" in caplog.text or "refuses to start" in caplog.text)
     assert max(abs(v) for v in robot.target.values()) < 0.01                    # nothing of the move was driven
-    robot = SimRobot(read_cost=0.008)       # 8 ms per read: a target every 10 ms still
+    robot = SimRobot(read_cost=0.005)       # 5 ms per read: a target every 10 ms still
     assert _run(monkeypatch, _one_move(tmp_path), robot) == 0
 
 
@@ -2030,7 +2106,7 @@ W6 = "idx66_arm_r_joint6"      # a wrist joint: rated 18 Nm, the limit at 65 % i
 LIMIT6 = rs.TORQUE_SHARE * 18.0
 
 
-W5 = "idx65_arm_r_joint5"      # rated 18 Nm in the public robot model (35 is also quoted: the guard takes the lower)
+W5 = "idx65_arm_r_joint5"      # rated 18 Nm in the public robot model (to be confirmed on the robot)
 
 
 def _ramp(joint: str, rate: float, when, top: float = 1e9):
@@ -2277,21 +2353,155 @@ def test_a_motion_control_error_or_a_change_of_mode_aborts_with_what_it_says(
         assert next(t for t, d, _ in robot.servo_sent if d == "g2_scoop:brake") - t_bad <= rs.STATUS_PERIOD + 0.03
 
 
-def test_the_status_is_read_about_every_150_ms_and_never_delays_a_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    class Costly(SimRobot):
-        def get_motion_control_status(self):
-            if self.servo_sent:
-                self.advance(0.004)              # the read takes 4 ms
-            return super().get_motion_control_status()
-    robot = Costly()
-    assert _run(monkeypatch, _one_move(tmp_path), robot) == 0
-    t0, t1 = robot.servo_sent[0][0], robot.servo_sent[-1][0]
-    reads = [t for t in robot.status_reads if t0 < t < t1]
+
+def _gaps(robot: SimRobot) -> list[float]:
+    """The times between two targets of one move (not across a rest, a prompt or a chassis leg)."""
+    sent = robot.servo_sent
+    return [b[0] - a[0] for a, b in zip(sent, sent[1:]) if a[1] == b[1] and "[rest]" not in a[1]]
+
+
+def same_stream(robot: SimRobot, plain: SimRobot) -> None:
+    """The same targets, for the same moves, the same time apart (the first result of a slow status call comes
+    later, so the run as a whole starts that much later: times are compared from the first target on)."""
+    assert robot.log == plain.log and len(robot.servo_sent) == len(plain.servo_sent)
+    assert [d for _, d, _ in robot.servo_sent] == [d for _, d, _ in plain.servo_sent]
+    assert max(abs(x - y) for a, b in zip(robot.servo_sent, plain.servo_sent) for x, y in zip(a[2], b[2])) < 1e-9
+    t0, u0 = robot.servo_sent[0][0], plain.servo_sent[0][0]
+    assert max(abs((a[0] - t0) - (b[0] - u0)) for a, b in zip(robot.servo_sent, plain.servo_sent)) < 1e-9
+
+
+@pytest.mark.parametrize("cost", [0.0, 0.004, 0.010, 0.020, 0.050])
+def test_a_status_call_of_any_length_never_delays_a_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cost: float) -> None:
+    """The call takes 0 to 50 ms of the robot's time, in the status thread: the targets leave exactly as with a
+    call that takes no time, and the status is read every 150 ms (or as often as the call allows)."""
+    plain, robot = SimRobot(), SimRobot()
+    robot.status_cost = cost
+    assert _run(monkeypatch, _doc(tmp_path), plain, "--until", "HOVER") == 0
+    assert _run(monkeypatch, _doc(tmp_path), robot, "--until", "HOVER") == 0
+    same_stream(robot, plain)
+    assert max(_gaps(robot)) <= rs.SERVO_PERIOD + 1e-9 and len(robot.servo_sent) > 500
+    reads = [t for t in robot.status_reads if t > robot.servo_sent[0][0]]        # those of the thread, in the run
     gaps = [b - a for a, b in zip(reads, reads[1:])]
-    assert len(reads) > 30 and 0.15 - 1e-9 <= min(gaps) and max(gaps) <= 0.17
-    sent = [t for t, _, _ in robot.servo_sent]
-    assert max(b - a for a, b in zip(sent, sent[1:])) <= rs.SERVO_PERIOD + 1e-9      # the grid holds: the read fits a period
-    assert rs.STATUS_PERIOD == 0.15
+    assert len(reads) > 30 and 0.15 - 1e-9 <= min(gaps) and max(gaps) <= 0.15 + 0.011
+    assert rs.STATUS_PERIOD == 0.15 and rs.STATUS_STALE == 0.6
+
+
+def _slow_after(n: int, cost: float):
+    return lambda robot: cost if robot.n_sent >= n else 0.0
+
+
+@pytest.mark.parametrize("cost, said", [(0.7, "no new motion control status for 0.6"), (math.inf, "no new motion control status for 0.6")])
+def test_a_status_call_of_700_ms_or_one_that_hangs_aborts_and_holds_up_no_target(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, cost: float, said: str) -> None:
+    """From the 200th target on the status call takes 700 ms, or never returns. The stream goes on at its pace;
+    the run is aborted when the last result is older than STATUS_STALE, and braked along the path."""
+    robot = SimRobot()
+    robot.status_cost = _slow_after(200, cost)
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, _one_move(tmp_path), robot) == 2
+    assert said in caplog.text and "the call hangs or takes that long" in caplog.text
+    assert max(_gaps(robot)) <= rs.SERVO_PERIOD + 1e-9
+    t_slow = robot.servo_sent[199][0]
+    t_brake = next(t for t, d, _ in robot.servo_sent if d == "g2_scoop:brake")
+    # the last good result is up to one status period older than the first slow call
+    assert rs.STATUS_STALE - rs.STATUS_PERIOD - 0.02 <= t_brake - t_slow <= rs.STATUS_STALE + 0.05
+    _stopped(robot, caplog.text)
+    assert _sent(robot)[0] <= rs.STEP_ACCEL * 1.02
+
+
+def test_a_status_call_that_raises_aborts_and_holds_up_no_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                 caplog: pytest.LogCaptureFixture) -> None:
+    def status(robot):
+        if robot.n_sent >= 200:
+            raise RuntimeError("bus gone")
+        return (0, "", SERVO_MODE)
+    robot = SimRobot(status=status)
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, _one_move(tmp_path), robot) == 2
+    assert "the motion control status could not be read (RuntimeError: bus gone)" in caplog.text
+    assert max(_gaps(robot)) <= rs.SERVO_PERIOD + 1e-9
+    t_brake = next(t for t, d, _ in robot.servo_sent if d == "g2_scoop:brake")
+    assert t_brake - robot.servo_sent[199][0] <= rs.STATUS_PERIOD + 0.03
+    _stopped(robot, caplog.text)
+
+
+@pytest.mark.parametrize("cost", [math.inf, 0.7])
+def test_a_status_call_that_gives_nothing_at_the_start_refuses_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                       caplog: pytest.LogCaptureFixture, cost: float) -> None:
+    robot = SimRobot()
+    robot.status_cost = cost
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, _one_move(tmp_path), robot) == 2
+    assert "the motion control status gave no result in 0.6 s" in caplog.text and "nothing was sent" in caplog.text
+    assert robot.servo_sent == [] and robot.log == [] and robot.operator.asked == []
+
+
+def _ctrl_c() -> str:
+    raise KeyboardInterrupt
+
+
+def test_the_status_thread_sends_nothing_and_ends_in_every_way_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It starts before the first target, calls nothing but the status getter, and is over after a good run, an
+    abort, a Ctrl-C and a refusal; it is a daemon thread, so a call that hangs cannot keep the process alive."""
+    seen, real = [], rs.StatusWatch.__init__
+
+    def init(self, call):
+        real(self, call)
+        seen.append(self)
+    monkeypatch.setattr(rs.StatusWatch, "__init__", init)
+    ways = [(SimRobot(), {}, 0), (SimRobot(fault=dict(kind="nan", joint=R1, when=_after("REACH", 100))), {}, 2),
+            (SimRobot(), dict(operator=Operator(enter=_ctrl_c)), 130), (SimRobot(), dict(scoops="B"), 2)]
+    hang = SimRobot()
+    hang.status_cost = _slow_after(200, math.inf)
+    for robot, kw, code in ways + [(hang, {}, 2)]:
+        before = len(seen)
+        assert _run(monkeypatch, _one_move(tmp_path), robot, **kw) == code
+        for w in seen[before:]:
+            assert w.thread.daemon and w._stop.is_set()
+            w.thread.join(1.0)
+            assert not w.thread.is_alive()
+            assert robot.status_reads and (not robot.servo_sent or robot.status_reads[0] < robot.servo_sent[0][0])
+    assert len(seen) >= 4
+    src = Path(rs.__file__).read_text()
+    body = src[src.index("class StatusWatch:"):src.index("# ---- the robot ----")]
+    assert "servo" not in body.split('"""')[2] and "cancel" not in body and "relative_move" not in body
+
+
+def test_the_status_watch_itself_in_real_time() -> None:
+    """Without the fake clock: a call of 30 ms, one that raises, one that hangs. stop() returns at once."""
+    import time as real
+    calls = {"n": 0}
+    gate = threading.Event()
+
+    def call():
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("no answer")
+        if calls["n"] >= 4:
+            gate.wait(5.0)
+        else:
+            gate.wait(0.03)
+        return types.SimpleNamespace(error_code=0, error_msg="", mode=5)
+    w = rs.StatusWatch(call)
+    period = rs.STATUS_PERIOD
+    try:
+        rs.STATUS_PERIOD = 0.05
+        w.start()
+        deadline, seen = real.monotonic() + 3.0, []
+        while real.monotonic() < deadline and calls["n"] < 4:
+            if w.last is not None and (not seen or seen[-1] is not w.last):
+                seen.append(w.last)
+            gate.wait(0.002)
+        assert calls["n"] == 4 and [bool(r[4]) for r in seen] == [False, True, False]
+        assert seen[1][4] == "OSError: no answer" and seen[0][1] == 5 and 0.02 < w.cost < 1.0
+        t0 = real.monotonic()
+        w.stop()                                    # the fourth call hangs: stop does not wait for it
+        assert real.monotonic() - t0 < 0.5 and w.thread.daemon
+    finally:
+        rs.STATUS_PERIOD = period
+        gate.set()
+    w.thread.join(1.0)
+    assert not w.thread.is_alive() and w.reads == 3          # the result of the call that hung is not stored
 
 
 # ---- pacing: jitter, a late target, a lost one -------------------------------------------------------------------------
@@ -2301,14 +2511,22 @@ def _jitter(seed: int, top: float):
     return lambda robot: rng.choice((0.0, 0.0, 0.002, 0.004, top)) if robot.servo_sent else 0.0
 
 
+def _now_and_then(seed: int, top: float, share: float = 0.1):
+    """Reads of 0 to 5 ms, and one of `top` s before every eighth target: a slot lost now and then."""
+    rng = random.Random(seed)
+    return lambda robot: 0.0 if not robot.servo_sent else top if robot.n_sent % 8 == 0 else rng.choice((0.0, 0.002, 0.005))
+
+
+
 @pytest.mark.parametrize("speed", ["0.05", "0.2", "0.5"])
-@pytest.mark.parametrize("top", [0.006, 0.012, 0.014])
+@pytest.mark.parametrize("top", [0.005, 0.012, 0.014])
 def test_with_jitter_the_targets_keep_speed_and_acceleration_by_the_time_they_were_sent(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, speed: str, top: float) -> None:
-    """Reads that take 0 to 14 ms: targets leave 10 to 24 ms apart, each for the moment it is sent. A slot that is
-    over is skipped, never made up for: no two targets in a burst."""
+    """Reads that take 0 to 5 ms, and every eighth one 12 or 14 ms: targets leave 10 to 24 ms apart, each for
+    the moment it is sent. A slot that is over is skipped, never made up for: no two targets in a burst. A slot
+    lost now and then is accepted."""
     plan = _doc(tmp_path)
-    robot = SimRobot(read_cost=_jitter(7, top))
+    robot = SimRobot(read_cost=_now_and_then(7, top))
     assert _run(monkeypatch, plan, robot, "--speed", speed, "--no-step", "--i-have-run-this-before") == 0
     sent = [t for t, _, _ in robot.servo_sent]
     gaps = [b - a for a, b in zip(sent, sent[1:])]
@@ -2324,10 +2542,11 @@ def test_a_late_target_stretches_the_motion_and_never_sends_the_arms_back(tmp_pa
                                                                          caplog: pytest.LogCaptureFixture, late: float) -> None:
     """Up to SERVO_GAP after the one before, the next target goes on with the time law in true time. Later, the arm
     has come to rest on the last target: the motion starts again from rest there."""
-    plan, robot = _one_move(tmp_path), SimRobot(late={150: late, 400: late})
+    plan, robot = _one_move(tmp_path), SimRobot(late={150: late, 250: late})
     with caplog.at_level("WARNING", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot) == 0
     assert ("starts again from rest on the last target" in caplog.text) == (late + 0.01 > rs.SERVO_GAP)
+    assert caplog.text.count("starts again from rest") in (0, 2)       # two late targets within 2 s: accepted
     r1 = rp.COMMANDED.index(R1)
     x = [p[r1] for _, _, p in robot.servo_sent]
     assert all(b >= a - 1e-12 for a, b in zip(x, x[1:]))                         # never back
@@ -2345,21 +2564,68 @@ def test_a_lost_target_leaves_the_arms_on_the_one_before(tmp_path: Path, monkeyp
     assert robot.q[R1] == pytest.approx(1.0, abs=0.001)
 
 
-@pytest.mark.parametrize("late, said", [
-    ({n: 0.03 for n in range(300, 306)}, "5 targets in a row came more than"),               # six in a row
-    ({n: 0.03 for n in range(300, 400, 2)}, "targets (not in a row) came more than"),
+
+def _every(n: int, cost: float, start: int = 100):
+    """A read that takes `cost` s before every nth target (from the `start`th on)."""
+    return lambda robot: cost if robot.n_sent >= start and robot.n_sent % n == 0 else 0.0
+
+
+@pytest.mark.parametrize("late, code", [
+    ({300: 0.03, 301: 0.03, 302: 0.03}, 2),              # three in a row
+    ({300: 0.03, 350: 0.03, 400: 0.03}, 2),              # three within about 1.1 s
+    ({300: 0.03, 301: 0.03}, 0),                         # two: accepted
+    ({200: 0.03, 320: 0.03, 440: 0.03, 560: 0.03}, 0),   # any three of these span more than 2 s
 ])
-def test_late_targets_are_counted_as_they_come(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                               caplog: pytest.LogCaptureFixture, late: dict, said: str) -> None:
-    """In a row means in a row, also when the time scale is 0 after the first of them; every second target late
-    is another rule with its own message. Four in a row go on."""
+def test_three_late_targets_within_two_seconds_abort(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                     caplog: pytest.LogCaptureFixture, late: dict, code: int) -> None:
+    """A late target (more than 25 ms after the one before) is a dead stop of the arm and a start from rest. One
+    or two may be chance; the third within SERVO_LATE_SPAN aborts. The target is at rest then: nothing to brake."""
+    assert (rs.SERVO_LATE_MANY, rs.SERVO_LATE_SPAN) == (3, 2.0)
     plan, robot = _one_move(tmp_path), SimRobot(late=late)
     with caplog.at_level("ERROR", logger="g2_scoop"):
-        assert _run(monkeypatch, plan, robot) == 2
-    assert said in caplog.text and ("10 of the last " in caplog.text) == (not said.startswith("5 targets in a row"))
-    assert "braked along" not in caplog.text and "No further joint target is sent" in caplog.text    # at rest already
-    four = SimRobot(late={n: 0.03 for n in range(300, 304)})
-    assert _run(monkeypatch, plan, four) == 0
+        assert _run(monkeypatch, plan, robot) == code
+    assert ("3 targets within 2 s came more than 25 ms after the one before" in caplog.text) == (code == 2)
+    if code:
+        assert "braked along" not in caplog.text and "No further joint target is sent" in caplog.text
+        _stopped(robot, caplog.text, braked=False)
+
+
+@pytest.mark.parametrize("n, code", [(6, 0), (5, 2)])
+def test_a_stream_that_cannot_keep_its_pace_is_aborted_just_over_the_limit(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, n: int, code: int) -> None:
+    """A read of 12 ms before every nth target loses that slot (a gap of 20 ms). Every sixth: 17 of 100 gaps, just
+    under the limit of 20, the run goes on. Every fifth: 20 of 100, the run is aborted and braked on the path."""
+    assert (rs.SERVO_SLOW_GAP, rs.SERVO_SLOW_MANY, rs.SERVO_SLOW_WINDOW) == (0.015, 20, 100)
+    plan, robot = _one_move(tmp_path), SimRobot(read_cost=_every(n, 0.012))
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot) == code
+    gaps = _gaps(robot)
+    window = max(sum(g > 0.015 for g in gaps[i:i + 100]) for i in range(0, len(gaps), 5))
+    assert _sent(robot)[0] <= rs.STEP_ACCEL * 1.02 and _sent(robot)[1] <= 0.15 * (1 + 1e-6)
+    if code:
+        assert "20 of the last 100 targets came more than 15 ms after the one before" in caplog.text
+        assert "does not keep its pace" in caplog.text and "braked along the planned path" in caplog.text
+        _stopped(robot, caplog.text)
+    else:
+        assert 15 <= window < 20 and robot.q[R1] == pytest.approx(1.0, abs=0.002)
+
+
+@pytest.mark.parametrize("what", ["a 20 ms call every 14th cycle", "state reads of 8 to 15 ms", "state reads of 12 ms"])
+def test_a_slow_loop_does_not_go_unseen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                        caplog: pytest.LogCaptureFixture, what: str) -> None:
+    """The cases that ran to the end unseen: something in the loop that takes 20 ms every 14th cycle (each time a
+    late target: a dead stop and a restart), and joint state reads so slow that every slot or most are lost."""
+    rng = random.Random(5)
+    cost = {"a 20 ms call every 14th cycle": _every(14, 0.02), "state reads of 12 ms": _every(1, 0.012),
+            "state reads of 8 to 15 ms": lambda robot: rng.uniform(0.008, 0.015) if robot.n_sent >= 100 else 0.0}[what]
+    plan, robot = _doc(tmp_path), SimRobot(read_cost=cost)
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
+    assert ("3 targets within 2 s came" in caplog.text) == (what == "a 20 ms call every 14th cycle")
+    assert ("targets came more than 15 ms after the one before" in caplog.text) == (what != "a 20 ms call every 14th cycle")
+    late = sum(b[0] - a[0] > rs.SERVO_GAP for a, b in zip(robot.servo_sent, robot.servo_sent[1:]) if a[1] == b[1])
+    assert late <= 3 and len(robot.servo_sent) < 100 + 2 * rs.SERVO_SLOW_WINDOW + 100       # stopped early, not at the end
+    assert _sent(robot)[0] <= rs.STEP_ACCEL * 1.02
 
 
 def test_the_stream_report_says_what_jitter_there_was(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -2375,8 +2641,7 @@ def test_the_stream_report_says_what_jitter_there_was(tmp_path: Path, monkeypatc
 @pytest.mark.parametrize("joint", [W5, "idx25_arm_l_joint5"])
 def test_arm_joint_5_trips_at_65_percent_of_18_nm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                   caplog: pytest.LogCaptureFixture, joint: str) -> None:
-    """3.6 Nm at rest and a ramp to 12.6 Nm: the guard stops at 11.7 Nm. With 35 Nm rated the limit would be
-    22.75 Nm and this run would go through."""
+    """3.6 Nm at rest and a ramp to 12.6 Nm: the guard stops at 11.7 Nm, 65 % of 18."""
     robot = SimRobot(torque=_ramp(joint, 4.0, _after("REACH", 150), top=9.0))
     with caplog.at_level("INFO", logger="g2_scoop"):
         assert _run(monkeypatch, _one_move(tmp_path), robot) == 2
@@ -2461,3 +2726,114 @@ def test_the_pacer_never_sleeps_longer_than_about_one_slot(monkeypatch: pytest.M
     for _ in range(1000):
         steady.wait()
     assert clock["t"] - t0 == pytest.approx(10.0, abs=1e-9) and steady.skipped == steady.reset == 0
+
+
+# ---- the effort of one joint that is frozen -----------------------------------------------------------------------
+class OneFrozen(SimRobot):
+    """From the moment `when` is true, the effort of `joint` is the very same number in every reading; all other
+    joints go on."""
+
+    def __init__(self, joint: str, when, **kw) -> None:
+        super().__init__(**kw)
+        self.frozen_joint, self.frozen_when, self.frozen_at, self.frozen_value = joint, when, None, None
+
+    def true_effort(self) -> dict[str, float]:
+        e = super().true_effort()
+        if self.frozen_at is None and self.frozen_when(self):
+            self.frozen_at, self.frozen_value = self.t, e[self.frozen_joint]
+        if self.frozen_at is not None:
+            e[self.frozen_joint] = self.frozen_value
+        return e
+
+
+@pytest.mark.parametrize("joint", [R1, R2, L1])
+def test_the_effort_of_one_moving_joint_that_is_frozen_aborts_and_names_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, joint: str) -> None:
+    assert rs.FROZEN_ONE == 1.0
+    robot = OneFrozen(joint, _after("REACH", 100))
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, _one_move(tmp_path), robot) == 2
+    assert f"the effort reading of {joint} has been the very same number" in caplog.text
+    assert "its effort is frozen" in caplog.text and "braked along the planned path" in caplog.text
+    t_brake = next(t for t, d, _ in robot.servo_sent if d == "g2_scoop:brake")
+    assert rs.FROZEN_ONE - 0.02 <= t_brake - robot.frozen_at <= rs.FROZEN_ONE + 0.05
+    _stopped(robot, caplog.text)
+
+
+@pytest.mark.parametrize("joint", [W6, "idx27_arm_l_joint7", "idx23_arm_l_joint3"])
+def test_the_frozen_effort_of_a_joint_that_does_not_move_is_no_fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                    joint: str) -> None:
+    """Only joints that are themselves commanded to move are judged: a joint at rest may show the same number
+    (a rounded reading), for the whole run."""
+    robot = OneFrozen(joint, lambda r: True)
+    assert _run(monkeypatch, _doc(tmp_path), robot, "--until", "HOVER") == 0
+    assert robot.frozen_at is not None and robot.q[R1] != 0.0
+
+
+def test_time_at_rest_does_not_count_and_a_changed_number_starts_again() -> None:
+    """The rule itself: 1 s of commanded motion with the very same number, in pieces; a rest between them does not
+    count, a reading that changes starts the count again."""
+    g, t = rs.TorqueGuard(), [0.0]
+    base = {n: 1.0 for n in rs.ARM_JOINTS}
+
+    def feed(seconds: float, movers=frozenset(), wobble: bool = True, **over) -> None:
+        for _ in range(round(seconds / 0.01)):
+            t[0] += 0.01
+            e = {n: v + (1e-3 * math.sin(50 * t[0]) if wobble and n not in over else 0.0) for n, v in base.items()}
+            e.update(over)
+            g.feed(e, None, t[0], bool(movers), movers)
+    feed(0.6, frozenset({W6}), **{W6: 2.0})
+    feed(5.0, **{W6: 2.0})                              # at rest: not counted
+    feed(0.3, frozenset({W6}), **{W6: 2.0})             # 0.9 s of motion so far
+    feed(0.05, frozenset({W6}), **{W6: 2.5})            # the number changed: from 0 again
+    feed(0.9, frozenset({W6}), **{W6: 2.5})
+    with pytest.raises(rp.Abort, match=f"effort reading of {W6} has been the very same number"):
+        feed(0.2, frozenset({W6}), **{W6: 2.5})
+
+
+# ---- what the operator is told to type ----------------------------------------------------------------------------
+GATES = {"place": f"type the {rs.START_PLACE}", "bin": f"Type {rs.BIN_PHRASE}: ", "estop": f"type {rp.ESTOP_PHRASE}: ",
+         "reloc": "type RELOCALIZED: ", "dig": f"Type {rs.DIG_PHRASE}: ", "pose": f"type {rs.POSE_PHRASE}",
+         "recheck": f"type {rs.RECHECK}", "offset": f"type the {rs.START_OFFSET}: "}
+
+
+class Prompts(Operator):
+    """An operator that keeps the full text of every prompt."""
+
+    def __init__(self, **replies) -> None:
+        super().__init__(**replies)
+        self.texts: dict[str, list[str]] = {}
+
+    def __call__(self, prompt: str = "") -> str:
+        reply = super().__call__(prompt)
+        self.texts.setdefault(self.asked[-1], []).append(prompt)
+        return reply
+
+
+def every_typed_gate_says_what_to_type(op: Prompts, kinds: set) -> None:
+    """For each gate that takes a typed phrase: the prompt names the phrase, in the words 'type ...', and ends as a
+    prompt does (colon or the phrase, then a space)."""
+    assert kinds <= set(op.texts), (kinds, set(op.texts))
+    for kind, texts in op.texts.items():
+        for text in texts:
+            if kind == "enter":
+                assert "Enter = send this" in text and "Ctrl-C = abort" in text
+            else:
+                assert GATES[kind].lower() in text.lower(), (kind, text)
+                assert text.endswith(" ") and len(text) > 40
+
+
+def test_every_typed_gate_of_a_plan_driven_move_by_move_says_what_to_type(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    op = Prompts()
+    assert _run(monkeypatch, _doc(tmp_path), SimRobot(), operator=op) == 0
+    every_typed_gate_says_what_to_type(op, {"bin", "estop", "reloc", "dig", "pose", "enter"})
+    assert op.texts["dig"] == [f"  The next move is the FIRST PLUNGE into the product. Type {rs.DIG_PHRASE}: "]
+    answers = iter([rs.RECHECK, "stop"])                # with a pose source: the start offset, and a stop to recheck
+    op = Prompts(recheck=lambda: next(answers))
+    robot = SimRobot(pose_error=(0.05, 0.0, 0.0))
+    assert _run(monkeypatch, _doc(tmp_path), robot, "--pose-call", "Slam.get_pose", operator=op) == 2
+    every_typed_gate_says_what_to_type(op, {"offset", "recheck"})
+    op = Prompts()                                     # a plan that does not start on the default mark
+    assert _run(monkeypatch, _doc(tmp_path, edit=_moved_start()), SimRobot(), operator=op) == 0
+    every_typed_gate_says_what_to_type(op, {"place"})
+

@@ -43,10 +43,12 @@ planned is dropped), so a stream of targets through it does not work.
 - Pacing. Requests go out on an absolute grid of slots SERVO_PERIOD apart. A slot that is already over is
   skipped, never made up for: two targets never go out in a burst. A request up to SERVO_GAP after the one before
   goes on with the law in true time (the step is larger, the speed is the same). A later one finds the arm at
-  rest on the last target: the law starts again from rest there (no jump, no way back). SERVO_LATE_ROW of those
-  in a row, or SERVO_LATE_MANY of the last SERVO_LATE_WINDOW, abort. No single request may move a joint more than
+  rest on the last target: the law starts again from rest there (no jump, no way back). A stream that cannot
+  keep its pace is stopped, whatever holds it up: SERVO_LATE_MANY late targets within SERVO_LATE_SPAN abort, and so
+  do SERVO_SLOW_MANY gaps above SERVO_SLOW_GAP among the last SERVO_SLOW_WINDOW. One lost slot now and then is
+  accepted. No single request may move a joint more than
   SERVO_STEP from the one before (or the first of a stream from the measured posture): it is refused, not sent.
-- When the stream stops, the arm keeps the last target (seen on the robot by others; not by this runner). So
+- When the stream stops, the arm is assumed to keep the last target (to be confirmed on the robot). So
   between two runs, at a prompt, in a rest (hold_s) and during a chassis leg with the arms still, nothing is
   sent, and the joints are watched against the bound. Every way out (abort, Ctrl-C, error) brakes the target to
   rest ALONG the checked path as fast as the acceleration limit allows, cancels the chassis task and sends
@@ -63,8 +65,12 @@ planned is dropped), so a stream of targets through it does not work.
   is still above the limit there, the operator is told to use the E-STOP. There is no automatic way back.
   Effort that is missing, not a number or frozen refuses the start and aborts in motion; so does effort that is
   already above the limit before a run starts.
-- The motion control status (error code, mode) is read every STATUS_PERIOD, after a target has gone out, and an
-  error or a change of mode aborts with the code and the text.
+- The motion control status (error code, mode) is read every STATUS_PERIOD in a thread of its own (StatusWatch),
+  which only reads and stores: the stream looks at the last result and never calls the getter, so a slow call
+  cannot hold up a target. An error, another mode, a call that raised, or no result newer than STATUS_STALE
+  aborts with what it says.
+- The effort of one arm joint that is itself commanded to move and stays the very same number for FROZEN_ONE
+  aborts and names the joint (beside the rule for all joints at once, FROZEN).
 - Every joint reading is checked: a missing joint, a value that is not a finite number, a read that raises, or
   a timestamp that does not move on for STALE aborts at once.
 - A chassis leg is one relative_move; the arms may pass the end of a leg only when it has finished.
@@ -130,7 +136,9 @@ import json
 import logging
 import math
 import sys
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -174,8 +182,13 @@ SERVO_GAP = 0.025          # s: a target this long after the one before still go
 SERVO_MIN_GAP = 0.004      # s: no target goes out sooner than this after a slot was missed (the slot is skipped)
 SERVO_STEP = rp.MAX_SPEED * SERVO_GAP * 1.1    # rad: the largest change of a joint from one request to the next
 SERVO_LAG = 0.03           # s the joints are expected behind the target: one control period, the servo, the reading
-SERVO_LATE_ROW = 5         # late requests in a row: abort
-SERVO_LATE_MANY, SERVO_LATE_WINDOW = 10, 100   # ... or this many of the last so many requests (one second)
+# A stream that cannot keep its pace is aborted (braked on the path), whatever the cause:
+SERVO_LATE_MANY, SERVO_LATE_SPAN = 3, 2.0      # this many late targets (above SERVO_GAP) within so many s: each one is
+#                            a dead stop of the arm from speed and a start from rest, so one may be chance, three are not
+SERVO_SLOW_GAP = 0.015     # s: a gap above this is a missed slot (the grid gives 0.010; above the control period)
+SERVO_SLOW_MANY, SERVO_SLOW_WINDOW = 20, 100   # this many such gaps among the last so many (about 1 s): one in five
+#                            targets not renewed inside its control period. One lost slot now and then (up to 19 of
+#                            100) is accepted: the step is larger, the speed and the acceleration limit hold
 SERVO_LIMIT_MARGIN = 1e-4  # rad inside the limits (the plan's rounding). Not more: the reset posture has two waist
 #                            joints at 0, 0.17 mrad from their limit
 # Joint limits of the servo interface, rad, as the vendor's GDK reference gives them for joint_servo_control (a
@@ -199,17 +212,23 @@ STILL = 1e-4               # rad: a joint that travels less than this in a move 
 MOVING_SPEED = 0.01        # rad/s of the fastest joint above which the arms count as commanded to move
 SETTLE_TIMEOUT = 5.0       # s
 FROZEN = 0.3               # s: joint readings that do not change at all for this long, in a move under way, abort
+FROZEN_ONE = 1.0           # s: the effort of ONE arm joint that is itself commanded to move (above MOVING_SPEED) and
+#                            stays the very same number for this long aborts. Longer than FROZEN on purpose: a live
+#                            sensor shows noise in every sample, but a robot that rounds its effort could repeat a
+#                            number for a few samples on a lightly loaded joint; 100 samples in a row it could not
+#                            unless the rounding is coarse, which the test on the robot shows (the effort question).
+#                            Time in which the joint is not commanded to move does not count
 STALE = 0.1                # s: joint states whose timestamp does not move on for this long abort (moving or not)
 DWELL = 0.1                # s the joints are watched on the end posture of a move before it counts as done
 MAX_HOLD = 10.0            # s, the longest rest on a waypoint a plan may ask for (hold_s)
-STATUS_PERIOD = 0.15       # s between two reads of the motion control status while joints are watched
+STATUS_PERIOD = 0.15       # s between two reads of the motion control status, in a thread of its own (StatusWatch)
+STATUS_STALE = 0.6         # s: no result newer than this (the call hangs, or takes this long) aborts: four periods
 # ---- the torque guard ----
 # Nm, arm joints 1 to 7 (either arm): the effort limits of the public official robot model (the crs arm xacro of
-# the vendor's simulation model, which g2_model.py clones). Joint 5 is the lower of the numbers in circulation (18,
-# not 35) until the joint on the robot is confirmed: with a wrong 35 the guard would let it up to 126 % of 18.
+# the vendor's simulation model, which g2_model.py clones). Assumed, to be confirmed on the robot; joint 5 above all.
 TORQUE_RATED = (108.0, 108.0, 35.0, 35.0, 18.0, 18.0, 18.0)
 TORQUE_SHARE = 0.65        # of rated: the limit per joint (--torque-share lowers it). Well under rated on purpose: a
-#                            jammed scoop loads the wrist first, and an overloaded joint can drop off its bus
+#                            jammed scoop loads the wrist first
 TORQUE_SHARE_MAX = 0.80    # --torque-share above this is refused
 TORQUE_HARD = 0.90         # of rated: one sample at this trips at once, unfiltered
 TORQUE_FILTER = 3          # samples: the median of the last so many is held against the limit (delay: two samples)
@@ -251,13 +270,20 @@ SERVO_QUESTIONS = {
                          "prompt lasts, and go on from it without a jump when the stream starts again; and what does "
                          "it do with the first target of a stream, which is the measured posture and so differs from "
                          "the controller's own reference by the steady error",
-    "a late target": "what does the arm do when a target comes 15, 25 and 50 ms after the one before (the runner "
-                     "goes on with the time law up to 25 ms and starts again from rest after that)",
+    "a late target": "what does the arm do when a target comes 15, 25 and 50 ms after the one before. The runner "
+                     "goes on with the time law up to 25 ms. After that it sends NO braking targets: the stream has "
+                     "simply stopped while the target was moving at up to 0.5 rad/s, the arm is taken to stop on the "
+                     "last target by itself, and the motion starts again from rest there. How hard is that stop",
+    "status from a second thread": "may get_motion_control_status be called from a second thread while the first "
+                                   "sends joint_servo_control and reads get_joint_states (the runner reads the "
+                                   "status in a thread of its own every 150 ms, so that a slow call cannot hold up "
+                                   "a target), and how long does that call take",
     "effort readings": "is the effort in get_joint_states live for every arm joint, how often is it renewed and does "
                        "the timestamp move with it, how large is it at rest and in the test motion with the scoops "
                        "on, and how large are single-sample spikes (the guard: 65 % of rated, median of three); "
-                       "and confirm the rated torque of arm joint 5 (the guard takes 18 Nm, the public robot model's "
-                       "number; 35 Nm is also quoted)",
+                       "does the robot round the effort (a moving joint whose effort is the very same number for "
+                       "1 s aborts the run); and confirm the rated torque of every arm joint, joint 5 above all (the "
+                       "guard takes the public robot model's numbers, 18 Nm for joint 5)",
 }
 SERVO_ANSWERED: frozenset = frozenset()
 # On top of those, for a flowing plan. Real execution of a flowing plan is refused while one of them is not in
@@ -1224,11 +1250,14 @@ class TorqueGuard:
         self.stamp: Any = None                      # the timestamp of the last sample taken
         self.raw: tuple | None = None               # the last reading as it came
         self.same_since: float | None = None        # since when the readings are the very same, arms commanded to move
+        self.same_one = {n: 0.0 for n in ARM_JOINTS}   # s each joint has moved (as commanded) with the very same effort
+        self.fed_at: float | None = None
         self.samples = self.changes = 0             # readings taken as samples; of those, how many differed from the one before
         self.stamped = False
         self.tripped = ""
 
-    def feed(self, effort: dict[str, Any], stamp: int | None, now: float, moving: bool) -> None:
+    def feed(self, effort: dict[str, Any], stamp: int | None, now: float, moving: bool,
+             movers: frozenset = frozenset()) -> None:
         bad = [n for n in ARM_JOINTS if not _finite(effort.get(n))]
         if bad:
             raise Abort(f"the joint states give no usable effort for {len(bad)} of the {len(ARM_JOINTS)} arm joints "
@@ -1249,6 +1278,18 @@ class TorqueGuard:
                             "see the load on the arms")
         else:
             self.same_since = None
+        # one joint: its own effort the very same number while it is itself commanded to move
+        dt = 0.0 if self.fed_at is None else min(now - self.fed_at, 5 * SERVO_PERIOD)
+        self.fed_at = now
+        for n, v, was in zip(ARM_JOINTS, raw, self.raw or raw):
+            if self.raw is None or v != was:
+                self.same_one[n] = 0.0
+            elif n in movers:
+                self.same_one[n] += dt
+                if self.same_one[n] >= FROZEN_ONE:
+                    raise Abort(f"the effort reading of {n} has been the very same number ({v!r} Nm) for "
+                                f"{self.same_one[n]:.2f} s in which the joint was commanded to move: its effort is "
+                                "frozen; the torque guard cannot see the load on that joint")
         self.samples += 1
         self.changes += self.raw is not None and raw != self.raw
         self.raw = raw
@@ -1319,6 +1360,48 @@ class Pacer:
         time.sleep(self.next - now)
 
 
+class StatusWatch:
+    """The motion control status, read in a thread of its own every STATUS_PERIOD, so that the call can take as
+    long as it likes without holding up a target. The thread only reads and stores (when, mode, error code, text,
+    what the call raised); it sends nothing and decides nothing: the stream looks at `last` (ScoopG2.status). It
+    is a daemon thread: a call that hangs cannot keep the process alive, and stop() does not wait for it."""
+
+    def __init__(self, call: Any) -> None:
+        self.call = call
+        self.last: tuple[float, int | None, Any, str, str] | None = None
+        self.reads, self.cost = 0, 0.0              # results stored; the longest a call took, s
+        self._stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, name="g2_scoop-status", daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.thread.join(0.2)                       # a call that hangs is left behind (daemon)
+
+    def _pause(self, seconds: float) -> None:
+        self._stop.wait(seconds)
+
+    def _once(self) -> tuple[float, int | None, Any, str, str]:
+        try:
+            mc = rp._as_dict(self.call())
+            mode = next((int(mc[k]) for k in ("mode", "control_mode") if mc.get(k) is not None), None)
+            return time.monotonic(), mode, mc.get("error_code"), str(mc.get("error_msg", "")), ""
+        except Exception as exc:
+            return time.monotonic(), None, None, "", f"{type(exc).__name__}: {exc}"
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            t0 = time.monotonic()
+            result = self._once()
+            if self._stop.is_set():
+                return
+            self.last = result                      # one assignment: the stream sees the old result or the new one
+            self.reads, self.cost = self.reads + 1, max(self.cost, result[0] - t0)
+            self._pause(max(0.0, STATUS_PERIOD - (time.monotonic() - t0)))
+
+
 # ---- the robot -----------------------------------------------------------------------------------------------------
 class ScoopG2(rp.G2):
     """run_poc_gdk.G2 with a stream of servo targets for the arms and the torso. No method here touches a gripper,
@@ -1336,9 +1419,9 @@ class ScoopG2(rp.G2):
         self.targets = 0                                     # servo targets sent in this run
         self.guard: TorqueGuard | None = None                # armed by start_guard(), then fed by every read
         self.arms_moving = False                             # the arms are commanded to move (for the guard)
+        self.movers: frozenset = frozenset()                 # the joints that are commanded to move right now
+        self.watch: StatusWatch | None = None                # the thread that reads the motion control status
         self.stamp: tuple[int, float] | None = None          # the timestamp of the joint states, and when it was new
-        self.status_at = 0.0                                 # when the motion control status was last read
-        self.status_cost = 0.0                               # the longest that read took, s
         super().__init__(gdk)
 
     def move_joints(self, step: rp.Step) -> None:
@@ -1388,7 +1471,8 @@ class ScoopG2(rp.G2):
         self.last_good = q
         if self.guard is not None:
             self.guard.feed({n: (s.get("effort") if isinstance(s, dict) else getattr(s, "effort", None))
-                             for n, s in states.items()}, stamp, t, self.arms_moving)
+                             for n, s in states.items()}, stamp, t, self.arms_moving,
+                            self.movers if self.arms_moving else frozenset())
         return q
 
     # ---- the torque guard ------------------------------------------------------------------------------------------
@@ -1456,25 +1540,56 @@ class ScoopG2(rp.G2):
         return f"{text}: under the limit again. Find what loaded the arm before anything is started again."
 
     # ---- the motion control status ---------------------------------------------------------------------------------
+    def watch_status(self) -> None:
+        """Start the status thread, before the first target, and wait for its first result: without one the run
+        is refused. close() ends it."""
+        self.watch = StatusWatch(self.robot.get_motion_control_status)
+        self.watch.start()
+        t0 = time.monotonic()
+        while self.watch.last is None and time.monotonic() - t0 < STATUS_STALE:
+            time.sleep(SERVO_PERIOD)
+        if self.watch.last is None:
+            raise Abort(f"the motion control status gave no result in {STATUS_STALE} s (the call hangs or is very slow): "
+                        "the runner cannot watch the controller; nothing was sent")
+        self.status()
+
     def status(self) -> None:
-        """Every STATUS_PERIOD: the motion control status. An error code or another mode than the run began in
-        aborts. Called after a target has gone out, so the read is not between a joint reading and its target; if
-        it takes long, the next request is late and counted as such."""
-        t = time.monotonic()
-        if t - self.status_at < STATUS_PERIOD:
+        """Look at the last result of the status thread (StatusWatch): no call to the robot is made here, so the
+        stream never waits for one. An error code, another mode than the run began in, a call that raised, or no
+        result newer than STATUS_STALE aborts."""
+        w = self.watch
+        if w is None or w.last is None:
             return
-        self.status_at = t
-        try:
-            mc = rp._as_dict(self.robot.get_motion_control_status())
-            mode = next((int(mc[k]) for k in ("mode", "control_mode") if mc.get(k) is not None), None)
-        except Exception as exc:
-            raise Abort(f"the motion control status could not be read ({type(exc).__name__}: {exc})") from None
-        self.status_cost = max(self.status_cost, time.monotonic() - t)
-        if mc.get("error_code"):
-            raise Abort(f"the motion control reports error {mc.get('error_code')}: {mc.get('error_msg', '')!s}")
+        t, mode, code, text, failed = w.last
+        if failed:
+            raise Abort(f"the motion control status could not be read ({failed})")
+        if code:
+            raise Abort(f"the motion control reports error {code}: {text}")
         if mode != self.required_mode:
             raise Abort(f"the motion control mode changed to {mode} (the run began in {self.required_mode}): the "
                         "servo targets are not known to be followed in that mode")
+        age = time.monotonic() - t
+        if age > STATUS_STALE:
+            raise Abort(f"no new motion control status for {age:.2f} s (it is read every {STATUS_PERIOD} s in a thread "
+                        f"of its own; more than {STATUS_STALE} s aborts): the call hangs or takes that long, and the "
+                        "runner cannot see an error of the controller")
+
+    def check_ok(self) -> None:
+        """As run_poc_gdk.G2.check_ok. Once the status thread runs, the motion control status is taken from it:
+        the getter is then called from that one thread only (whether two may call it at once is not known)."""
+        if self.watch is None:
+            return super().check_ok()
+        wb = rp._as_dict(self.robot.get_whole_body_status())
+        errs = {k: v for k, v in wb.items() if k.endswith("_error") and v}
+        estop = {k: v for k, v in wb.items() if k.endswith("_estop") and v}
+        if errs or estop:
+            raise Abort(f"robot not ready: errors={errs} estop={estop}")
+        self.status()
+
+    def close(self) -> None:
+        if self.watch is not None:
+            self.watch.stop()
+        super().close()
 
     # ---- the stream ------------------------------------------------------------------------------------------------
     def servo(self, target: tuple[float, ...], detail: str) -> None:
@@ -1650,6 +1765,8 @@ class FlowDriver:
         self.t_last = time.monotonic()                       # when the time law was last moved on (a request follows it)
         self.hist: list[tuple[float, float]] = []       # (time, plan time of the target) of the last requests
         self.late, self.waited = 0, 0.0                 # requests that came late; s the command stood still inside a piece
+        self.late_at: list[float] = []                  # when the last late targets came
+        self.slow: deque = deque(maxlen=SERVO_SLOW_WINDOW)      # of the last targets: was the gap above SERVO_SLOW_GAP
         self.gap_max, self.gaps_over, self.skipped = 0.0, 0, 0     # of the stream: the longest gap between two requests,
         #                                                 gaps longer than the control period, slots skipped
         self.silent = False                             # the piece under way moves no arm joint: nothing of it is sent
@@ -1948,8 +2065,7 @@ class FlowDriver:
         pace = Pacer()
         last = read_at = changed_at = wait_from = time.monotonic()
         occ_was = grow = 0.0
-        lates: list[bool] = []
-        late_row, first = 0, True
+        first = True
         while True:
             t = time.monotonic()
             before, q = q, g2.read()                     # the effort of this reading goes to the torque guard
@@ -1970,6 +2086,8 @@ class FlowDriver:
             # a move with the arms still (the chassis alone under way) shows the same readings in a healthy robot
             moving = self.rate * max(abs(v) for v, _, _ in p.rows(self.cmd, False)) > MOVING_SPEED
             g2.arms_moving = moving
+            g2.movers = frozenset(n for n, (v, _, _) in zip(COMMANDED, p.rows(self.cmd, False))
+                                  if self.rate * abs(v) > MOVING_SPEED) if moving else frozenset()
             if q != before or not moving:
                 changed_at = t
             elif t - changed_at >= FROZEN:
@@ -2007,11 +2125,13 @@ class FlowDriver:
                 self.gap_max = max(self.gap_max, gap)
                 self.gaps_over += gap > SERVO_CONTROL_PERIOD + 1e-9
             is_late = gap > SERVO_GAP and not silent
-            lates = (lates + [is_late])[-SERVO_LATE_WINDOW:]
+            if not first and not silent:
+                self.slow.append(gap > SERVO_SLOW_GAP + 1e-9)
             if is_late:
                 # the last target ran out long before this request: the arms are at rest on it. Go on from there,
                 # from rest. Counted whatever the time scale was (a request after a late one finds it 0)
-                self.late, late_row = self.late + 1, late_row + 1
+                self.late += 1
+                self.late_at = [x for x in self.late_at if now - x <= SERVO_LATE_SPAN] + [now]
                 LOG.warning("  a target came %.0f ms after the one before, %s: the motion starts again from rest on the "
                             "last target", gap * 1e3, self.where())
                 self.rate = 0.0
@@ -2019,18 +2139,22 @@ class FlowDriver:
                 slow = (f"more than {SERVO_GAP * 1e3:.0f} ms after the one before (the last {gap * 1e3:.0f} ms), "
                         f"{self.where()}: reading the joints and sending a target take too long to stream a motion "
                         f"every {SERVO_PERIOD * 1e3:.0f} ms")
-                if late_row >= SERVO_LATE_ROW:
-                    raise Abort(f"{late_row} targets in a row came {slow}")
-                if sum(lates) >= SERVO_LATE_MANY:
-                    raise Abort(f"{sum(lates)} of the last {len(lates)} targets (not in a row) came {slow}")
+                if len(self.late_at) >= SERVO_LATE_MANY:
+                    raise Abort(f"{len(self.late_at)} targets within {SERVO_LATE_SPAN:g} s came {slow}")
             else:
-                late_row = 0
                 self._advance(gap, want, self.caps)
                 self._mark(now)
             last = self.t_last = now
             first = False
             if not silent:
                 self._request(f"g2_scoop:{p.names[min(j + 1, p.n)]}")
+            # checked after this target has gone out: the brake of the abort then goes on from it, on the grid
+            if sum(self.slow) >= SERVO_SLOW_MANY:
+                raise Abort(f"{sum(self.slow)} of the last {len(self.slow)} targets came more than "
+                            f"{SERVO_SLOW_GAP * 1e3:.0f} ms after the one before (this one {gap * 1e3:.0f} ms, the "
+                            f"longest of the run {self.gap_max * 1e3:.0f} ms), {self.where()}: the stream does not "
+                            f"keep its pace of a target every {SERVO_PERIOD * 1e3:.0f} ms (reading the joints or "
+                            "sending takes too long, or the machine is busy)")
             g2.status()
             pace.wait()
         self.skipped += pace.skipped
@@ -2135,7 +2259,7 @@ class FlowDriver:
         return (f"{self.g2.targets} targets sent; the longest gap between two of a stream {self.gap_max * 1e3:.0f} ms, "
                 f"{self.gaps_over} gap(s) above the control period of {SERVO_CONTROL_PERIOD * 1e3:.0f} ms, {self.late} late "
                 f"(above {SERVO_GAP * 1e3:.0f} ms), {self.skipped} slot(s) skipped; the status read took up to "
-                f"{self.g2.status_cost * 1e3:.0f} ms")
+                f"{(self.g2.watch.cost if self.g2.watch else 0.0) * 1e3:.0f} ms (in its own thread)")
 
 
 def verify_no_gripper(g2: rp.G2, plan: ScoopPlan) -> None:
@@ -2217,7 +2341,8 @@ def servo_lines(share: float) -> list[str]:
     out = [f"Joint motion: a stream of position targets through joint_servo_control, one every {SERVO_PERIOD * 1e3:.0f} ms "
            f"(control_period {SERVO_CONTROL_PERIOD * 1e3:.0f} ms), normal mode only; joint_control_request is not used. A "
            f"target up to {SERVO_GAP * 1e3:.0f} ms after the one before goes on with the motion; later ones start it again "
-           f"from rest, and {SERVO_LATE_ROW} of those in a row or {SERVO_LATE_MANY} of {SERVO_LATE_WINDOW} abort.",
+           f"from rest (no braking targets are sent for it). {SERVO_LATE_MANY} of those within {SERVO_LATE_SPAN:g} s abort, and so "
+           f"do {SERVO_SLOW_MANY} gaps above {SERVO_SLOW_GAP * 1e3:.0f} ms among the last {SERVO_SLOW_WINDOW} targets.",
            f"Torque guard on --execute (always on): stop at {100 * share:.0f} % of the rated torque of an arm joint "
            f"(median of {TORQUE_FILTER} samples; "
            + ", ".join(f"j{i + 1} {share * r:.1f}" for i, r in enumerate(TORQUE_RATED)) + f" Nm), at {100 * TORQUE_HARD:.0f} % "
@@ -2502,9 +2627,9 @@ def run_pieces(g2: ScoopG2, plan: ScoopPlan, fr: FlowRun, every: list[Step], pos
             at = f"before {run} was sent"
             LOG.info(describe(every[a], p.n, fr) if step else flow_piece_line(plan, fr, a, b))
             if plunge is not None and a <= plunge < b:
-                _require(input("  The next move is the FIRST PLUNGE into the product. " if step else
-                               f"  This run holds the FIRST PLUNGE into the product ({fr.segs[plunge].name}) and does "
-                               f"not stop before it. " + f"Type {DIG_PHRASE}: "), DIG_PHRASE)
+                _require(input(("  The next move is the FIRST PLUNGE into the product. " if step else
+                                f"  This run holds the FIRST PLUNGE into the product ({fr.segs[plunge].name}) and does "
+                                "not stop before it. ") + f"Type {DIG_PHRASE}: "), DIG_PHRASE)
             elif not no_step:
                 input(f"  Enter = send this {'step' if step else 'run'} (E-STOP to stop it), Ctrl-C = abort before sending ")
             g2.check_ok()
@@ -2635,6 +2760,7 @@ def main(argv: list[str] | None = None) -> int:
         g2 = ScoopG2(agibot_gdk)
         g2.require_control_mode(args.control_mode)
         g2.check_ok()
+        g2.watch_status()
         rp.verify_arm(g2, plan, args.confirm_arm)
         verify_no_gripper(g2, plan)
         if not plan.layout_measured and not args.accept_assumed_layout:
