@@ -142,15 +142,15 @@ def test_environment_variables_set_the_layout():
     env = dict(HOPPER_BASE_X_IN="41", HOPPER_BASE_Y_IN="93", HOPPER_BASE_W_IN="44", HOPPER_BASE_D_IN="30", HOPPER_BASE_H_IN="27",
                HOPPER_X_IN="66", HOPPER_Y_IN="110", HOPPER_ID_IN="36", HOPPER_WALL_IN="0.2", HOPPER_DEPTH_IN="14",
                HOPPER_RISER_W_IN="24", HOPPER_RISER_FRONT_Y_IN="97", HOPPER_RISER_REAR_Y_IN="127.4",
-               BIN_FACE_X_IN="141", BIN_MID_Y_IN="71", BIN_WALL_IN="0.6", BIN_W_IN="40", JIB_POST_DY_REAR_IN="9")
+               BIN_FACE_X_IN="141", BIN_MID_Y_IN="71", BIN_WALL_IN="0.6", BIN_W_IN="44", JIB_POST_DY_REAR_IN="9")
     r = in_env(env, SHOW)
     assert r["hopper"] == dict(cx=66.0, cy=110.0, inner_r=18.0, wall=0.2, rim=50.0, depth=14.0)
     assert r["base"] == dict(x0=41.0, y0=93.0, w=44.0, d=30.0, h=27.0)
     assert r["riser"] == dict(w=24.0, front=97.0, rear=127.4)
     assert set(r["options"]) == {"HOPPER", "HOPPER_BASE", "HOPPER_RISER"} and r["options"]["HOPPER"] == r["hopper"]
-    assert r["bin"] == dict(x0=141.0, y0=47.0, w=40.0, d=48.0, h=30.0, wall=0.6)
+    assert r["bin"] == dict(x0=141.0, y0=47.0, w=44.0, d=48.0, h=30.0, wall=0.6)
     assert np.allclose(r["wall_pos"], [141.3, 71.0, 15.0]) and np.allclose(r["wall_size"], [0.3, 24.0, 15.0])
-    assert np.allclose(r["floor_pos"][:2], [161.0, 71.0])
+    assert np.allclose(r["floor_pos"][:2], [163.0, 71.0])
     assert np.allclose(r["base_pos"], [63.0, 108.0, 13.5]) and np.allclose(r["drum"][:2], [66.0, 110.0])
     assert np.allclose(r["ped_pos"], [66.0, 112.2, 31.5]) and np.allclose(r["ped_size"], [12.0, 15.2, 4.5])
     assert r["jib"]["post_dy_rear"] == 9.0
@@ -174,7 +174,7 @@ def test_a_layout_outside_the_room_is_refused():
 
 def test_a_plans_cell_is_built_again_whatever_the_module_holds():
     cell = dict(bin_height_in=44.0, bail=True, jib=True, jib_corner="rear_right",
-                model=dict(SOURCE_BIN=dict(x0=141.0, y0=47.0, w=40.0, d=48.0, h=44.0, wall=0.6),
+                model=dict(SOURCE_BIN=dict(x0=141.0, y0=47.0, w=44.0, d=48.0, h=44.0, wall=0.6),
                            BIN_CUTOUT=dict(w=22.0, sill=30.0, side="w", x=1.5), DEST_BOX=dict(g2_model.DEST_BOX),
                            HOPPER=dict(cx=66.0, cy=110.0, inner_r=18.0, wall=0.2, rim=51.0, depth=14.0),
                            HOPPER_BASE=dict(x0=41.0, y0=93.0, w=44.0, d=30.0, h=27.0)))
@@ -192,7 +192,7 @@ def test_a_plans_cell_is_built_again_whatever_the_module_holds():
     assert g2_model.JIB["corner"] == "rear_right" and g2_model.JIB["post_dx"] == 17.0 and "post_dy_rear" not in g2_model.JIB
     assert g2_model.cell_options() == {k: cell["model"][k] for k in ("HOPPER", "HOPPER_BASE")}
     g = geoms(g2_model.build_model())
-    assert np.allclose(g["hopper_base"][0], [63.0, 108.0, 13.5]) and np.allclose(g["bin_wall_e"][0][:2], [180.7, 71.0])
+    assert np.allclose(g["hopper_base"][0], [63.0, 108.0, 13.5]) and np.allclose(g["bin_wall_e"][0][:2], [184.7, 71.0])
 
 
 def test_a_plan_made_before_the_hopper_was_recorded_gets_the_built_in_one_and_keeps_the_rim():
@@ -208,3 +208,32 @@ def test_a_plan_that_names_an_unknown_part_is_refused():
     cell = dict(bin_height_in=30.0, bail=False, jib=False, model=dict(SHELF=dict(h=3.0)))
     with pytest.raises(ValueError, match="SHELF"):
         g2_model.apply_plan_cell(cell, None)
+
+
+SCOOP = dict(G2_TOOL="revf2_a", G2_CAMERA="flange")
+try:
+    SCOOP_FILES = g2_model.cad_dir().is_dir()           # the scoop model is read from the CAD outputs (not in git)
+except FileNotFoundError:
+    SCOOP_FILES = False
+
+REFUSALS = [    # (environment, arguments, the message): plan_scoop.py refuses these before any planning
+    ({}, ["--bin", "30"], "plan_scoop.py needs G2_TOOL=revf2_a, revf2_b or revf2_ab (and G2_CAMERA=forearm or flange)"),
+    (SCOOP, ["--prep", "--flow"], "--prep and --flow are two plans: make them one after the other"),
+    (SCOOP, ["--flow-rests", "loaded"], "--flow-rests is about the flowing cycle: add --flow"),
+    (SCOOP, ["--flow-rests-inside"], "--flow-rests is about the flowing cycle: add --flow"),
+    (SCOOP, ["--flow", "--flow-rests-inside"], "--flow-rests-inside adds to a rule: name one with --flow-rests"),
+    (SCOOP, ["--flow", "--fast"], "--flow already moves the arms during chassis legs and through the waypoints; leave --fast out"),
+]
+
+
+@pytest.mark.parametrize("env, args, message", REFUSALS, ids=[" ".join(r[1]) + ("" if r[0] else " (no scoop)") for r in REFUSALS])
+def test_the_planner_refuses_before_any_planning(env, args, message, tmp_path):
+    """Each refusal of plan_scoop.py's command line: exit with its message, nothing planned, nothing written."""
+    if env and not SCOOP_FILES:
+        pytest.skip("no scoop CAD files here")
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("G2_TOOL", "G2_CAMERA", "BIN_", "HOPPER_", "JIB_", "ROOM_", "DEST", "START_POSE", "PLAN_OUT"))}
+    out = tmp_path / "never.json"
+    r = subprocess.run([sys.executable, "plan_scoop.py", *args, "--out", str(out)], cwd=ROOT, env={**clean, **env},
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode != 0 and r.stderr.strip().splitlines()[-1] == message, r.stderr[-400:]
+    assert "dig ok" not in r.stdout and "ALL_OK" not in r.stdout and not out.exists()

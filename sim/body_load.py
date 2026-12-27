@@ -4,14 +4,12 @@ carry, at every waypoint and along the path the plan drives.
     G2_TOOL=revf2_a G2_CAMERA=flange .venv/bin/python body_load.py <plan.json> [--payload-kg KG] [--mass-model FILE]
                                      [--com-limit X Y] [--torque-share S] [--rated-nm ...] [--out report.json]
 
-Balance. The robot's controller refuses a posture whose whole-body centre of mass is outside a rectangle (its
-configuration gives the rectangle and a safety margin; the numbers are parameters here, not constants). Here the
-centre of mass is that of everything the chassis carries (chassis, wheels, torso, head, arms, camera mounts,
-adapters, scoops, and the product when asked for), in the CHASSIS frame: origin at the chassis centre (base_link,
-the point a plan's base_x / base_y name), x forward, y to the robot's left. The configuration does not say which
-frame the controller uses; this one is the reading that fits it (limits symmetric about zero in x and y, wider
-along x) and what the colleagues saw on the robot (README of the plans). `wheel_centre_offset_m` in the report says
-how far the middle of the four wheels is from that origin, so the other plausible origin can be read off.
+Balance. The whole-body centre of mass must stay inside limits forward and sideways; the limits are parameters
+here, not constants. The centre of mass is that of everything the chassis carries (chassis, wheels, torso, head,
+arms, camera mounts, adapters, scoops, and the product when asked for), in the CHASSIS frame: origin at the chassis
+centre (base_link, the point a plan's base_x / base_y name), x forward, y to the robot's left. That frame is our
+assumption; it is not checked against the controller. `wheel_centre_offset_m` in the report says how far the
+middle of the four wheels is from that origin (0, 0 in this model).
 
 Torque. Inverse dynamics of the model (gravity, inertia, Coriolis; the chassis motion included) along the driven
 path, with no friction, no rotor inertia and no contact: what the links and the load ask of each arm joint. Given
@@ -24,7 +22,7 @@ scoop where the plan has product in a scoop (from the plunge to the last dump; b
 then). REFERENCE_KG per scoop is always computed as well and given as a result of its own, pass or fail per gate
 with the joint and the place, together with the most product per scoop each gate passes with: a plan that fails
 it says "NOT for 1 kg per scoop". With --mass-model (an MJCF or URDF of the same robot with other link masses,
-e.g. the one copied from the robot) every link of the same name takes that file's mass, centre of mass and
+e.g. a newer release of the robot model) every link of the same name takes that file's mass, centre of mass and
 inertia and everything is run again; one more case, never judged, has those masses and nothing on the flanges
 (what a controller computes that was not told of the scoops).
 

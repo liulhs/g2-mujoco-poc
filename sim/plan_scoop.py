@@ -1926,6 +1926,16 @@ def main() -> int:
     ap.add_argument("--out", default=os.environ.get("PLAN_OUT"))
     a = ap.parse_args()
     tool = g2_model.TOOL
+    if g2_model.HAS_GRIPPER:
+        raise SystemExit("plan_scoop.py needs G2_TOOL=revf2_a, revf2_b or revf2_ab (and G2_CAMERA=forearm or flange)")
+    if a.prep and a.flow:
+        raise SystemExit("--prep and --flow are two plans: make them one after the other")
+    if (a.flow_rests != "none" or a.flow_rests_inside) and not a.flow:
+        raise SystemExit("--flow-rests is about the flowing cycle: add --flow")
+    if a.flow_rests_inside and a.flow_rests == "none":
+        raise SystemExit("--flow-rests-inside adds to a rule: name one with --flow-rests")
+    if a.flow and a.fast:
+        raise SystemExit("--flow already moves the arms during chassis legs and through the waypoints; leave --fast out")
     global BODY_LOAD
     if a.least_pose_error is not None:
         least_pose_error(*a.least_pose_error)
