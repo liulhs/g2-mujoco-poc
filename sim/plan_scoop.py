@@ -649,6 +649,21 @@ class Planner:
             print(f"  FAIL leg {name}: {pc.get('failed')}", flush=True)
 
 
+LEAST_POSE_ERROR = None        # --least-pose-error: (m, deg), the accepted chassis pose error no stop may go under
+
+
+def least_pose_error(m: float, deg: float) -> None:
+    """Keep only the accepted chassis pose errors of sync_margin that are at least (m, deg): a move that needs a
+    smaller one is then too tight as it stands, so the planner does not take a leg that needs it and a plan that
+    cannot do without fails. The plan says so (sync.least_pose_error)."""
+    global LEAST_POSE_ERROR
+    kept = tuple(pe for pe in sync_margin.POSE_ERRORS if pe[0] >= m - 1e-12 and pe[1] >= deg - 1e-12)
+    if not kept:
+        raise SystemExit(f"--least-pose-error {m:g} {deg:g}: the largest accepted pose error is "
+                         f"{sync_margin.POSE_ERRORS[0][0]:g} m / {sync_margin.POSE_ERRORS[0][1]:g} deg")
+    sync_margin.POSE_ERRORS, LEAST_POSE_ERROR = kept, (float(m), float(deg))
+
+
 def body_gate(doc: dict) -> bool:
     """--com-limit / --torque-share: the whole-body centre of mass and the arm joint torques of the finished plan,
     at every waypoint and along the path it drives, empty and loaded (body_load.py). Written into the plan as
@@ -1430,7 +1445,8 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
                   stops_with_a_smaller_pose_error=sorted({(sg["to"], sg["sync"]["stop_pose_error"]["m"], sg["sync"]["stop_pose_error"]["deg"])
                                                           for sg in segments if sg["kind"] == "drive"
                                                           and sg["sync"]["stop_pose_error"]["m"] < sync_margin.POSE_ERRORS[0][0]}),
-                  moves_too_tight_for_the_steady_error=tight),
+                  moves_too_tight_for_the_steady_error=tight,
+                  **({"least_pose_error": dict(zip(("m", "deg"), LEAST_POSE_ERROR))} if LEAST_POSE_ERROR else {})),
         all_ok=bool(all_ok), waypoints=wps, segments=segments)
     OUT.mkdir(exist_ok=True)
     doc = json.loads(json.dumps(doc))                 # as it will be read back: the hash is over that
@@ -1519,7 +1535,8 @@ def _prep(P: Planner, tool: str, out: Path) -> int:
                   stops_with_a_smaller_pose_error=sorted({(sg["to"], sg["sync"]["stop_pose_error"]["m"], sg["sync"]["stop_pose_error"]["deg"])
                                                           for sg in segments if sg["kind"] == "drive"
                                                           and sg["sync"]["stop_pose_error"]["m"] < sync_margin.POSE_ERRORS[0][0]}),
-                  moves_too_tight_for_the_steady_error=tight),
+                  moves_too_tight_for_the_steady_error=tight,
+                  **({"least_pose_error": dict(zip(("m", "deg"), LEAST_POSE_ERROR))} if LEAST_POSE_ERROR else {})),
         all_ok=bool(all_ok), waypoints=wps, segments=segments)
     OUT.mkdir(exist_ok=True)
     doc = json.loads(json.dumps(doc))
@@ -1892,6 +1909,10 @@ def main() -> int:
     ap.add_argument("--torque-share", type=float, default=None,
                     help="torque gate: gravity and motion ask at most this share of its rated torque of every arm "
                          "joint along the driven path, empty and loaded, with no force at the lip (body_load.py)")
+    ap.add_argument("--least-pose-error", type=float, nargs=2, default=None, metavar=("M", "DEG"),
+                    help="the accepted chassis pose error no stop may go under (m, deg). Without it a stop beside a "
+                         "wall may get a smaller one (sync.stops_with_a_smaller_pose_error); with it such a leg is "
+                         "not taken and a plan that needs one fails")
     ap.add_argument("--payload-kg", type=float, default=None,
                     help="the two gates: the product each scoop carries, kg. Declared by the plan "
                          "(payload_kg_per_scoop); the gates decide at this payload, and 1 kg per scoop is computed "
@@ -1906,6 +1927,8 @@ def main() -> int:
     a = ap.parse_args()
     tool = g2_model.TOOL
     global BODY_LOAD
+    if a.least_pose_error is not None:
+        least_pose_error(*a.least_pose_error)
     if a.com_limit is not None or a.torque_share is not None:
         if a.payload_kg is None or a.payload_kg < 0:
             raise SystemExit("the balance and torque gates decide at a declared payload: give --payload-kg (kg per scoop, 0 or more)")

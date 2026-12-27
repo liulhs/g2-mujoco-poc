@@ -257,3 +257,36 @@ def test_the_dig_is_centred_on_the_cutout():
     assert np.isclose(ps.cutout_entry_y(), -1.5 * IN)
     g2_model.BIN_CUTOUT.update(side="n", x=1.5)
     assert ps.cutout_entry_y() == 0.0                   # a cutout in another wall does not move the dig
+
+
+def test_a_least_pose_error_keeps_the_planner_from_a_smaller_one(monkeypatch):
+    """--least-pose-error: a move that needs a smaller accepted chassis pose error is too tight as it stands, so
+    steady_share gives the share at the kept error and plan_bounds does not make a stop's error smaller."""
+    import sync_margin as sm
+    from scoop_skill import Ctx
+    all_errors = sm.POSE_ERRORS
+    weight = {all_errors[0]: 60.0, all_errors[1]: 12.0, all_errors[2]: 3.0}      # tight at the largest error only
+
+    def fake(rig, qa, qb, ctx, combo, pe):
+        return dict(rows=np.full((1, len(sm.JOINTS)), weight[pe]), blocked=None, least=None, limited_by="", tightened=1.0,
+                    by_pose=True, tests=1)
+
+    monkeypatch.setattr(sm, "_MEMO", {})
+    monkeypatch.setattr(sm, "bound", fake)
+    monkeypatch.setattr(sm, "POSE_ERRORS", all_errors)
+    monkeypatch.setattr(ps, "LEAST_POSE_ERROR", None)
+    rigs, ctx_for = [object()], lambda r: Ctx()                              # noqa: E731
+    qa, qb = dict(base_x=0.0, base_y=0.0, base_yaw=0.0, j=0.0), dict(base_x=1.0, base_y=0.0, base_yaw=0.0, j=0.2)
+    free = sm.steady_share(rigs, qa, qb, ctx_for, True)
+    assert free <= sm.ABORT_SHARE                                            # taken, at a smaller pose error
+    _, stops = sm.plan_bounds(rigs, [(qa, qb, ctx_for, "drive", True, False)], log=lambda *_: None)
+    assert all(pe[0] < all_errors[0][0] for pe in stops.values())            # both stops got a smaller one
+    with pytest.raises(SystemExit):
+        ps.least_pose_error(all_errors[0][0] + 0.01, all_errors[0][1])       # more than the largest there is
+    ps.least_pose_error(*all_errors[0])
+    assert sm.POSE_ERRORS == (all_errors[0],) and ps.LEAST_POSE_ERROR == all_errors[0]
+    monkeypatch.setattr(sm, "_MEMO", {})
+    kept = sm.steady_share(rigs, qa, qb, ctx_for, True)
+    assert kept > sm.ABORT_SHARE and kept == pytest.approx(free * 60.0 / 3.0, rel=1e-2)      # the leg is not taken
+    entries, stops = sm.plan_bounds(rigs, [(qa, qb, ctx_for, "drive", True, False)], log=lambda *_: None)
+    assert set(stops.values()) == {all_errors[0]} and sm.too_tight(entries[0])
