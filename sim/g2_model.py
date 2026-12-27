@@ -47,8 +47,23 @@ Workcell options, by environment variable (defaults: today's workcell, nothing a
     DEST_BOX_X_IN, DEST_BOX_Y_IN       its centre (default: where the drum centre is)
     DEST_PLATFORM_W_IN, DEST_PLATFORM_D_IN   size of the platform, centred under the carton (DEST_BOX)
     ROOM_W_IN=192, ROOM_D_IN=160       inside size of the room along x and along y (ROOM)
-BAIL, JIB, HOPPER, SOURCE_BIN, BIN_CUTOUT, DEST_BOX and ROOM are plain dicts read by build_model(), so a script
-can also change a value and build again. dest_opening() describes the opening to dump into, the same way for
+    HOPPER_BASE_X_IN, HOPPER_BASE_Y_IN   lower-left corner of the hopper base; HOPPER_BASE_W_IN, HOPPER_BASE_D_IN,
+                              HOPPER_BASE_H_IN its size along x and y and the height of its top (HOPPER_BASE)
+    HOPPER_X_IN, HOPPER_Y_IN  centre of the hopper drum; HOPPER_ID_IN its inside diameter, HOPPER_WALL_IN its wall,
+                              HOPPER_DEPTH_IN rim down to the underside of its bottom plate (HOPPER)
+    HOPPER_RISER_W_IN         the block between the base top and the drum: its width along x, centred on the drum;
+    HOPPER_RISER_FRONT_Y_IN, HOPPER_RISER_REAR_Y_IN   its front (-y) and rear face (HOPPER_RISER; default: 20 in
+                              square under the drum centre). It reaches from the base top to the drum's underside
+    BIN_FACE_X_IN=132         outside face of the bin wall that faces the bin station (the w wall)
+    BIN_MID_Y_IN=64           middle of the bin along y; BIN_WALL_IN=0.5 its wall thickness
+    BIN_YAW_DEG=0             the bin turned by this angle (counter-clockwise from above) about the middle of the
+                              w wall's outside face. For checking a plan against a bin that does not stand square:
+                              the planner's own numbers (scoop_skill.Rig) take the bin as square
+    JIB_POST_DY_REAR_IN       the post's offset to the rear when it stands on the rear right corner (default:
+                              JIB_POST_DY_IN, the same as to the front)
+BAIL, JIB, HOPPER, HOPPER_BASE, HOPPER_RISER, SOURCE_BIN, BIN_CUTOUT, DEST_BOX and ROOM are plain dicts read by
+build_model(), so a script can also change a value and build again. cell_options() lists those of them that are
+not as built in, for a plan's workcell block; cell_error() says why a plan's block does not suit this model. dest_opening() describes the opening to dump into, the same way for
 the hopper and the carton; layout_options() lists what is not at its default, for a plan's layout block.
 """
 from __future__ import annotations
@@ -174,8 +189,28 @@ ROOM = dict(w=_env_float("ROOM_W_IN", ROOM_DEFAULT["w"]), d=_env_float("ROOM_D_I
 ROBOT_BASE_IN = tuple(float(v) for v in __import__("os").environ.get("G2_BASE_IN", "101.5,84").split(","))  # chassis centre
 ROBOT_YAW_DEG = float(__import__("os").environ.get("G2_YAW_DEG", "90"))  # 0: chassis +x faces the bin; 90: faces +y
 
-HOPPER_BASE = dict(x0=30, y0=88, w=40, d=35, h=34)   # stainless base
-HOPPER = dict(cx=50, cy=105.5, inner_r=19, wall=0.5, rim=_env_float("HOPPER_RIM_IN", 50), depth=13)
+HOPPER_BASE_DEFAULT = dict(x0=30, y0=88, w=40, d=35, h=34)   # stainless base
+HOPPER_DEFAULT = dict(cx=50, cy=105.5, inner_r=19, wall=0.5, rim=50.0, depth=13)
+HOPPER_RISER_DEFAULT = dict(w=20, front=None, rear=None)     # the block between base top and drum (see _add_hopper)
+
+
+def _env_over(default: dict, names: dict, scale: dict | None = None) -> dict:
+    """`default` with the entries replaced whose environment variable (names: key -> variable) is set. A value
+    that is not set stays the very object of the default, so a model built without the variable is the same to
+    the last bit, and so is everything a plan writes of it. scale: key -> factor on the variable's value."""
+    out = dict(default)
+    for key, var in names.items():
+        if var in os.environ:
+            out[key] = float(os.environ[var]) * (scale or {}).get(key, 1.0)
+    return out
+
+
+HOPPER_BASE = _env_over(HOPPER_BASE_DEFAULT, dict(x0="HOPPER_BASE_X_IN", y0="HOPPER_BASE_Y_IN", w="HOPPER_BASE_W_IN",
+                                                  d="HOPPER_BASE_D_IN", h="HOPPER_BASE_H_IN"))
+HOPPER = _env_over(HOPPER_DEFAULT, dict(cx="HOPPER_X_IN", cy="HOPPER_Y_IN", inner_r="HOPPER_ID_IN", wall="HOPPER_WALL_IN",
+                                        rim="HOPPER_RIM_IN", depth="HOPPER_DEPTH_IN"), dict(inner_r=0.5))
+HOPPER_RISER = _env_over(HOPPER_RISER_DEFAULT, dict(w="HOPPER_RISER_W_IN", front="HOPPER_RISER_FRONT_Y_IN",
+                                                    rear="HOPPER_RISER_REAR_Y_IN"))
 FRAME_TOP_IN = 63.0                # frame-top height, still to be measured
 # Frame over the hopper: geometry unmeasured. Default 0 = nothing overhead on the robot's
 # approach side (the bimanual pour needs that). FRAME_SLAB_IN=1 models a solid ceiling
@@ -206,6 +241,8 @@ JIB = dict(
     corner=os.environ.get("JIB_POST_CORNER", "front_right"),   # not settled: front right or rear right
     post_dx=_env_float("JIB_POST_DX_IN", 19.0),      # post axis from the drum centre, to the right (+x)
     post_dy=_env_float("JIB_POST_DY_IN", 15.0),      # and to the front or the rear, by `corner`
+    **({"post_dy_rear": float(os.environ["JIB_POST_DY_REAR_IN"])}   # to the rear, when that is not the same
+       if "JIB_POST_DY_REAR_IN" in os.environ else {}),
     post_dia=_env_float("JIB_POST_DIA_IN", 2.0),
     post_top=_env_float("JIB_POST_TOP_IN", 11.0),    # post top above the rim (with the thin rod on top of it)
     arm_joint=_env_float("JIB_ARM_JOINT_IN", 3.5),   # arm centre line above the rim at the post
@@ -220,8 +257,9 @@ if JIB["corner"] not in JIB_POST_CORNERS:
 BAIL_GEOM_PREFIX = "hopper_bail_"
 JIB_GEOM_PREFIX = "hopper_jib_"
 BIN_HEIGHT_IN = float(__import__("os").environ.get("BIN_HEIGHT_IN", "30"))
-BIN_FACE_X_IN = 132.0      # outside face of the wall that faces the bin station (the w wall)
-BIN_MID_Y_IN = 64.0        # middle of the bin along y
+BIN_FACE_X_DEFAULT, BIN_MID_Y_DEFAULT, BIN_WALL_DEFAULT = 132.0, 64.0, 0.5
+BIN_FACE_X_IN = _env_float("BIN_FACE_X_IN", BIN_FACE_X_DEFAULT)    # outside face of the wall that faces the bin station (the w wall)
+BIN_MID_Y_IN = _env_float("BIN_MID_Y_IN", BIN_MID_Y_DEFAULT)       # middle of the bin along y
 BIN_FOOTPRINT_DEFAULT = (48.0, 48.0)
 
 
@@ -235,7 +273,8 @@ def bin_footprint(w: float, d: float) -> dict:
 
 SOURCE_BIN = dict(**bin_footprint(_env_float("BIN_W_IN", BIN_FOOTPRINT_DEFAULT[0]),
                                   _env_float("BIN_D_IN", BIN_FOOTPRINT_DEFAULT[1])),
-                  h=BIN_HEIGHT_IN, wall=0.5)  # height TBD
+                  h=BIN_HEIGHT_IN, wall=_env_float("BIN_WALL_IN", BIN_WALL_DEFAULT),  # height TBD
+                  **({"yaw_deg": float(os.environ["BIN_YAW_DEG"])} if "BIN_YAW_DEG" in os.environ else {}))
 # Access cutout in one wall of the source bin: a notch open to the rim. Size and place are not
 # measured. With w = 0 (the default) the wall is one box, as before.
 BIN_WALLS = ("w", "e", "s", "n")      # -x, +x, -y, +y; the bin station faces the w wall
@@ -419,6 +458,48 @@ def layout_options() -> dict:
     elif HOPPER["rim"] != HOPPER_RIM_DEFAULT:
         out["hopper_rim_in"] = HOPPER["rim"]
     return out
+
+
+CELL_DICTS = dict(HOPPER=HOPPER_DEFAULT, HOPPER_BASE=HOPPER_BASE_DEFAULT, HOPPER_RISER=HOPPER_RISER_DEFAULT,
+                  ROOM=ROOM_DEFAULT)      # what a plan's workcell block names only when it is not as built in
+
+
+def cell_options() -> dict:
+    """The dicts of CELL_DICTS that are not as built in, by name, for the `model` entry of a plan's workcell
+    block; {} in the built-in cell (a plan made there is written as before). The bin (SOURCE_BIN, BIN_CUTOUT) and
+    the carton are always in that block, what is above the hopper in the plan's layout block."""
+    here = globals()
+    return {name: dict(here[name]) for name, default in CELL_DICTS.items() if here[name] != default}
+
+
+def apply_plan_cell(cell: dict, layout: dict | None = None) -> None:
+    """Make the module's workcell the one a scoop plan was made in (its `workcell` and `layout` blocks), whatever
+    the environment says: bin, cutout, carton, hopper, base, riser, room, and the sizes of bail and jib. A dict the
+    plan does not name is put back as built in, with one exception: a plan made before CELL_DICTS were written
+    names no hopper, and its hopper rim (HOPPER_RIM_IN, the one hopper option of that time) stays as set."""
+    here = globals()
+    SOURCE_BIN["h"] = float(cell["bin_height_in"])
+    BAIL["on"], JIB["on"] = bool(cell["bail"]), bool(cell["jib"])
+    JIB["corner"] = cell.get("jib_corner") or JIB["corner"]
+    named = cell.get("model", {})
+    for name, default in CELL_DICTS.items():
+        if name not in named:
+            keep = {"rim": HOPPER["rim"]} if name == "HOPPER" else {}
+            here[name].clear()
+            here[name].update({**default, **keep})
+    if "SOURCE_BIN" in named:
+        SOURCE_BIN.pop("yaw_deg", None)        # a plan is made for a square bin unless it says otherwise
+    for name, values in named.items():
+        if name not in CELL_DICTS and name not in ("SOURCE_BIN", "BIN_CUTOUT", "DEST_BOX"):
+            raise ValueError(f"the plan's workcell names {name!r}, which this model does not know")
+        here[name].update(values)
+    over = (layout or {}).get("hopper_overhead_in") or {}
+    for part, target in (("bail", BAIL), ("jib", JIB)):
+        if part in over:
+            if part == "jib":
+                JIB.pop("post_dy_rear", None)
+            target.update({k: v for k, v in over[part].items() if k != "corner"})
+    check_layout()
 
 
 dest_box()          # a DEST=box that cannot be built fails here, at import
@@ -1075,7 +1156,8 @@ def jib_points() -> dict[str, np.ndarray]:
     """Key points of the jib in the room frame (inches): post foot and top on its axis, and the arm's
     centre line at the post axis and above the drum centre (the arm runs on past both, see _add_jib)."""
     hp, j = HOPPER, JIB
-    post = np.array([hp["cx"] + j["post_dx"], hp["cy"] + JIB_POST_CORNERS[j["corner"]] * j["post_dy"]])
+    dy = j.get("post_dy_rear", j["post_dy"]) if j["corner"] == "rear_right" else j["post_dy"]
+    post = np.array([hp["cx"] + j["post_dx"], hp["cy"] + JIB_POST_CORNERS[j["corner"]] * dy])
     return dict(post_foot=np.array([*post, HOPPER_BASE["h"]]), post_top=np.array([*post, hp["rim"] + j["post_top"]]),
                 arm_joint=np.array([*post, hp["rim"] + j["arm_joint"]]),
                 arm_tip=np.array([hp["cx"], hp["cy"], hp["rim"] + j["arm_tip"]]))
@@ -1160,6 +1242,17 @@ def _add_floor(wb) -> None:
     floor.conaffinity = 0
 
 
+def riser_footprint() -> tuple[float, float, float, float]:
+    """x0, y0, x1, y1 of the block between the base top and the drum (inches): HOPPER_RISER["w"] wide, centred on
+    the drum in x; from its front face to its rear face, each 10 in from the drum centre when not given."""
+    hp, r = HOPPER, HOPPER_RISER
+    front = hp["cy"] - 10.0 if r["front"] is None else r["front"]
+    rear = hp["cy"] + 10.0 if r["rear"] is None else r["rear"]
+    if not (r["w"] > 0 and rear > front):
+        raise ValueError(f"the hopper riser must have a size: width {r['w']} in, front y {front} in, rear y {rear} in")
+    return (hp["cx"] - r["w"] / 2, front, hp["cx"] + r["w"] / 2, rear)
+
+
 def _add_hopper(wb, steel) -> None:
     hb = HOPPER_BASE
     _box(wb, "hopper_base",
@@ -1169,9 +1262,15 @@ def _add_hopper(wb, steel) -> None:
     hp = HOPPER
     bottom_in = hp["rim"] - hp["depth"]
     # pedestal between the base top and the hopper bottom (treated as solid)
-    _box(wb, "hopper_pedestal",
-         [hp["cx"] * IN, hp["cy"] * IN, (hb["h"] + bottom_in) / 2 * IN],
-         [10 * IN, 10 * IN, (bottom_in - hb["h"]) / 2 * IN], steel)
+    if HOPPER_RISER == HOPPER_RISER_DEFAULT:      # the tracked plans' model: these lines, unchanged
+        _box(wb, "hopper_pedestal",
+             [hp["cx"] * IN, hp["cy"] * IN, (hb["h"] + bottom_in) / 2 * IN],
+             [10 * IN, 10 * IN, (bottom_in - hb["h"]) / 2 * IN], steel)
+    else:
+        x0, y0, x1, y1 = riser_footprint()
+        _box(wb, "hopper_pedestal",
+             [(x0 + x1) / 2 * IN, (y0 + y1) / 2 * IN, (hb["h"] + bottom_in) / 2 * IN],
+             [(x1 - x0) / 2 * IN, (y1 - y0) / 2 * IN, (bottom_in - hb["h"]) / 2 * IN], steel)
     floor_g = wb.add_geom()
     floor_g.name = "hopper_floor"
     floor_g.type = mujoco.mjtGeom.mjGEOM_CYLINDER
@@ -1214,6 +1313,23 @@ def _add_dest_box(wb, steel) -> None:
         _box(wb, name, centre * IN, half * IN, steel if name.endswith("platform") else card)
 
 
+def bin_pivot_in() -> tuple[float, float]:
+    """The point a turned bin (SOURCE_BIN["yaw_deg"]) turns about: the middle of the w wall's outside face."""
+    sb = SOURCE_BIN
+    return (sb["x0"], sb["y0"] + sb["d"] / 2)
+
+
+def _turn_bin(wb, yaw: float) -> None:
+    """Turn the bin's floor and walls, already added square, by `yaw` about bin_pivot_in()."""
+    c, s = np.cos(yaw), np.sin(yaw)
+    px, py = (v * IN for v in bin_pivot_in())
+    for g in wb.geoms:
+        if g.name == "bin_floor" or g.name.startswith(BIN_WALL_GEOM_PREFIX):
+            dx, dy = g.pos[0] - px, g.pos[1] - py
+            g.pos = [px + c * dx - s * dy, py + s * dx + c * dy, g.pos[2]]
+            g.quat = [np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)]
+
+
 def _add_workcell(spec: mujoco.MjSpec) -> None:
     wb = spec.worldbody
     check_layout()
@@ -1238,6 +1354,8 @@ def _add_workcell(spec: mujoco.MjSpec) -> None:
         for side in BIN_WALLS:
             for name, centre, half in bin_wall_boxes(side):
                 _box(wb, name, centre * IN, half * IN, blue)
+    if sb.get("yaw_deg"):
+        _turn_bin(wb, np.deg2rad(sb["yaw_deg"]))
 
     light = wb.add_light()
     light.pos = [2.4, 1.6, 4.0]

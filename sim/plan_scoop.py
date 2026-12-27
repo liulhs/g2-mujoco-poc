@@ -45,6 +45,7 @@ from pathlib import Path
 
 import numpy as np
 
+import body_load
 import flow
 import g2_model
 import ik
@@ -121,6 +122,7 @@ UNFOLD_MAX_Z = 1.9             # m, the scoops stay below this on the way out of
 POUR = os.environ.get("POUR", "auto")       # auto, together, one
 POUR_MARGIN = 0.02             # m, between a scoop's side and the inside of the opening when pouring
 DOCK_GAP = 17.4 * IN           # m, chassis centre from the front of what stands on the floor at the destination
+DOCK_DRUM_GAP = 15.4 * IN      # m, ... and at least this far from the front of the drum's wall (what it is in the built-in cell)
 DOCK_APPROACH = 20.6 * IN      # m, the standoff is this far behind the dock
 if g2_model.CAMERA == "flange":
     DOCK_APPROACH += 0.10      # the scoops are carried 0.1 m further out: they slide past the hopper as far off as before
@@ -129,6 +131,7 @@ DUMP_MIN_PITCH = -65.0         # the task's requirement
 DUMP_INSET = (0.36, 0.22)      # m, lip inside the near rim: level, and at the end of the dump
 DUMP_DZ = (0.16, 0.06)         # m, lip above the rim: level, and at the end of the dump
 
+BODY_LOAD: dict | None = None  # set by --com-limit / --torque-share: the balance and torque gate (body_load.check)
 DEFAULT_DIG = ss.DEFAULT_DIG      # the default dig and why: scoop_skill.py
 DEFAULT_BELOW_RIM = 0.10       # m, product surface below the rim for the default plan
 
@@ -646,6 +649,44 @@ class Planner:
             print(f"  FAIL leg {name}: {pc.get('failed')}", flush=True)
 
 
+def body_gate(doc: dict) -> bool:
+    """--com-limit / --torque-share: the whole-body centre of mass and the arm joint torques of the finished plan,
+    at every waypoint and along the path it drives, empty and loaded (body_load.py). Written into the plan as
+    `body_load`, with the declared product per scoop as `payload_kg_per_scoop`; False when a limit is passed at
+    the declared payload. The reference payload (body_load.REFERENCE_KG) is computed and written as a result of
+    its own. Without those options nothing is computed or written: True."""
+    if BODY_LOAD is None:
+        return True
+    doc["payload_kg_per_scoop"] = float(BODY_LOAD["load_kg"])       # declared: what the gates decide at
+    rep = json.loads(json.dumps(body_load.check(doc, **BODY_LOAD)))
+    doc["body_load"] = rep
+    for text in body_load.said(rep):
+        print(f"      body load, {text.strip()}" if not text.startswith("  FAIL") else text.replace("  FAIL", "  FAIL body load,"), flush=True)
+    return bool(rep["ok"])
+
+
+def dock_line(wc: dict) -> float:
+    """y (m) of the chassis centre at the front dock: DOCK_GAP short of what stands on the floor at the destination,
+    and with the hopper also DOCK_DRUM_GAP short of the drum's wall. In the built-in cell the two are the same line
+    (the base front decides, as before); where the drum stands further out over its base than there, the drum
+    decides, so the robot is as far from the drum and its rim as the pour was worked out for."""
+    by_base = g2_model.dest_footprint()[1] * IN - DOCK_GAP
+    if wc["dest_kind"] != "hopper":
+        return by_base
+    hp = g2_model.HOPPER
+    by_drum = (hp["cy"] - hp["inner_r"] - hp["wall"]) * IN - DOCK_DRUM_GAP
+    return by_drum if by_drum < by_base - 1e-9 else by_base
+
+
+def cutout_entry_y() -> float:
+    """Where the dig's centre line is across the bin, from the bin's middle (m, robot's left positive): the middle
+    of the cutout when the wall that faces the bin station has one, so that the arms pass the opening with the
+    same room on both sides; else the bin's middle. Read from the model's own cutout (the one the rig was built
+    with), so a cutout in the wall's middle gives exactly 0."""
+    cut = g2_model.bin_cutout()
+    return float(cut["x"]) * IN if cut and cut["side"] == "w" else 0.0
+
+
 def leg_time(qa: dict, qb: dict) -> float:
     """s a chassis leg takes at the chassis limits of FLOW_LIMITS, from rest to rest."""
     L = FLOW_LIMITS
@@ -892,6 +933,8 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     other = Rig(bin_height_in=bin_in, jib_corner="rear_right", rules=rules) if rig.jib_corner else None    # the carton has no jib
     wc = rig.wc
     active = {"both": ("r", "l"), "right": ("r",), "left": ("l",)}[params.arms]
+    if params.entry_y is None:           # not given: the dig is centred on the cutout, or on the bin without one
+        params = replace(params, entry_y=cutout_entry_y())
     P = Planner(rig, other, active)
     carry = P.carry
     free = Ctx()
@@ -1016,7 +1059,7 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
     # the destination: the hopper (front dock, near half, nothing past the bail plane) or an open carton
     box = wc["dest_kind"] == "box"
     cx, near_rim_y = wc["hop_c"][0], wc["hop_c"][1] - wc["hop_r"]
-    dock_y = g2_model.dest_footprint()[1] * IN - DOCK_GAP
+    dock_y = dock_line(wc)
     standoff_y = dock_y - DOCK_APPROACH
     plane_ctx = Ctx(plane=rig.bail_plane())
     # both scoops pour at once when they fit the opening side by side, else one after the other, each centred
@@ -1346,7 +1389,8 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
                    floor_pitch_deg="flat floor of the bowl, lip up positive"),
         workcell=dict(bin_height_in=rig.bin_height_in, bail=bool(rig.bail_geoms), jib=rig.jib_corner is not None,
                       jib_corner=rig.jib_corner, also_checked_with_jib_corner=other.jib_corner if other else None,
-                      model={n: dict(getattr(g2_model, n)) for n in ("SOURCE_BIN", "BIN_CUTOUT", "DEST_BOX")}),
+                      model={**{n: dict(getattr(g2_model, n)) for n in ("SOURCE_BIN", "BIN_CUTOUT", "DEST_BOX")},
+                             **g2_model.cell_options()}),
         layout=dict(measured=os.environ.get("LAYOUT_MEASURED", "0") == "1",
                     stations_in_deg=dict(start=pose_in(wps[0]["joints"]) if FLOW else START, bin=pose_in(station), bin_backoff=pose_in(back), hopper_standoff=pose_in(standoff),
                                          **{f"hopper_dock{tag}": pose_in(d) for (tag, _, _), d in zip(pours, docks)}),
@@ -1390,6 +1434,8 @@ def plan(tool: str, bin_in: float, params: DigParams, out: Path) -> int:
         all_ok=bool(all_ok), waypoints=wps, segments=segments)
     OUT.mkdir(exist_ok=True)
     doc = json.loads(json.dumps(doc))                 # as it will be read back: the hash is over that
+    if not body_gate(doc):
+        all_ok = doc["all_ok"] = False
     doc["sync"]["plan_sha256"] = plan_hash(doc)
     out.write_text(json.dumps(doc, indent=2))
     path_file = out.with_name(out.stem + "_bowl_path.csv")
@@ -1461,7 +1507,8 @@ def _prep(P: Planner, tool: str, out: Path) -> int:
                    floor_pitch_deg="flat floor of the bowl, lip up positive"),
         workcell=dict(bin_height_in=rig.bin_height_in, bail=bool(rig.bail_geoms), jib=rig.jib_corner is not None,
                       jib_corner=rig.jib_corner, also_checked_with_jib_corner=other.jib_corner if other else None,
-                      model={n: dict(getattr(g2_model, n)) for n in ("SOURCE_BIN", "BIN_CUTOUT", "DEST_BOX")}),
+                      model={**{n: dict(getattr(g2_model, n)) for n in ("SOURCE_BIN", "BIN_CUTOUT", "DEST_BOX")},
+                             **g2_model.cell_options()}),
         layout=dict(measured=os.environ.get("LAYOUT_MEASURED", "0") == "1",
                     stations_in_deg=dict(start=START, carry=pose_in(wps[-1]["joints"])),
                     assumed=dict(bin_height_in=rig.bin_height_in), hopper_overhead_in=rig.overhead),
@@ -1476,6 +1523,8 @@ def _prep(P: Planner, tool: str, out: Path) -> int:
         all_ok=bool(all_ok), waypoints=wps, segments=segments)
     OUT.mkdir(exist_ok=True)
     doc = json.loads(json.dumps(doc))
+    if not body_gate(doc):
+        all_ok = doc["all_ok"] = False
     doc["sync"]["plan_sha256"] = plan_hash(doc)
     out.write_text(json.dumps(doc, indent=2))
     print(f"      highest scoop point {peak:.3f} m; start {doc['sync']['start_pose_error']}; {len(tight)} move(s) too tight "
@@ -1785,6 +1834,12 @@ def main() -> int:
     ap.add_argument("--below-rim", type=float, default=DEFAULT_BELOW_RIM, help="product surface below the rim, m")
     ap.add_argument("--arms", default="both", choices=("both", "right", "left"))
     for k, v in DEFAULT_DIG.items():
+        if k == "entry_y":
+            ap.add_argument("--entry-y", type=float, default=None,
+                            help="the dig's centre line across the bin, m from the bin's middle (robot's left "
+                                 "positive); default: the middle of the cutout in the wall the robot faces, "
+                                 "else the bin's middle")
+            continue
         ap.add_argument(f"--{k.replace('_', '-')}", type=float, default=v)
     ap.add_argument("--fast", action="store_true",
                     help="arms move during chassis legs where the combined check passes, and runs of arm waypoints "
@@ -1830,19 +1885,35 @@ def main() -> int:
     ap.add_argument("--lift-speed", type=float, default=1.0, help="speed of the loaded lift out of the product against the others")
     ap.add_argument("--dig-speed", type=float, default=1.0,
                     help="speed of the dig moves against the others (speed_scale of those waypoints, read by replay.py)")
+    ap.add_argument("--com-limit", type=float, nargs=2, default=None, metavar=("X", "Y"),
+                    help="balance gate: the whole-body centre of mass (scoops, mounts and product included) stays "
+                         "within +-X m forward and +-Y m sideways of the chassis centre at every waypoint and along "
+                         "the driven path, empty and loaded (body_load.py). The plan fails otherwise")
+    ap.add_argument("--torque-share", type=float, default=None,
+                    help="torque gate: gravity and motion ask at most this share of its rated torque of every arm "
+                         "joint along the driven path, empty and loaded, with no force at the lip (body_load.py)")
+    ap.add_argument("--payload-kg", type=float, default=None,
+                    help="the two gates: the product each scoop carries, kg. Declared by the plan "
+                         "(payload_kg_per_scoop); the gates decide at this payload, and 1 kg per scoop is computed "
+                         "and written next to it as a result of its own")
+    ap.add_argument("--mass-model", default=None,
+                    help="the two gates: an MJCF or URDF of the robot with other link masses; the gates must hold "
+                         "with those too")
+    ap.add_argument("--rated-nm", type=float, nargs=7, default=None, help="the torque gate: rated torque of arm joints 1 to 7, Nm (default: the official URDF's)")
+    ap.add_argument("--stop-share", type=float, default=1.0,
+                    help="share of rated at which the robot stops a joint: the force left at the lip in the bin is counted up to it (reported)")
     ap.add_argument("--out", default=os.environ.get("PLAN_OUT"))
     a = ap.parse_args()
     tool = g2_model.TOOL
-    if g2_model.HAS_GRIPPER:
-        raise SystemExit("plan_scoop.py needs G2_TOOL=revf2_a, revf2_b or revf2_ab (and G2_CAMERA=forearm or flange)")
-    if a.prep and a.flow:
-        raise SystemExit("--prep and --flow are two plans: make them one after the other")
-    if (a.flow_rests != "none" or a.flow_rests_inside) and not a.flow:
-        raise SystemExit("--flow-rests is about the flowing cycle: add --flow")
-    if a.flow_rests_inside and a.flow_rests == "none":
-        raise SystemExit("--flow-rests-inside adds to a rule: name one with --flow-rests")
-    if a.flow and a.fast:
-        raise SystemExit("--flow already moves the arms during chassis legs and through the waypoints; leave --fast out")
+    global BODY_LOAD
+    if a.com_limit is not None or a.torque_share is not None:
+        if a.payload_kg is None or a.payload_kg < 0:
+            raise SystemExit("the balance and torque gates decide at a declared payload: give --payload-kg (kg per scoop, 0 or more)")
+        BODY_LOAD = dict(load_kg=a.payload_kg, mass_model=Path(a.mass_model) if a.mass_model else None,
+                         com_limit=tuple(a.com_limit) if a.com_limit is not None else None, torque_share=a.torque_share,
+                         rated=tuple(a.rated_nm) if a.rated_nm else body_load.RATED_NM, stop_share=a.stop_share)
+    elif a.mass_model is not None or a.payload_kg is not None:
+        raise SystemExit("--payload-kg and --mass-model are for the balance and torque gates: add --com-limit or --torque-share")
     out = OUT / (a.out or (f"scoop_prep_{tool}.json" if a.prep else f"scoop_plan_{tool}_bin{a.bin:g}.json"))
     if out.name == "bimanual_plan.json":
         raise SystemExit("refusing to overwrite the tracked Omnipicker plan")

@@ -352,11 +352,8 @@ def main() -> int:
         raise SystemExit(f"{plan.name}: {camera_error}")
     cell = doc.get("workcell")
     if cell:      # a scoop plan names the workcell variant it was planned in; build the same one
-        g2_model.SOURCE_BIN["h"] = float(cell["bin_height_in"])
-        g2_model.BAIL["on"], g2_model.JIB["on"] = bool(cell["bail"]), bool(cell["jib"])
-        g2_model.JIB["corner"] = cell.get("jib_corner") or g2_model.JIB["corner"]
-        for name, values in cell.get("model", {}).items():     # bin footprint, cutout, carton: as planned
-            getattr(g2_model, name).update(values)
+        # bin, cutout, carton, hopper, base, riser, room, bail and jib sizes: as planned, whatever the environment says
+        g2_model.apply_plan_cell(cell, doc.get("layout"))
     model, joints = build()
     chk = ik.Checker(model)            # same geoms; used for distance-based clearance on the live state
     # a scoop plan marks its digging waypoints: on the way to one the scoop may come as near the bin floor as
