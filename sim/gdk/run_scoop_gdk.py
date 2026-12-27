@@ -165,6 +165,8 @@ READ_SHARE = 0.1           # the most the joints may travel along the line betwe
 ARRIVE_SHARE = 0.7         # on the end posture (of this move and by the next step's bound) within this: done
 REST_SHARE = 0.05          # of the bound: the most the joints may move during DWELL to count as arrived
 # ---- the servo interface (joint_servo_control) ----
+# Every deadline, gap, timeout and age below is measured with time.monotonic(): a correction of the wall clock (NTP)
+# during a run must neither make the stream sleep nor make targets count as late. time.time() is not used.
 SERVO_PERIOD = 0.010       # s between two targets: the interface expects 100 Hz
 SERVO_CONTROL_PERIOD = 0.012   # s, control_period of every request: a little above the send period, as its text asks
 SERVO_GAP = 0.025          # s: a target this long after the one before still goes on with the time law (one lost
@@ -202,7 +204,10 @@ DWELL = 0.1                # s the joints are watched on the end posture of a mo
 MAX_HOLD = 10.0            # s, the longest rest on a waypoint a plan may ask for (hold_s)
 STATUS_PERIOD = 0.15       # s between two reads of the motion control status while joints are watched
 # ---- the torque guard ----
-TORQUE_RATED = (108.0, 108.0, 35.0, 35.0, 35.0, 18.0, 18.0)    # Nm, arm joints 1 to 7 (either arm)
+# Nm, arm joints 1 to 7 (either arm): the effort limits of the public official robot model (the crs arm xacro of
+# the vendor's simulation model, which g2_model.py clones). Joint 5 is the lower of the numbers in circulation (18,
+# not 35) until the joint on the robot is confirmed: with a wrong 35 the guard would let it up to 126 % of 18.
+TORQUE_RATED = (108.0, 108.0, 35.0, 35.0, 18.0, 18.0, 18.0)
 TORQUE_SHARE = 0.65        # of rated: the limit per joint (--torque-share lowers it). Well under rated on purpose: a
 #                            jammed scoop loads the wrist first, and an overloaded joint can drop off its bus
 TORQUE_SHARE_MAX = 0.80    # --torque-share above this is refused
@@ -250,7 +255,9 @@ SERVO_QUESTIONS = {
                      "goes on with the time law up to 25 ms and starts again from rest after that)",
     "effort readings": "is the effort in get_joint_states live for every arm joint, how often is it renewed and does "
                        "the timestamp move with it, how large is it at rest and in the test motion with the scoops "
-                       "on, and how large are single-sample spikes (the guard: 65 % of rated, median of three)",
+                       "on, and how large are single-sample spikes (the guard: 65 % of rated, median of three); "
+                       "and confirm the rated torque of arm joint 5 (the guard takes 18 Nm, the public robot model's "
+                       "number; 35 Nm is also quoted)",
 }
 SERVO_ANSWERED: frozenset = frozenset()
 # On top of those, for a flowing plan. Real execution of a flowing plan is refused while one of them is not in
@@ -1295,16 +1302,20 @@ class Pacer:
     counted, never made up for: two targets never go out in a burst, and the grid does not drift."""
 
     def __init__(self, start: float | None = None) -> None:
-        self.next = time.time() if start is None else start
-        self.skipped = 0
+        self.next = time.monotonic() if start is None else start
+        self.skipped = self.reset = 0
 
     def wait(self) -> None:
-        now = time.time()
+        now = time.monotonic()
         self.next += SERVO_PERIOD
         if self.next - now < SERVO_MIN_GAP:
             k = math.ceil((now + SERVO_MIN_GAP - self.next) / SERVO_PERIOD)
             self.next += k * SERVO_PERIOD
             self.skipped += k
+        if not self.next - now <= SERVO_PERIOD + SERVO_MIN_GAP:
+            # cannot happen with a clock that only goes forward (the next slot is never farther than one period and
+            # the smallest gap); if it does, the grid starts again here rather than the stream sleeping through it
+            self.next, self.reset = now + SERVO_PERIOD, self.reset + 1
         time.sleep(self.next - now)
 
 
@@ -1364,7 +1375,7 @@ class ScoopG2(rp.G2):
         if bad:
             raise Abort(f"the joint state of {', '.join(bad[:4])} is not a finite number ({now[bad[0]]!r}): the "
                         "posture is not known")
-        t = time.time()
+        t = time.monotonic()
         if isinstance(stamp, int) and not isinstance(stamp, bool):
             if self.stamp is None or stamp != self.stamp[0]:
                 self.stamp = (stamp, t)
@@ -1407,10 +1418,10 @@ class ScoopG2(rp.G2):
         if self.guard is None:
             return
         self.guard.forget()
-        n0, t0 = self.guard.samples, time.time()
+        n0, t0 = self.guard.samples, time.monotonic()
         try:
             while self.guard.samples - n0 < TORQUE_FILTER:       # new samples: a reading may be the one taken last
-                if time.time() - t0 > 1.0:
+                if time.monotonic() - t0 > 1.0:
                     raise Abort(f"no {TORQUE_FILTER} new effort samples in 1 s before {what}: the joint states do not "
                                 "come; the torque guard cannot see the load on the arms")
                 self.read()
@@ -1449,7 +1460,7 @@ class ScoopG2(rp.G2):
         """Every STATUS_PERIOD: the motion control status. An error code or another mode than the run began in
         aborts. Called after a target has gone out, so the read is not between a joint reading and its target; if
         it takes long, the next request is late and counted as such."""
-        t = time.time()
+        t = time.monotonic()
         if t - self.status_at < STATUS_PERIOD:
             return
         self.status_at = t
@@ -1458,7 +1469,7 @@ class ScoopG2(rp.G2):
             mode = next((int(mc[k]) for k in ("mode", "control_mode") if mc.get(k) is not None), None)
         except Exception as exc:
             raise Abort(f"the motion control status could not be read ({type(exc).__name__}: {exc})") from None
-        self.status_cost = max(self.status_cost, time.time() - t)
+        self.status_cost = max(self.status_cost, time.monotonic() - t)
         if mc.get("error_code"):
             raise Abort(f"the motion control reports error {mc.get('error_code')}: {mc.get('error_msg', '')!s}")
         if mode != self.required_mode:
@@ -1498,9 +1509,11 @@ class ScoopG2(rp.G2):
         self.targets += 1
 
     def start_relative_move(self, step: rp.Step) -> None:
-        self.commanded = self.leg_running = True
-        self.legs_started, self.cancel_done = self.legs_started + 1, False
-        super().start_relative_move(step)
+        raise Abort("the scoop runner starts a chassis leg with begin_leg and polls it from the driver: the waits of "
+                    "run_poc_gdk.G2 block, and are timed by the wall clock")
+
+    def wait_chassis(self, step: rp.Step) -> None:
+        ScoopG2.start_relative_move(self, step)
 
     def begin_leg(self, step: rp.Step) -> int:
         """Send one chassis leg and return at once, with the task id that was there before: the caller polls
@@ -1598,8 +1611,8 @@ class ScoopG2(rp.G2):
         the last target), the joints are watched on the end posture for that long, against the bound of the move
         that brought them there; the torque guard and the status watch go on."""
         self.arms_moving = False
-        pace, t0 = Pacer(), time.time()
-        while time.time() - t0 < seg.hold:
+        pace, t0 = Pacer(), time.monotonic()
+        while time.monotonic() - t0 < seg.hold:
             pace.wait()
             e = [x - y for x, y in zip(self.read(), seg.qb)]
             dev = measure(seg.rows, e)
@@ -1634,7 +1647,7 @@ class FlowDriver:
         self.tau, self.rate, self.caps = self.p.t_leave(fr.first), 0.0, []
         self.t_piece = self.cmd = self.tau
         self.q_seen: tuple[float, ...] | None = None    # the last joint reading of a run
-        self.t_last = time.time()                       # when the time law was last moved on (a request follows it)
+        self.t_last = time.monotonic()                       # when the time law was last moved on (a request follows it)
         self.hist: list[tuple[float, float]] = []       # (time, plan time of the target) of the last requests
         self.late, self.waited = 0, 0.0                 # requests that came late; s the command stood still inside a piece
         self.gap_max, self.gaps_over, self.skipped = 0.0, 0, 0     # of the stream: the longest gap between two requests,
@@ -1704,7 +1717,7 @@ class FlowDriver:
     # ---- the chassis -----------------------------------------------------------------------------------------------
     def _send_part(self, leg: dict) -> None:
         part = leg["pending"].pop(0)
-        leg.update(part=part, old=self.g2.begin_leg(part), t0=time.time(), state="starting")
+        leg.update(part=part, old=self.g2.begin_leg(part), t0=time.monotonic(), state="starting")
 
     def _finished(self, d: int) -> None:
         sg = self.segs[d]
@@ -1741,7 +1754,7 @@ class FlowDriver:
                 tid, _ = g2._task()
                 if tid != leg["old"]:
                     g2.task_id, leg["state"] = tid, "running"
-                elif time.time() - leg["t0"] > rp.TASK_START_TIMEOUT:
+                elif time.monotonic() - leg["t0"] > rp.TASK_START_TIMEOUT:
                     raise Abort(f"{leg['part'].name}: get_task_state still shows the earlier task {leg['old']} "
                                 f"{rp.TASK_START_TIMEOUT:.0f} s after relative_move")
             if leg["state"] == "running":
@@ -1750,7 +1763,7 @@ class FlowDriver:
                         self._send_part(leg)
                     else:
                         self._finished(leg["d"])
-                elif time.time() - leg["t0"] > rp.CHASSIS_TIMEOUT:
+                elif time.monotonic() - leg["t0"] > rp.CHASSIS_TIMEOUT:
                     raise Abort(f"relative_move did not finish within {rp.CHASSIS_TIMEOUT:.0f} s")
             return
         d = self.next_drive
@@ -1923,7 +1936,7 @@ class FlowDriver:
         # target they have; the joints, the effort and the status are watched all the same
         silent = self.silent = not any(p.arm_moves[k] for k in range(a, b))
         g2.prime(f"the run to {p.names[b]}")
-        self._mark(time.time(), rest=True)
+        self._mark(time.monotonic(), rest=True)
         end = p.brake_curve(p.t_arrive(b), self.tau, chassis=False)
         # the waypoints inside the piece the command may have to wait before: the end of every chassis leg (_may_pass)
         gates = {d + 1: p.brake_curve(p.t_arrive(d + 1), self.tau, chassis=False) for d in self.drives
@@ -1933,12 +1946,12 @@ class FlowDriver:
         if p.motion(self.tau)[1] <= 1e-6:                # the path rests here: its own time law starts from rest
             self.rate = fr.rate
         pace = Pacer()
-        last = read_at = changed_at = wait_from = time.time()
+        last = read_at = changed_at = wait_from = time.monotonic()
         occ_was = grow = 0.0
         lates: list[bool] = []
         late_row, first = 0, True
         while True:
-            t = time.time()
+            t = time.monotonic()
             before, q = q, g2.read()                     # the effort of this reading goes to the torque guard
             self.q_seen = q
             if silent and (t - read_at) * self.rate > FLOW_READ_GAP:
@@ -1988,7 +2001,7 @@ class FlowDriver:
             self.waited += SERVO_PERIOD if self.rate == 0.0 and self.tau > self.t_piece else 0.0
             self.caps = [end] + [c for k, c in gates.items() if c.t_stop >= self.tau and not self._may_pass(k)]
             # The target is for the moment it is sent: the time law goes on by the true time since the request before.
-            now = time.time()
+            now = time.monotonic()
             gap = now - last
             if not first and not silent:
                 self.gap_max = max(self.gap_max, gap)
@@ -2030,14 +2043,14 @@ class FlowDriver:
         p, g2 = self.p, self.g2
         end = p.posture(p.S[b])
         rows = self.segs[b - 1].rows + (self.segs[b].rows if b < self.fr.last else ())
-        worst, arrived, t0 = 0.0, None, time.time()
+        worst, arrived, t0 = 0.0, None, time.monotonic()
         moved = self.q_seen                  # the last reading while the target moved
         same = moved is not None
         self.caps = [p.brake_curve(self.tau, self.tau, chassis=False)]
         g2.arms_moving = False
         pace = Pacer()
         while True:
-            now = time.time()
+            now = time.monotonic()
             q = g2.read()
             self.cmd = self._command(now)
             same = same and q == moved
@@ -2075,7 +2088,7 @@ class FlowDriver:
                             f"there they use {measure(rows, e):.2f} of the bound of the moves that meet there "
                             f"({ARRIVE_SHARE} is needed: {worst_joints(rows, e)})")
             if not silent:
-                self._mark(time.time())
+                self._mark(time.monotonic())
                 self._request(f"g2_scoop:{p.names[b]}[rest]")
             g2.status()
             pace.wait()
@@ -2093,16 +2106,16 @@ class FlowDriver:
             if self.silent:                  # no arm moves in this piece and nothing of it was sent: nothing to brake
                 self.rate = 0.0
                 return ""
-            t0 = time.time()
+            t0 = time.monotonic()
             s0, caps = p.s_at(self.tau), self.caps or [p.brake_curve(p.duration, chassis=False)]
             pace = Pacer(self.t_last)        # the law goes on from the last request, on its grid
-            while self.rate > 0.0 and time.time() - t0 < FLOW_BRAKE_TIMEOUT:
+            while self.rate > 0.0 and time.monotonic() - t0 < FLOW_BRAKE_TIMEOUT:
                 pace.wait()
                 try:
                     g2.read()                # the torque guard goes on seeing the effort; nothing here stops the brake
                 except BaseException:
                     pass
-                now = time.time()
+                now = time.monotonic()
                 if now - self.t_last > SERVO_GAP:
                     self.rate = 0.0          # the last target ran out: the arms are at rest on it
                     self._mark(now, rest=True)
@@ -2112,7 +2125,7 @@ class FlowDriver:
                 self.t_last = now
                 self._request("g2_scoop:brake")
             self.cmd = self.tau
-            return (f"The arms were braked along the planned path: the target came to rest {time.time() - t0:.2f} s "
+            return (f"The arms were braked along the planned path: the target came to rest {time.monotonic() - t0:.2f} s "
                     f"and {p.s_at(self.tau) - s0:.3f} rad of path later, {self.where()}.")
         except BaseException as exc:
             return (f"Braking the arms along the planned path FAILED ({type(exc).__name__}: {exc}): the stream ended "
@@ -2495,7 +2508,7 @@ def run_pieces(g2: ScoopG2, plan: ScoopPlan, fr: FlowRun, every: list[Step], pos
             elif not no_step:
                 input(f"  Enter = send this {'step' if step else 'run'} (E-STOP to stop it), Ctrl-C = abort before sending ")
             g2.check_ok()
-            at, t0 = f"in {run}", time.time()
+            at, t0 = f"in {run}", time.monotonic()
             dev = drv.piece(a, b)
             worst = max(worst, dev)
             if step:
@@ -2504,7 +2517,7 @@ def run_pieces(g2: ScoopG2, plan: ScoopPlan, fr: FlowRun, every: list[Step], pos
                              100 * dev, 100 * ABORT_SHARE)
             else:
                 LOG.info("  largest use of the plan's bound: %.0f %% (abort at %.0f %%); %.1f s (the plan's own timing: "
-                         "%.1f s)", 100 * dev, 100 * ABORT_SHARE, time.time() - t0, p.t_arrive(b) - p.t_leave(a))
+                         "%.1f s)", 100 * dev, 100 * ABORT_SHARE, time.monotonic() - t0, p.t_arrive(b) - p.t_leave(a))
             if g2.guard is not None:
                 LOG.info("  torque so far, peak share of rated: %s", g2.guard.peaks(3))
             if p.hold(b) > 0:

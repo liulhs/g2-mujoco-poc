@@ -1268,7 +1268,7 @@ def _brake_sweep(monkeypatch: pytest.MonkeyPatch, plan: Path, robot: FlowRobot, 
     real, seen = rs.FlowDriver._request, []
 
     def request(self, detail):
-        seen.append((self.p, self.tau, self.rate, list(self.caps), self.p.posture(self.p.s_at(self.tau)), time.time()))
+        seen.append((self.p, self.tau, self.rate, list(self.caps), self.p.posture(self.p.s_at(self.tau)), time.monotonic()))
         return real(self, detail)
     every = kw.pop("every", 1)
     monkeypatch.setattr(rs.FlowDriver, "_request", request)
@@ -1527,3 +1527,20 @@ def test_every_stored_plan_dry_runs_and_is_refused_on_execute(name: str, monkeyp
     assert _run(monkeypatch, plan, robot, "--replay-report", report, "--accept-assumed-layout", "--pose-call", "Slam.get_pose",
                 camera=loaded.camera, answered=False, servo_answered=False) == 2
     assert robot.log == [] and robot.operator.asked == [] and robot.efforts == []
+
+
+# ---- 17. the wall clock -------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("jump", [+1.0, -1.0])
+@pytest.mark.parametrize("where", [_in_corner(3), _mid_leg(5)])
+def test_a_jump_of_the_wall_clock_in_a_flowing_run_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                   caplog: pytest.LogCaptureFixture, where, jump: float) -> None:
+    """An NTP correction of +/- 1 s in a rounded corner and in a chassis leg with the arms moving: the same targets
+    at the same moments as without it."""
+    plan, plain, robot = _flow_doc(tmp_path), FlowRobot(), FlowRobot()
+    assert _run(monkeypatch, plan, plain, "--no-step", "--i-have-run-this-before") == 0
+    _when_then(monkeypatch, where, lambda: setattr(robot, "wall", jump))
+    with caplog.at_level("WARNING", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 0
+    assert robot.wall == jump and robot.servo_sent == plain.servo_sent and robot.log == plain.log and robot.t == plain.t
+    assert "starts again from rest" not in caplog.text
+

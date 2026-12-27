@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import re
 import sys
 import types
@@ -391,7 +392,9 @@ def install_fake(monkeypatch: pytest.MonkeyPatch, robot: SimRobot, operator: Ope
     monkeypatch.setitem(sys.modules, "agibot_gdk", gdk)
     monkeypatch.setattr(rs.ScoopG2, "servo", servo)
     monkeypatch.setattr(rs.time, "sleep", robot.advance)
-    monkeypatch.setattr(rs.time, "time", lambda: robot.t)
+    monkeypatch.setattr(rs.time, "monotonic", lambda: robot.t)
+    # the wall clock is another clock, and a test may make it jump (robot.wall): the runner must not read it
+    monkeypatch.setattr(rs.time, "time", lambda: 1.8e9 + robot.t + getattr(robot, "wall", 0.0))
     monkeypatch.setattr("builtins.input", operator)
     if servo_answered:
         monkeypatch.setattr(rs, "SERVO_ANSWERED", frozenset(rs.SERVO_QUESTIONS))
@@ -2027,6 +2030,9 @@ W6 = "idx66_arm_r_joint6"      # a wrist joint: rated 18 Nm, the limit at 65 % i
 LIMIT6 = rs.TORQUE_SHARE * 18.0
 
 
+W5 = "idx65_arm_r_joint5"      # rated 18 Nm in the public robot model (35 is also quoted: the guard takes the lower)
+
+
 def _ramp(joint: str, rate: float, when, top: float = 1e9):
     """Extra effort on a joint that grows by `rate` Nm/s from the moment when(robot) is first true."""
     def torque(robot) -> dict:
@@ -2043,10 +2049,11 @@ def _crossed(robot: SimRobot, joint: str, limit: float) -> float:
 
 
 def test_the_guards_limits_are_shares_of_the_rated_torque(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    assert rs.TORQUE_RATED == (108.0, 108.0, 35.0, 35.0, 35.0, 18.0, 18.0) and rs.TORQUE_SHARE == 0.65
+    assert rs.TORQUE_RATED == (108.0, 108.0, 35.0, 35.0, 18.0, 18.0, 18.0) and rs.TORQUE_SHARE == 0.65
     g = rs.TorqueGuard()
     assert g.limit[W6] == pytest.approx(11.7) and g.limit[R1] == pytest.approx(70.2) and g.limit[R4] == pytest.approx(22.75)
     assert g.limit["idx27_arm_l_joint7"] == pytest.approx(11.7) and set(g.limit) == set(rp.ARM_L + rp.ARM_R)
+    assert g.limit[W5] == g.limit["idx25_arm_l_joint5"] == pytest.approx(11.7)       # joint 5: 65 % of 18, not of 35
     plan = _doc(tmp_path)
     for bad in ("0.81", "1.0", "0", "-0.5", "nan", "inf"):
         with caplog.at_level("ERROR", logger="g2_scoop"):
@@ -2362,3 +2369,95 @@ def test_the_stream_report_says_what_jitter_there_was(tmp_path: Path, monkeypatc
         assert _run(monkeypatch, _one_move(tmp_path), robot) == 0
     assert re.search(r"stream: \d+ targets sent; the longest gap between two of a stream 60 ms, 2 gap\(s\) above the control "
                      r"period of 12 ms, 1 late \(above 25 ms\), \d+ slot\(s\) skipped", caplog.text)
+
+
+# ---- joint 5: the lower rated torque ------------------------------------------------------------------------------
+@pytest.mark.parametrize("joint", [W5, "idx25_arm_l_joint5"])
+def test_arm_joint_5_trips_at_65_percent_of_18_nm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                  caplog: pytest.LogCaptureFixture, joint: str) -> None:
+    """3.6 Nm at rest and a ramp to 12.6 Nm: the guard stops at 11.7 Nm. With 35 Nm rated the limit would be
+    22.75 Nm and this run would go through."""
+    robot = SimRobot(torque=_ramp(joint, 4.0, _after("REACH", 150), top=9.0))
+    with caplog.at_level("INFO", logger="g2_scoop"):
+        assert _run(monkeypatch, _one_move(tmp_path), robot) == 2
+    text = caplog.text
+    assert f"TORQUE GUARD: {joint} at 11.7 Nm" in text and "65 % of its rated 18 Nm" in text and "above the limit of 11.7 Nm" in text
+    t_brake = next(t for t, d, _ in robot.servo_sent if d == "g2_scoop:brake")
+    assert 0.0 < t_brake - _crossed(robot, joint, 11.7) <= 0.03 + 1e-9
+    _stopped(robot, text)
+
+
+def test_arm_joint_5_under_65_percent_of_18_nm_goes_through(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    robot = SimRobot(torque=_ramp(W5, 4.0, _after("REACH", 150), top=7.5))          # up to 11.1 Nm: 62 % of 18
+    assert _run(monkeypatch, _one_move(tmp_path), robot) == 0
+
+
+# ---- the clock ----------------------------------------------------------------------------------------------------
+def test_the_runner_never_reads_the_wall_clock() -> None:
+    """Deadlines, gaps, timeouts and ages are all on time.monotonic()."""
+    src = Path(rs.__file__).read_text()
+    code = "\n".join(line.split("#")[0] for line in src.splitlines())
+    assert "time.time(" not in code and "datetime" not in code and code.count("time.monotonic()") > 20
+    for name in ("start_relative_move", "wait_chassis"):       # the waits of run_poc_gdk.G2 are on the wall clock
+        with pytest.raises(rp.Abort, match="begin_leg"):
+            getattr(rs.ScoopG2, name)(None, None)
+
+
+class WallJump(SimRobot):
+    """The wall clock jumps by `jump` s when `when(robot)` is first true, in the middle of a move."""
+
+    def __init__(self, jump: float, when, **kw) -> None:
+        super().__init__(**kw)
+        self.wall, self.jump, self.jump_when, self.jumped_at = 0.0, jump, when, None
+
+    def advance(self, dt: float) -> None:
+        super().advance(dt)
+        if self.jumped_at is None and self.jump_when(self):
+            self.wall, self.jumped_at = self.jump, self.t
+
+
+@pytest.mark.parametrize("jump", [+1.0, -1.0])
+def test_a_jump_of_the_wall_clock_in_motion_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                            caplog: pytest.LogCaptureFixture, jump: float) -> None:
+    """An NTP correction of +/- 1 s while the arms move and while the chassis drives: the very same targets at the
+    very same moments as without it, no late target, no long sleep."""
+    plain = SimRobot()
+    assert _run(monkeypatch, _doc(tmp_path), plain, "--until", "HOVER") == 0
+    for when in (_after("UNFOLD~1", 120), _after("drive:")):
+        robot = WallJump(jump, when)
+        with caplog.at_level("WARNING", logger="g2_scoop"):
+            assert _run(monkeypatch, _doc(tmp_path), robot, "--until", "HOVER") == 0
+        assert robot.jumped_at is not None and robot.jumped_at < robot.t - 1.0       # the jump came in the run
+        assert robot.servo_sent == plain.servo_sent and robot.log == plain.log and robot.t == plain.t
+        assert "starts again from rest" not in caplog.text and "late" not in caplog.text
+        gaps = [b[0] - a[0] for a, b in zip(robot.servo_sent, robot.servo_sent[1:])]
+        moving = [g for g, a, b in zip(gaps, robot.servo_sent, robot.servo_sent[1:]) if a[1] == b[1] and "[rest]" not in a[1]]
+        assert max(moving) <= rs.SERVO_PERIOD + 1e-9
+
+
+def test_the_pacer_never_sleeps_longer_than_about_one_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whatever the clock does (reads that take 0 to 300 ms, and even a clock that steps back, which the
+    monotonic one does not): no sleep is longer than one period and the smallest gap, none is negative, and no
+    slot is made up for with a burst."""
+    clock, sleeps = {"t": 50.0}, []
+
+    def sleep(dt: float) -> None:
+        sleeps.append(dt)
+        clock["t"] += dt
+    monkeypatch.setattr(rs.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(rs.time, "sleep", sleep)
+    pace, rnd, wakes = rs.Pacer(), random.Random(3), []
+    for i in range(4000):
+        clock["t"] += rnd.choice([0.0, 0.001, 0.004, 0.009, 0.012, 0.03, 0.3]) if i % 7 else 0.0
+        if i in (500, 1500, 2500):
+            clock["t"] -= (1.0, 0.05, 30.0)[i // 1000]              # a clock that steps back
+        pace.wait()
+        wakes.append(clock["t"])
+    top = rs.SERVO_PERIOD + rs.SERVO_MIN_GAP
+    assert 0.0 <= min(sleeps) and max(sleeps) <= top + 1e-12 and pace.reset == 3 and pace.skipped > 100
+    assert min(b - a for a, b in zip(wakes, wakes[1:]) if b > a) >= rs.SERVO_MIN_GAP - 1e-12
+    steady = rs.Pacer()                                             # nothing in the way: exactly one period, no drift
+    t0 = clock["t"]
+    for _ in range(1000):
+        steady.wait()
+    assert clock["t"] - t0 == pytest.approx(10.0, abs=1e-9) and steady.skipped == steady.reset == 0
