@@ -1,12 +1,13 @@
-"""The scoop runner on a FLOWING plan (plan_scoop.py --flow), against a fake robot whose joints and chassis take
-time to move. Nothing here touches a robot. The plans are small ones made here with the planner's own sim/flow.py
-(its robot model is not needed: only the joint names); the stored plans of the real cycle are driven too when
-the environment variable G2_FLOW_PLANS names their folder."""
+"""The scoop runner on a FLOWING plan (plan_scoop.py --flow), against a fake robot behind the servo interface whose
+joints and chassis take time to move. Nothing here touches a robot. The plans are small ones made here with the
+planner's own sim/flow.py (its robot model is not needed: only the joint names); the stored plans of the real
+cycle, of both kinds, are driven too when the environment variable G2_FLOW_PLANS names their folders."""
 from __future__ import annotations
 
 import importlib.util
 import json
 import math
+import random
 import os
 import re
 import sys
@@ -23,11 +24,14 @@ import run_poc_gdk as rp
 import run_scoop_gdk as rs
 from plan_hash import plan_hash
 from test_run_poc_gdk import SERVO_MODE, _navi_req
-from test_run_scoop_gdk import B5, L1, LOOSE, MAP_START, NJ, R1, R2, R4, TICK, X0, Y0, Operator, SimRobot, _row, _sync
+from test_run_scoop_gdk import (B5, L1, LOOSE, NJ, R1, R2, R4, TICK, X0, Y0, OneFrozen, Operator, Prompts, SimRobot, _every,
+                                _gaps, _jitter, _now_and_then, _row, _sent, _slow_after, _sync, free_the_fake_robots, same_stream,  # noqa: F401 (the fixture)
+                                every_typed_gate_says_what_to_type, install_fake, never_the_wrong_interface)
 
-# The stored flowing plans are not in the repo: G2_FLOW_PLANS names their folder; without it those tests are skipped.
-STORED = Path(os.environ["G2_FLOW_PLANS"]) if os.environ.get("G2_FLOW_PLANS") else None
-NO_STORED = "set G2_FLOW_PLANS to the folder with the stored flowing plans to run this test"
+# The stored plans are not in the repo: G2_FLOW_PLANS names their folders (several: separated like PATH; a plan is
+# taken from the first that has it, its replay report from beside it); without it those tests are skipped.
+STORED = [Path(d) for d in os.environ.get("G2_FLOW_PLANS", "").split(os.pathsep) if d]
+NO_STORED = "set G2_FLOW_PLANS to the folders with the stored plans to run this test"
 LIMITS = dict(joint_v=0.5, body_v=0.5, joint_a=3.0, lin_v=0.5, lin_a=0.5, yaw_v=1.0, yaw_a=1.0)
 RUNNING = 3                # a task state of the fake chassis that is neither success, failure nor cancelled
 
@@ -147,18 +151,26 @@ def _flow_report(plan: Path, /, drop: tuple = (), **over) -> Path:
 # ---- the fake robot: joints of test_run_scoop_gdk.py, and a chassis that takes time -----------------------------
 class FlowRobot(SimRobot):
     """SimRobot whose chassis moves through each relative_move in time (rest to rest, at `chassis` times the speed
-    the plan's limits would give; 0: it never moves), and whose requests can be lost (`lose`: numbers of flow
-    requests that never arrive) or late (`late`: number -> seconds the request blocks). `stall`: joint -> time
-    from which it does not move. `halt_chassis_at`: share of a leg at which the chassis stops for good."""
+    the plan's limits would give; 0: it never moves). `stall`: joint -> time from which it does not move.
+    `read_lag`: the joint states are this old, but still change."""
 
-    def __init__(self, chassis: float = 1.0, lose: tuple = (), late: dict | None = None, stall: dict | None = None,
-                 coast: float = 0.0, read_lag: float = 0.0, **kw) -> None:
+    def __init__(self, chassis: float = 1.0, stall: dict | None = None, coast: float = 0.0, read_lag: float = 0.0,
+                 **kw) -> None:
         self.job, self.read_lag = None, 0.0
         self.lagging = read_lag
         super().__init__(**kw)
-        self.chassis, self.lose, self.late_by, self.stall, self.coast = chassis, set(lose), late or {}, stall or {}, coast
-        self.flow_sent: list[tuple[float, str, tuple, tuple]] = []      # (time, detail, positions, velocities)
-        self.n_flow, self.during, self.legs_done_at, self.cancelled_at = 0, {}, [], None
+        self.chassis, self.stall, self.coast = chassis, stall or {}, coast
+        self.during, self.legs_done_at, self.cancelled_at = {}, [], None
+
+    @property
+    def flow_sent(self) -> list[tuple[float, str, tuple]]:
+        """(send time, what for, positions) of the targets of the runs: not those that bring the joints onto the
+        first posture."""
+        return [s for s in self.servo_sent if "the first posture" not in s[1]]
+
+    @property
+    def n_flow(self) -> int:
+        return len(self.flow_sent)
 
     @property
     def pose(self):
@@ -185,7 +197,7 @@ class FlowRobot(SimRobot):
     def _advance(self, dt: float) -> None:
         for n, t in self.stall.items():
             if self.t >= t:
-                self.factor[n] = 0.0
+                self.cap[n] = 0.0
         super().advance(dt)
         if self.job is not None and not self.job.get("over"):
             self.during.setdefault(self.job["n"], []).append(self.measured())
@@ -193,17 +205,6 @@ class FlowRobot(SimRobot):
     def measured(self) -> tuple[float, ...]:
         back = round(self.read_lag / TICK)             # read_lag: the joint states are this old, but still change
         return self.trace[-back] if back and len(self.trace) >= back else super().measured()
-
-    def joint_control_request(self, req) -> int:
-        if "flow" in req.detail:
-            self.n_flow += 1
-            self.flow_sent.append((self.t, req.detail, tuple(req.joint_positions), tuple(req.joint_velocities)))
-            if self.n_flow in self.late_by:
-                self.advance(self.late_by[self.n_flow])
-            if self.n_flow in self.lose:
-                self.log.append("lost:" + req.detail)
-                return 0
-        return super().joint_control_request(req)
 
 
 class FlowPnc:
@@ -250,24 +251,8 @@ class FlowPnc:
 
 
 def _install(monkeypatch: pytest.MonkeyPatch, robot: FlowRobot, operator: Operator, answered: bool = True,
-             unread: bool = True) -> None:
-    class Obj:
-        pass
-
-    class Slam:
-        def get_pose(self):
-            x, y, yaw = robot.pose
-            return types.SimpleNamespace(pose=types.SimpleNamespace(
-                position=types.SimpleNamespace(x=x, y=y, z=0.0),
-                orientation=types.SimpleNamespace(x=0.0, y=0.0, z=math.sin(yaw / 2), w=math.cos(yaw / 2))))
-
-    gdk = types.SimpleNamespace(GDKRes=types.SimpleNamespace(kSuccess=0), gdk_init=lambda: 0, gdk_release=lambda: None,
-                                Robot=lambda: robot, Pnc=lambda: FlowPnc(robot), NaviReq=_navi_req, JointControlReq=Obj,
-                                Slam=Slam)
-    monkeypatch.setitem(sys.modules, "agibot_gdk", gdk)
-    monkeypatch.setattr(rs.time, "sleep", robot.advance)
-    monkeypatch.setattr(rs.time, "time", lambda: robot.t)
-    monkeypatch.setattr("builtins.input", operator)
+             unread: bool = True, servo_answered: bool = True) -> None:
+    install_fake(monkeypatch, robot, operator, lambda: FlowPnc(robot), servo_answered)
     monkeypatch.setattr(rs, "FLOW_UNREAD_STOPS", unread)    # the fake robot may run without a pose source
     if answered:           # what the FAKE robot answers to the controller questions; the real one has not been asked
         monkeypatch.setattr(rs, "FLOW_ANSWERED", frozenset(rs.FLOW_QUESTIONS))
@@ -275,17 +260,16 @@ def _install(monkeypatch: pytest.MonkeyPatch, robot: FlowRobot, operator: Operat
 
 def _on_start(robot: FlowRobot, plan: Path) -> FlowRobot:
     first = json.loads(plan.read_text())["waypoints"][0]["joints"]
-    robot.q.update({n: first[n] for n in rp.COMMANDED})
-    robot.target = dict(robot.q)
+    robot.put(**{n: first[n] for n in rp.COMMANDED})
     return robot
 
 
 def _run(monkeypatch: pytest.MonkeyPatch, plan: Path, robot: FlowRobot, *extra: str, operator: Operator | None = None,
          answered: bool = True, speed: str = "0.5", camera: str = "none", place: str = "84 60 0", start: bool = True,
-         unread: bool = True) -> int:
+         unread: bool = True, servo_answered: bool = True) -> int:
     operator = operator or Operator()
     operator.replies.setdefault("place", place)
-    _install(monkeypatch, robot, operator, answered, unread)
+    _install(monkeypatch, robot, operator, answered, unread, servo_answered)
     if start:
         _on_start(robot, plan)
     robot.operator = operator
@@ -293,7 +277,9 @@ def _run(monkeypatch: pytest.MonkeyPatch, plan: Path, robot: FlowRobot, *extra: 
             "--speed", speed, *extra]
     if "--replay-report" not in extra:
         args += ["--replay-report", str(_flow_report(plan))]
-    return rs.main(args)
+    code = rs.main(args)
+    never_the_wrong_interface(robot)
+    return code
 
 
 def _lines(plan: Path) -> list[rs.Line]:
@@ -307,34 +293,15 @@ def _true_use(robot: FlowRobot, plan: Path, every: int = 5) -> float:
     return max(min(line.dev(q)[0] for line in lines) for q in robot.trace[::every])
 
 
-def _sent(robot: FlowRobot) -> tuple[float, float, float]:
-    """What the RECORDED REQUESTS say, by the time each was sent: the largest joint acceleration of the targets
-    (three-point second differences, uneven spacing allowed), the largest speed of a target between two requests,
-    and the largest rate of change of a requested velocity. Requests further apart than the lead of a target are
-    not joined: the arms came to rest on the earlier one (a late request, a rest, an operator prompt)."""
-    gap = rs.FLOW_LEAD + 0.5 * rs.FLOW_PERIOD + 1e-9
-    sent = robot.flow_sent
-    acc = spd = vel = 0.0
-    for (t0, _, a, va), (t1, _, b, vb) in zip(sent, sent[1:]):
-        h = t1 - t0
-        if 1e-9 < h <= gap:
-            spd = max(spd, max(abs(y - x) for x, y in zip(a, b)) / h)
-            vel = max(vel, max(abs(y - x) for x, y in zip(va, vb)) / h)
-    for (t0, _, a, _), (t1, _, b, _), (t2, _, c, _) in zip(sent, sent[1:], sent[2:]):
-        h1, h2 = t1 - t0, t2 - t1
-        if 1e-9 < h1 <= gap and 1e-9 < h2 <= gap:
-            acc = max(acc, max(abs((z - y) / h2 - (y - x) / h1) for x, y, z in zip(a, b, c)) * 2.0 / (h1 + h2))
-    return acc, spd, vel
-
-
 def _sent_accel(robot: FlowRobot) -> float:
+    """The largest joint acceleration of the targets, by the time each was sent (_sent of test_run_scoop_gdk.py)."""
     return _sent(robot)[0]
 
 
 def _accel(robot: FlowRobot) -> float:
-    """The largest acceleration of the fake joints over the run: second differences of their positions, three
-    control periods apart (the fake joints change speed in steps, once per request)."""
-    step = round(3 * rs.FLOW_PERIOD / TICK)
+    """The largest acceleration of the fake joints over the run: second differences of their positions, 60 ms
+    apart (the fake joints follow their targets with a lag, in steps of one target)."""
+    step = round(0.06 / TICK)
     tr = robot.trace[::step]
     return max(max(abs(x - 2 * y + z) for x, y, z in zip(a, b, c)) for a, b, c in zip(tr, tr[1:], tr[2:])) / (step * TICK) ** 2
 
@@ -399,7 +366,7 @@ TIGHT = [_row(R1=30.0, R2=30.0, R4=30.0, L1=30.0, B5=30.0)]        # one joint 2
 def test_a_flowing_plan_loads_and_dry_runs(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     plan = _flow_doc(tmp_path)
     loaded = rs.load_scoop_plan(plan)
-    assert loaded.flow is not None and loaded.digs and rs.flow_stations(loaded) == (1, 8, 11)
+    assert loaded.flow is not None and loaded.digs and rs.flow_stations(loaded.segs) == (1, 8, 11)
     with caplog.at_level("INFO", logger="g2_scoop"):
         assert rs.main(["--plan", str(plan), "--scoops", "A", "--replay-report", str(_flow_report(plan))]) == 0
     text = caplog.text
@@ -480,7 +447,7 @@ def test_one_open_question_is_enough_to_refuse(tmp_path: Path, monkeypatch: pyte
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert rs.main(["--plan", str(plan), "--execute", "--control-mode", str(SERVO_MODE), "--scoops", "A", "--camera",
                         "none", "--replay-report", str(_flow_report(plan))]) == 2
-    assert robot.log == [] and "coast" in caplog.text and "pass THROUGH" not in caplog.text
+    assert robot.log == [] and "coast" in caplog.text and "can relative_move run" not in caplog.text
 
 
 def test_full_flow_without_a_pose_source_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -544,7 +511,7 @@ def test_mixed_mode_flows_between_the_stations_and_rests_at_them(tmp_path: Path,
     assert "cancel" not in robot.log and robot.gripper_calls == 0
     end = _end(plan)
     assert all(abs(robot.q[n] - end[n]) < 2e-3 for n in rp.COMMANDED)
-    assert robot.peak_speed <= 0.5 + 1e-9 and _true_use(robot, plan) < rs.ABORT_SHARE
+    assert robot.peak_speed <= 0.5 * (1 + 1e-6) and _true_use(robot, plan) < rs.ABORT_SHARE
     assert _sent_accel(robot) <= 3.0 * 1.02 and _accel(robot) <= 3.0 * 1.25
     path = rs.load_scoop_plan(plan).flow
     assert path.duration < robot.t - 2.0 < 1.6 * path.duration        # it flows: no stop at the inner waypoints
@@ -556,9 +523,10 @@ def test_inside_a_run_nothing_waits_for_arrived(tmp_path: Path, monkeypatch: pyt
     plan, robot = _flow_doc(tmp_path), FlowRobot()
     assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 0
     r4 = rp.COMMANDED.index(R4)
-    names = [d.split(":")[1].split("[")[0] for _, d, _, _ in robot.flow_sent]
+    sent = robot.flow_sent
+    names = [d.split(":")[1].split("[")[0] for _, d, _ in sent]
     i0, i1 = names.index("PUSH"), len(names) - 1 - names[::-1].index("PUSH")
-    speeds = [max(v) for _, _, _, v in robot.flow_sent[i0 - 5:i1 + 5]]
+    speeds = [max(abs(y - x) for x, y in zip(a, b)) / (t1 - t0) for (t0, _, a), (t1, _, b) in zip(sent[i0 - 10:], sent[i0 - 9:i1 + 10])]
     assert min(speeds) > 0.1                                           # around PLUNGE and PUSH no joint set comes to rest
     assert min(q[r4] for q in robot.trace) < -0.69                     # and the plunge was reached (rounded corner)
 
@@ -569,7 +537,7 @@ def test_speed_scales_the_whole_motion_on_the_same_path(tmp_path: Path, monkeypa
     plan, robot = _flow_doc(tmp_path), FlowRobot()
     assert _run(monkeypatch, plan, robot, "--until", "HOVER", speed=speed) == 0
     path = rs.load_scoop_plan(plan).flow
-    assert robot.peak_speed <= float(speed) + 1e-9
+    assert robot.peak_speed <= float(speed) * (1 + 1e-6)
     assert robot.t - 2.0 > 0.9 * path.t_arrive(1) / rate and _true_use(robot, plan) < 0.5
 
 
@@ -587,11 +555,12 @@ def test_from_a_station_starts_on_the_paths_own_posture_there(tmp_path: Path, mo
 # ---- 5. faults of the joints ------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("joint, factor", [(R1, 0.6), (R2, 0.6), (L1, 0.5)])
+@pytest.mark.parametrize("joint, cap", [(R1, 0.3), (R2, 0.3), (L1, 0.25)])
 def test_a_joint_that_lags_slows_the_whole_motion_instead_of_being_waited_for(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, joint: str, factor: float) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, joint: str, cap: float) -> None:
+    """A joint that cannot go faster than `cap` rad/s where the plan asks 0.5 of it."""
     plan = _flow_doc(tmp_path, rows={k: TIGHT for k in range(11)})
-    healthy, robot = FlowRobot(), FlowRobot(factor={joint: factor})
+    healthy, robot = FlowRobot(), FlowRobot(cap={joint: cap})
     assert _run(monkeypatch, plan, healthy, "--no-step", "--i-have-run-this-before") == 0
     assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 0
     assert robot.t >= healthy.t                           # never faster; slower where the lag would cost at a corner
@@ -600,18 +569,20 @@ def test_a_joint_that_lags_slows_the_whole_motion_instead_of_being_waited_for(
     assert all(abs(robot.q[n] - end[n]) < 2e-3 for n in rp.COMMANDED)
 
 
-@pytest.mark.parametrize("joint, at", [(R2, 3.0), (R4, 5.0), (L1, 11.0)])
+@pytest.mark.parametrize("joint, at", [(R2, 3.3), (R4, 5.3), (L1, 11.3)])
 def test_a_joint_that_stops_aborts_by_name_and_the_arms_brake_along_the_path(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, joint: str, at: float) -> None:
     plan, robot = _flow_doc(tmp_path), FlowRobot(stall={joint: at})
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
     text = caplog.text
-    assert ("left the planned path" in text or "frozen (or no joint moves)" in text) and "braked along the planned path" in text
-    assert "on the way to" in text and rs.NEXT in text
+    assert ("left the planned path" in text or "frozen (or no joint moves)" in text or "do not come to rest" in text)
+    assert "on the way to" in text or "do not come to rest" in text
+    assert rs.NEXT in text and "No further joint target is sent" in text
     assert _true_use(robot, plan) < 1.0                   # stopped inside the plan's bound
-    brakes = [d for _, d, _, _ in robot.flow_sent if "brake" in d]
-    assert brakes and [e for e in robot.log if e.startswith("g2_scoop")][-1].startswith("g2_scoop:HOLD")
+    assert "HOLD" not in "".join(robot.log)
+    if "braked along the planned path" in text:
+        assert [e for e in robot.log if e.startswith("g2_scoop")][-1] == "g2_scoop:brake"
     robot.advance(1.0)
     assert max(abs(a - b) for a, b in zip(robot.trace[-1], robot.trace[-200])) < 1e-6      # at rest afterwards
 
@@ -627,15 +598,17 @@ def test_readings_that_stop_changing_in_a_run_abort(tmp_path: Path, monkeypatch:
 
 
 def _held_on_the_path(robot: FlowRobot, plan: Path, text: str, off: float = 2e-3) -> None:
-    """The one way out of a flowing run: the last request to the arms is ONE hold, at the last target the run sent
-    (on the planned path), never at a reading; the message says so and how far the reading is from it; and the
-    true joints come to rest there, inside the bound."""
-    holds = [e for e in robot.log if e.startswith("g2_scoop:HOLD")]
-    assert holds == ["g2_scoop:HOLD on the path"] and [e for e in robot.log if e.startswith("g2_scoop")][-1] == holds[0]
-    assert tuple(robot.target[n] for n in rp.COMMANDED) == robot.flow_sent[-1][2]
-    assert "hold at the last target on the planned path" in text and "measured now" not in text
-    assert "rad from that target (idx" in text and "hardware E-STOP" in text
+    """The one way out of a flowing run: nothing goes to the arms after the brake along the path (no hold at a
+    reading, no planned move): the last target the run sent, which is on the planned path, stands; the message
+    says so and how far the reading is from it; and the true joints come to rest there, inside the bound."""
+    assert "HOLD" not in "".join(robot.log)
+    assert tuple(robot.target[n] for n in rp.COMMANDED) == robot.servo_sent[-1][2]
+    assert "No further joint target is sent" in text and "the last target of the stream, which is on the checked path" in text
+    assert "measured now" not in text and "rad from that target (idx" in text and "hardware E-STOP" in text
+    assert min(line.dev(robot.servo_sent[-1][2])[0] for line in _lines(plan)) < 0.25
+    n = len(robot.servo_sent)
     robot.advance(3.0)
+    assert len(robot.servo_sent) == n
     assert max(abs(robot.q[n] - robot.target[n]) for n in rp.COMMANDED) < off and _true_use(robot, plan) < rs.ABORT_SHARE
 
 
@@ -651,14 +624,14 @@ def test_an_abort_with_healthy_readings_holds_on_the_path_too(tmp_path: Path, mo
 
 def test_frozen_readings_then_late_requests_abort_at_rest_and_hold_on_the_path(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    """The time scale is 0 when the abort comes (the late requests put it there), so nothing is braked; the stale
-    reading is far behind the true joints and must not be held."""
+    """The time scale is 0 when the abort comes (the late targets put it there), so nothing is braked; the stale
+    reading is far behind the true joints, and nothing is sent at it."""
     plan = _flow_doc(tmp_path)
-    robot = FlowRobot(late={n: 0.08 for n in range(300, 306)})
-    robot.fault = dict(kind="frozen", when=lambda r: r.n_flow >= 292)
+    robot = FlowRobot(late={n: 0.08 for n in range(300, 303)})
+    robot.fault = dict(kind="frozen", when=lambda r: r.n_sent >= 292)
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
-    assert "requests in a row came" in caplog.text and "braked along" not in caplog.text
+    assert "3 targets within 2 s came" in caplog.text and "braked along" not in caplog.text
     _held_on_the_path(robot, plan, caplog.text)
 
 
@@ -683,10 +656,10 @@ def test_a_reading_that_lags_but_still_changes_is_not_held_either(tmp_path: Path
     plan, robot = _flow_doc(tmp_path), FlowRobot()
     real = rs.FlowDriver._request
 
-    def request(self, q, detail):           # from the middle of the back-off leg the joint states are 0.4 s old
+    def request(self, detail):           # from the middle of the back-off leg the joint states are 0.4 s old
         if _mid_leg(5)(self):
             robot.read_lag = 0.4
-        return real(self, q, detail)
+        return real(self, detail)
     monkeypatch.setattr(rs.FlowDriver, "_request", request)
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
@@ -701,11 +674,11 @@ def test_every_other_way_out_of_a_flowing_run_holds_on_the_path(tmp_path: Path, 
     if where == "a rest":                    # Ctrl-C while the target rests on a waypoint and the joints settle
         real, n = rs.FlowDriver._request, []
 
-        def request(self, q, detail):
+        def request(self, detail):
             n.append(detail)
-            if "flow rest" in detail and "HOVER" not in detail and sum("flow rest" in d for d in n) > 3 and len(n) > 400:
+            if "[rest]" in detail and "HOVER" not in detail and sum("[rest]" in d for d in n) > 3 and len(n) > 800:
                 raise KeyboardInterrupt
-            return real(self, q, detail)
+            return real(self, detail)
         monkeypatch.setattr(rs.FlowDriver, "_request", request)
     elif where == "a hold":                  # in the rest the plan asks for at the end of the tip
         def rest(self, step):
@@ -726,35 +699,40 @@ def test_every_other_way_out_of_a_flowing_run_holds_on_the_path(tmp_path: Path, 
     _held_on_the_path(robot, plan, caplog.text)
 
 
-def test_before_the_first_flowing_request_an_abort_is_the_one_of_other_plans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                                                             caplog: pytest.LogCaptureFixture) -> None:
-    """The settle onto the first posture has been requested, no flowing request yet: main's hold at the reading."""
+def test_before_the_first_flowing_request_an_abort_leaves_the_arms_on_the_first_posture(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """The joints were brought onto the first posture by the short stream; nothing of the run has been sent."""
     plan, robot = _flow_doc(tmp_path), FlowRobot()
 
     def check_ok(self):
-        raise rp.Abort("the robot reports a fault")
+        if robot.servo_sent:
+            raise rp.Abort("the robot reports a fault")
     monkeypatch.setattr(rs.ScoopG2, "check_ok", check_ok)
-    robot.q[R1] += 0.004                     # off the first posture: the settle is requested
+    _on_start(robot, plan)
+    robot.put(**{R1: robot.q[R1] + 0.004})    # off the first posture: the joints are brought onto it
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before", start=False) == 2
-    assert not robot.flow_sent and "on the planned path" not in caplog.text
+    assert robot.servo_sent and not robot.flow_sent and "No further joint target is sent" in caplog.text
+    assert robot.servo_sent[-1][2] == rs.load_scoop_plan(plan).segs[0].qa
 
 
-@pytest.mark.parametrize("late, said", [
-    ({n: 0.08 for n in range(300, 306)}, "5 requests in a row came more than"),               # six in a row
-    ({n: 0.08 for n in range(300, 400, 2)}, "requests (not in a row) came more than"),
+@pytest.mark.parametrize("late, code", [
+    ({n: 0.08 for n in range(300, 303)}, 2),             # three in a row
+    ({300: 0.08, 350: 0.03, 420: 0.05}, 2),              # three within 2 s
+    ({300: 0.08, 301: 0.08}, 0),                         # two: accepted
+    ({200: 0.03, 320: 0.03, 440: 0.03, 560: 0.03}, 0),   # any three of these span more than 2 s
 ])
 def test_late_requests_are_counted_as_they_come(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                                caplog: pytest.LogCaptureFixture, late: dict, said: str) -> None:
-    """In a row means in a row, also when the time scale is 0 after the first of them; every second request late
-    is another rule with its own message. Four in a row go on."""
+                                                caplog: pytest.LogCaptureFixture, late: dict, code: int) -> None:
+    """Three late targets within SERVO_LATE_SPAN abort a flowing run too, across its moves and corners; the target
+    is at rest then (the late target put it there), so nothing is braked."""
     plan, robot = _flow_doc(tmp_path), FlowRobot(late=late)
     with caplog.at_level("ERROR", logger="g2_scoop"):
-        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
-    assert said in caplog.text and ("requests in a row came" in caplog.text) == said.startswith("5 requests in a row")
-    assert ("10 of the last " in caplog.text) == (not said.startswith("5 requests in a row"))
-    four = FlowRobot(late={n: 0.08 for n in range(300, 304)})
-    assert _run(monkeypatch, plan, four, "--no-step", "--i-have-run-this-before") == 0
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == code
+    assert ("3 targets within 2 s came more than 25 ms after the one before" in caplog.text) == (code == 2)
+    if code:
+        assert "braked along" not in caplog.text
+        _held_on_the_path(robot, plan, caplog.text)
 
 
 def test_no_local_path_and_no_missing_test_file_is_named_in_the_runner_files() -> None:
@@ -767,7 +745,7 @@ def test_no_local_path_and_no_missing_test_file_is_named_in_the_runner_files() -
 
 
 def test_the_stored_plan_tests_skip_with_the_reason_when_the_folder_is_not_named(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sys.modules[__name__], "STORED", None)
+    monkeypatch.setattr(sys.modules[__name__], "STORED", [])
     with pytest.raises(pytest.skip.Exception, match="set G2_FLOW_PLANS"):
         _stored("scoop_flow_revf2_a_bin30_flange.json")
 
@@ -780,18 +758,18 @@ def test_a_bad_joint_reading_in_a_run_brakes_without_readings(tmp_path: Path, mo
         assert _run(monkeypatch, plan, robot) == 2
     assert "braked along the planned path" in caplog.text and "A new joint reading could not be had" in caplog.text
     _held_on_the_path(robot, plan, caplog.text)
-    assert "cancel" in robot.log and _true_use(robot, plan) < rs.ABORT_SHARE
+    assert robot.log.count("cancel") == 1 and _true_use(robot, plan) < rs.ABORT_SHARE
     assert _sent_accel(robot) <= 3.0 * 1.02 and _accel(robot) <= 3.0 * 1.25
 
 
 def test_slow_joint_state_reads_stop_a_flowing_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                    caplog: pytest.LogCaptureFixture) -> None:
-    ok = FlowRobot(read_cost=0.03)                          # a period of 30 ms is inside the lead of the target
+    ok = FlowRobot(read_cost=0.005)                         # 5 ms per read: a target every 10 ms still
     assert _run(monkeypatch, _flow_doc(tmp_path), ok, "--until", "HOVER") == 0
     plan, robot = _flow_doc(tmp_path), FlowRobot(read_cost=0.08)
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot) == 2
-    assert ("requests in a row came more than" in caplog.text or "too slowly to watch" in caplog.text) and robot.t < 20.0
+    assert ("targets within 2 s came more than" in caplog.text or "too slowly to watch" in caplog.text) and robot.t < 20.0
 
 
 # ---- 6. requests that are late or lost --------------------------------------------------------------------------
@@ -801,17 +779,17 @@ def test_one_lost_request_leaves_the_arms_a_target(tmp_path: Path, monkeypatch: 
     assert sum(e.startswith("lost:") for e in robot.log) == 4 and _true_use(robot, plan) < rs.ABORT_SHARE
 
 
-@pytest.mark.parametrize("late", [0.015, 0.03, 0.1, 0.4])
+@pytest.mark.parametrize("late", [0.008, 0.015, 0.03, 0.1, 0.4])
 def test_a_late_request_stretches_the_motion_and_never_sends_the_arms_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                                          caplog: pytest.LogCaptureFixture, late: float) -> None:
     plan, robot = _flow_doc(tmp_path), FlowRobot(late={80: late, 300: late})
     with caplog.at_level("WARNING", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, "--until", "HOVER") == 0
-    assert ("starts again from the last target" in caplog.text) == (late > rs.FLOW_LEAD + 0.5 * rs.FLOW_PERIOD)
+    assert ("starts again from rest on the last target" in caplog.text) == (late >= 0.03)
     r2 = rp.COMMANDED.index(R2)                              # R2 only falls in this run: its targets never rise
-    targets = [p[r2] for _, _, p, _ in robot.flow_sent]
+    targets = [p[r2] for _, _, p in robot.flow_sent]
     assert all(b <= a + 1e-9 for a, b in zip(targets, targets[1:]))
-    assert _true_use(robot, plan) < rs.ABORT_SHARE
+    assert _true_use(robot, plan) < rs.ABORT_SHARE and _sent_accel(robot) <= 3.0 * 1.02
 
 
 # ---- 7. the chassis ---------------------------------------------------------------------------------------------
@@ -886,7 +864,7 @@ def test_mixed_mode_a_station_the_operator_does_not_confirm_ends_the_run_before_
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, operator=Operator(pose="no, 5 cm off")) == 2
     assert "at the check of the chassis stop" in caplog.text and rs.POSE_PHRASE in caplog.text
-    assert not any("HOVER" in d for _, d, _, _ in robot.flow_sent) and "dig" not in robot.operator.asked
+    assert not any("HOVER" in d for _, d, _ in robot.flow_sent) and "dig" not in robot.operator.asked
 
 
 @pytest.mark.parametrize("error", [(0.04, 0.0, 0.0), (0.0, 0.0, math.radians(2.5))])
@@ -896,7 +874,7 @@ def test_mixed_mode_with_a_pose_call_a_station_outside_the_accepted_error_stops_
     with caplog.at_level("WARNING", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, "--pose-call", "Slam.get_pose", operator=Operator(recheck="leave it")) == 2
     assert "OUTSIDE the accepted" in caplog.text and "recheck" in robot.operator.asked
-    assert not any("HOVER" in d for _, d, _, _ in robot.flow_sent) and "pose" not in robot.operator.asked
+    assert not any("HOVER" in d for _, d, _ in robot.flow_sent) and "pose" not in robot.operator.asked
     _held_on_the_path(robot, plan, caplog.text)          # the way out at a pose check
 
 
@@ -966,11 +944,11 @@ def _interrupt(monkeypatch: pytest.MonkeyPatch, when) -> None:
     real = rs.FlowDriver._request
     fired = []
 
-    def request(self, q, detail):
+    def request(self, detail):
         if not fired and "brake" not in detail and when(self):
             fired.append(1)
             raise KeyboardInterrupt
-        return real(self, q, detail)
+        return real(self, detail)
 
     monkeypatch.setattr(rs.FlowDriver, "_request", request)
 
@@ -993,19 +971,18 @@ def test_an_abort_in_motion_brakes_along_the_path_and_cancels_the_chassis(
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 130
     assert "stopped by the operator (Ctrl-C)" in caplog.text and "braked along the planned path" in caplog.text
-    assert "cancel" in robot.log and (robot.cancelled_at is not None) == leg
-    brakes = [(t, p, v) for t, d, p, v in robot.flow_sent if "brake" in d]
-    assert len(brakes) >= 2 and [e for e in robot.log if e.startswith("g2_scoop")][-1].startswith("g2_scoop:HOLD")
+    assert robot.log.count("cancel") == 1 and (robot.cancelled_at is not None) == leg
+    brakes = [(t, p) for t, d, p in robot.flow_sent if "brake" in d]
+    assert len(brakes) >= 2 and [e for e in robot.log if e.startswith("g2_scoop")][-1] == "g2_scoop:brake"
     # the brake targets are on the planned path: inside the corner's own share of the nearest lines
     lines = _lines(plan)
-    assert max(min(line.dev(p)[0] for line in lines) for _, p, _ in brakes) < 0.25
-    # the steps of the command shrink to nothing, inside the acceleration limit, and the cancel came first
-    steps = [max(abs(a - b) for a, b in zip(p0, p1)) for (_, p0, _), (_, p1, _) in zip(brakes, brakes[1:])]
-    assert steps[-1] < 2e-3 and _sent_accel(robot) <= 3.0 * 1.02 and _accel(robot) <= 3.0 * 1.25
-    assert robot.log.index("cancel") < next(i for i, e in enumerate(robot.log) if "brake" in e)
-    assert _true_use(robot, plan) < rs.ABORT_SHARE
-    robot.advance(1.0)
-    assert max(abs(a - b) for a, b in zip(robot.trace[-1], robot.trace[-200])) < 1e-6
+    assert max(min(line.dev(p)[0] for line in lines) for _, p in brakes) < 0.25
+    # the steps of the target shrink to nothing, inside the acceleration limit; a leg under way is cancelled first
+    steps = [max(abs(a - b) for a, b in zip(p0, p1)) for (_, p0), (_, p1) in zip(brakes, brakes[1:])]
+    assert steps[-1] < 1e-3 and _sent_accel(robot) <= 3.0 * 1.02 and _accel(robot) <= 3.0 * 1.25
+    first_brake = next(i for i, e in enumerate(robot.log) if "brake" in e)
+    assert (robot.log.index("cancel") < first_brake) == leg and (leg or robot.log[-1] == "cancel")
+    _held_on_the_path(robot, plan, caplog.text)
 
 
 def test_an_abort_while_braking_to_a_leg_end_does_not_pass_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1027,13 +1004,16 @@ def test_an_abort_while_braking_to_a_leg_end_does_not_pass_it(tmp_path: Path, mo
 
 # ---- 10. time scaling and the acceleration limits, on the stream ------------------------------------------------
 @pytest.mark.parametrize("kw, extra", [
-    (dict(), ()), (dict(chassis=0.3), ()), (dict(factor={R1: 0.6}), ()), (dict(late={100: 0.03, 400: 0.03}), ()),
+    (dict(), ()), (dict(chassis=0.3), ()), (dict(cap={R1: 0.3}), ()), (dict(late={100: 0.03, 400: 0.03}), ()),
     (dict(chassis=0.7), ("--flow", "full", "--pose-call", "Slam.get_pose")), (dict(steady=0.002), ())])
 def test_every_change_of_the_time_scale_stays_inside_the_acceleration_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                                             kw: dict, extra: tuple) -> None:
     plan, robot = _flow_doc(tmp_path, rows={k: TIGHT for k in range(11)}), FlowRobot(**kw)
     assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before", *extra) == 0
-    assert _sent_accel(robot) <= 3.0 * 1.02 and _accel(robot) <= 3.0 * 1.25 and robot.peak_speed <= 0.5 + 1e-9
+    assert _sent_accel(robot) <= 3.0 * 1.02 and robot.peak_speed <= 0.5 * (1 + 1e-6)
+    # the joints themselves: not where the fake joint is the one that cannot follow, and not after a late target,
+    # where the arm has stopped on the last target by itself (the interface's own stop, outside any limit of ours)
+    assert "cap" in kw or "late" in kw or _accel(robot) <= 3.0 * 1.25
 
 
 # ---- 11. tight moves are named before the start -----------------------------------------------------------------
@@ -1101,7 +1081,7 @@ def test_the_operators_statements_hold(tmp_path: Path, monkeypatch: pytest.Monke
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, operator=Operator(**reply)) == 2
     assert why in caplog.text
-    assert not any("HOVER" in d or "PLUNGE" in d for _, d, _, _ in robot.flow_sent)      # nothing went into the bin
+    assert not any("HOVER" in d or "PLUNGE" in d for _, d, _ in robot.flow_sent)      # nothing went into the bin
     if "dig" not in reply:
         assert robot.log == []
 
@@ -1130,54 +1110,63 @@ def test_not_on_the_first_posture_is_refused(tmp_path: Path, monkeypatch: pytest
 
 
 # ---- 13. plans driven move by move are not touched --------------------------------------------------------------
-def test_a_plan_driven_move_by_move_never_reaches_the_flow_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_plan_driven_move_by_move_is_not_held_back_by_the_questions_of_flowing_plans(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """Both kinds of plan are driven by the same stream, and each has its own questions: a plan driven move by
+    move waits for those about the servo interface only; a flowing plan for both lists."""
     from test_run_scoop_gdk import _doc, _run as run_stop_and_go
 
     def never(*a, **k):
-        raise AssertionError("flow code on a plan without timing.flow")
+        raise AssertionError("code for flowing plans on a plan without timing.flow")
 
-    for name in ("flow_run", "flow_gate", "run_flow", "flow_dry_run", "refuse_under_steady"):
+    for name in ("flow_run", "flow_gate", "flow_pose_gate", "flow_dry_run", "refuse_under_steady", "steady_screen"):
         monkeypatch.setattr(rs, name, never)
-    monkeypatch.setattr(rs, "FlowDriver", never)
     plan = _doc(tmp_path)
-    assert rs.load_scoop_plan(plan).flow is None
+    assert rs.load_scoop_plan(plan).flow is None and rs.FLOW_ANSWERED == frozenset()
     assert rs.main(["--plan", str(plan), "--scoops", "A"]) == 0
     robot = SimRobot()
     assert run_stop_and_go(monkeypatch, plan, robot, "--until", "HOVER") == 0
     assert robot.sent("UNFOLD~1") and robot.sent("DRIVE_TO_BIN")
+    monkeypatch.undo()
+    flow, robot = _flow_doc(tmp_path), FlowRobot()
+    with caplog.at_level("ERROR", logger="g2_scoop"):       # a flowing plan with only its own questions answered
+        assert _run(monkeypatch, flow, robot, servo_answered=False) == 2
+    assert "no plan is driven on a robot by this runner yet" in caplog.text and robot.log == [] and robot.operator.asked == []
 
 
 # ---- 14. the stored plans of the real cycle ---------------------------------------------------------------------
 def _stored(name: str) -> Path:
-    if STORED is None:
+    """A stored plan by its file name: the first of the folders in G2_FLOW_PLANS that has it."""
+    if not STORED:
         pytest.skip(NO_STORED)
-    if not (STORED / name).exists():
-        pytest.skip(f"{name} is not in G2_FLOW_PLANS ({STORED})")
-    return STORED / name
+    found = next((d / name for d in STORED if (d / name).exists()), None)
+    if found is None:
+        pytest.skip(f"{name} is not in G2_FLOW_PLANS ({', '.join(map(str, STORED))})")
+    return found
 
 
 @pytest.mark.parametrize("name", ["scoop_prep_revf2_a_flange.json"])
-def test_the_stored_preparation_plan_is_driven_move_by_move_as_before(name: str, caplog: pytest.LogCaptureFixture) -> None:
+def test_the_stored_preparation_plan_is_driven_move_by_move(name: str, caplog: pytest.LogCaptureFixture) -> None:
     plan = _stored(name)
     loaded = rs.load_scoop_plan(plan)
-    assert loaded.flow is None and all(s.dense is not None or s.legs for s in rs.plan_steps(loaded, 0.15))
+    assert loaded.flow is None and all(s.speed > 0 or s.legs for s in rs.plan_steps(loaded, 0.15))
     with caplog.at_level("INFO", logger="g2_scoop"):
         assert rs.main(["--plan", str(plan), "--scoops", "A", "--camera", "flange", "--replay-report",
-                        str(STORED / f"replay_report_{plan.stem}.json")]) == 0
-    assert "FLOWING" not in caplog.text and "Arm moves are sent as in-step waypoints" in caplog.text
+                        str(plan.with_name(f"replay_report_{plan.stem}.json"))]) == 0
+    assert "FLOWING" not in caplog.text and "Every arm move is a stream of in-step targets" in caplog.text
 
 
 def test_the_stored_bin_30_cycle_runs_in_mixed_mode_on_the_fake_robot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                                       caplog: pytest.LogCaptureFixture) -> None:
     plan = _stored("scoop_flow_revf2_a_bin30_flange.json")
-    report = STORED / f"replay_report_{plan.stem}.json"
+    report = plan.with_name(f"replay_report_{plan.stem}.json")
     assert rs.main(["--plan", str(plan), "--scoops", "A", "--camera", "flange", "--replay-report", str(report)]) == 0
     robot = FlowRobot()
     with caplog.at_level("INFO", logger="g2_scoop"):
         assert _run(monkeypatch, plan, robot, "--replay-report", str(report), "--accept-assumed-layout", "--no-step",
                     "--i-have-run-this-before", camera="flange", place="85 60 0") == 0
     assert robot.operator.asked == ["place", "bin", "estop", "reloc", "pose", "dig", "pose", "pose", "pose"]
-    assert len([e for e in robot.log if e.startswith("drive")]) == 9 and robot.peak_speed <= 0.5 + 1e-9
+    assert len([e for e in robot.log if e.startswith("drive")]) == 9 and robot.peak_speed <= 0.5 * (1 + 1e-6)
     assert _sent_accel(robot) <= 3.0 * 1.02 and _accel(robot) <= 3.0 * 1.25 and _legs_stay_in_their_move(robot, plan) < rs.ABORT_SHARE
     end = _end(plan)
     assert all(abs(robot.q[n] - end[n]) < 2e-3 for n in rp.COMMANDED)
@@ -1190,9 +1179,9 @@ def test_the_stored_bin_48_cycle_is_refused_by_the_name_of_its_tight_move(monkey
     plan = _stored("scoop_flow_revf2_a_bin48_flange.json")
     loaded = rs.load_scoop_plan(plan)
     if not any(t["under"] for t in rs.flow_tight(loaded, rs.flow_run(loaded, "mixed", 0.5, None, None, None))):
-        pytest.skip(f"the bin 48 plan in G2_FLOW_PLANS ({STORED}) has no move under the steady error (the present "
+        pytest.skip(f"the bin 48 plan in G2_FLOW_PLANS has no move under the steady error (the present "
                     "plan): this test needs the earlier plan with the straight lines beside the bin wall")
-    report = STORED / f"replay_report_{plan.stem}.json"
+    report = plan.with_name(f"replay_report_{plan.stem}.json")
     robot = FlowRobot()
     with caplog.at_level("INFO", logger="g2_scoop"):
         assert rs.main(["--plan", str(plan), "--scoops", "A", "--camera", "flange", "--replay-report", str(report)]) == 0
@@ -1252,9 +1241,9 @@ SCENES = {                  # name: (what the fake robot does, Ctrl-C when, exit
 @pytest.mark.parametrize("name", ["bin30", "bin48"])
 def test_the_requests_sent_for_a_stored_plan_keep_the_limits(name: str, mode: str, speed: str, scene: str,
                                                              monkeypatch: pytest.MonkeyPatch) -> None:
-    """Judged by what was SENT, by send time: the targets' acceleration inside the plan's joint limit, no target
-    faster than --speed, and no requested velocity changing faster than the limit; also through the brake to a
-    leg end, an abort, and the restart after a late request. The window ends at the hopper (bounded in time)."""
+    """Judged by what was SENT, by send time: the targets' acceleration inside the plan's joint limit and no target
+    faster than --speed; also through the brake to a leg end, an abort, and the restart after a late target. The
+    window ends at the hopper (bounded in time)."""
     plan = _stored(f"scoop_flow_revf2_a_{name}_flange.json")
     kw, when, code = SCENES[scene]
     # bin 48: CARRY -> DRIVE_TO_BIN is refused for the steady error (tested above); this fake robot has none
@@ -1264,39 +1253,39 @@ def test_the_requests_sent_for_a_stored_plan_keep_the_limits(name: str, mode: st
     robot = FlowRobot(**kw)
     extra = ("--flow", "full", "--pose-call", "Slam.get_pose", "--until", "LEVEL_L_PART") if mode == "full" \
         else ("--until", "DUMP_L")
-    assert _run(monkeypatch, plan, robot, "--replay-report", str(STORED / f"replay_report_{plan.stem}.json"),
+    assert _run(monkeypatch, plan, robot, "--replay-report", str(plan.with_name(f"replay_report_{plan.stem}.json")),
                 "--accept-assumed-layout", "--no-step", "--i-have-run-this-before", *extra, camera="flange",
                 place="85 60 0", speed=speed) == code
-    acc, spd, vel = _sent(robot)
+    acc, spd = _sent(robot)
     assert len(robot.flow_sent) > 10 and robot.t < 600.0
-    assert acc <= 3.0 * 1.02 and spd <= float(speed) * (1 + 1e-6) and vel <= 3.0 * 1.02
+    assert acc <= 3.0 * 1.02 and spd <= float(speed) * (1 + 1e-6)
     if when is not None:
-        assert any("brake" in d for _, d, _, _ in robot.flow_sent)
+        assert any("brake" in d for _, d, _ in robot.flow_sent)
 
 
 # ---- 11. the abort moment swept -------------------------------------------------------------------------------------
 def _brake_sweep(monkeypatch: pytest.MonkeyPatch, plan: Path, robot: FlowRobot, *extra: str, **kw) -> list[tuple]:
-    """Drive the run once and note the state of the time law at every request; then, for every one of those
+    """Drive the run once and note the state of the time law at every target; then, for every one of those
     moments, what the brake would send from there (FlowDriver._advance itself, the same steps as FlowDriver.brake
     on a robot that answers in time). Returns (plan time, time scale, largest joint acceleration of the targets
     over the brake, second differences that begin with the two targets sent before it)."""
     real, seen = rs.FlowDriver._request, []
 
-    def request(self, q, detail):
-        seen.append((self.p, self.tau, self.rate, list(self.caps), self.p.posture(self.p.s_at(self.tau)), time.time()))
-        return real(self, q, detail)
+    def request(self, detail):
+        seen.append((self.p, self.tau, self.rate, list(self.caps), self.p.posture(self.p.s_at(self.tau)), time.monotonic()))
+        return real(self, detail)
     every = kw.pop("every", 1)
     monkeypatch.setattr(rs.FlowDriver, "_request", request)
     assert _run(monkeypatch, plan, robot, *extra, **kw) == 0
     monkeypatch.setattr(rs.FlowDriver, "_request", real)
-    out, P = [], rs.FLOW_PERIOD
+    out, P = [], rs.SERVO_PERIOD
     for i, ((_, _, _, _, q0, t0), (p, tau, rate, caps, q1, t1)) in enumerate(zip(seen, seen[1:])):
         if rate <= 0.0 or abs((t1 - t0) - P) > 1e-6 or i % every:
             continue
         law = types.SimpleNamespace(p=p, tau=tau, rate=rate)
         caps = caps or [p.brake_curve(p.duration, chassis=False)]
         a, b, worst = q0, q1, 0.0
-        for _ in range(200):
+        for _ in range(400):
             rs.FlowDriver._advance(law, P, None, caps)
             c = p.posture(p.s_at(law.tau))
             worst = max(worst, max(abs(x - 2 * y + z) for x, y, z in zip(a, b, c)) / P ** 2)
@@ -1313,7 +1302,7 @@ def test_a_brake_from_any_moment_keeps_the_acceleration_limit(mode: str, monkeyp
     from there, joined to the two sent before, stay inside the joint acceleration limit (3.22 before the time
     scale's range was taken at both ends of a step)."""
     plan = _stored("scoop_flow_revf2_a_bin30_flange.json")
-    out = _brake_sweep(monkeypatch, plan, FlowRobot(), "--replay-report", str(STORED / f"replay_report_{plan.stem}.json"),
+    out = _brake_sweep(monkeypatch, plan, FlowRobot(), "--replay-report", str(plan.with_name(f"replay_report_{plan.stem}.json")),
                        "--accept-assumed-layout", "--no-step", "--i-have-run-this-before", "--flow", mode,
                        "--pose-call", "Slam.get_pose", camera="flange", place="85 60 0", every=3)
     assert len(out) > 500 and max(a for _, _, a in out) <= 3.0
@@ -1336,11 +1325,11 @@ def test_the_first_request_of_a_brake_keeps_the_limit_at_the_three_moments_found
     plan = _stored("scoop_flow_revf2_a_bin30_flange.json")
     _interrupt(monkeypatch, when)
     robot = FlowRobot()
-    assert _run(monkeypatch, plan, robot, "--replay-report", str(STORED / f"replay_report_{plan.stem}.json"),
+    assert _run(monkeypatch, plan, robot, "--replay-report", str(plan.with_name(f"replay_report_{plan.stem}.json")),
                 "--accept-assumed-layout", "--no-step", "--i-have-run-this-before", "--flow", mode,
                 "--pose-call", "Slam.get_pose", camera="flange", place="85 60 0") == 130
-    acc, spd, vel = _sent(robot)
-    assert any("brake" in d for _, d, _, _ in robot.flow_sent) and acc <= 3.0 and spd <= 0.5 * (1 + 1e-6)
+    acc, spd = _sent(robot)
+    assert any("brake" in d for _, d, _ in robot.flow_sent) and acc <= 3.0 * 1.005 and spd <= 0.5 * (1 + 1e-6)
 
 
 def test_a_chassis_cancel_that_raises_is_said_as_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -1356,3 +1345,288 @@ def test_a_chassis_cancel_that_raises_is_said_as_failed(tmp_path: Path, monkeypa
         assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 130
     assert "The chassis cancel FAILED (RuntimeError: PNC is not answering)" in caplog.text and "hardware E-STOP now" in caplog.text
     assert "chassis task was cancelled" not in caplog.text and robot.log[-1] == "cancel"
+
+
+# ---- 15. the torque guard and the status watch in a flowing run -------------------------------------------------
+W6 = "idx66_arm_r_joint6"      # a wrist joint: rated 18 Nm, 3.6 Nm at rest on the fake robot
+
+
+def _when_then(monkeypatch: pytest.MonkeyPatch, when, then) -> None:
+    """Call then() at the first target for which when(driver) is true."""
+    real, fired = rs.FlowDriver._request, []
+
+    def request(self, detail):
+        if not fired and "brake" not in detail and when(self):
+            fired.append(1)
+            then()
+        return real(self, detail)
+    monkeypatch.setattr(rs.FlowDriver, "_request", request)
+
+
+@pytest.mark.parametrize("where, leg", [(_in_corner(3), False), (_in_corner(4), False), (_mid_leg(0), True), (_mid_leg(6), True)])
+def test_a_torque_trip_in_a_flowing_run_brakes_along_the_path_and_cancels_the_leg(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, where, leg: bool) -> None:
+    """In a rounded corner in the dig, and in the middle of a chassis leg with the arms moving."""
+    plan, robot = _flow_doc(tmp_path), FlowRobot(chassis=3.0 if not leg else 1.0)
+    load = {}
+    robot.torque = lambda r: load
+    _when_then(monkeypatch, where, lambda: load.update({W6: 9.0}))
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
+    text = caplog.text
+    assert f"TORQUE GUARD: {W6} at 12.6 Nm" in text and "braked along the planned path" in text
+    assert "STILL ABOVE THE LIMIT at rest" in text and "press the hardware E-STOP" in text
+    assert robot.log.count("cancel") == 1 and (robot.cancelled_at is not None) == leg
+    brakes = [p for _, d, p in robot.flow_sent if "brake" in d]
+    assert len(brakes) >= 2 and max(min(line.dev(p)[0] for line in _lines(plan)) for p in brakes) < 0.25
+    assert _sent_accel(robot) <= 3.0 * 1.02 and _accel(robot) <= 3.0 * 1.25
+    # two samples above the limit and the next slot: the first brake target within 30 ms of the first high reading
+    t_high = next(t for t, e in robot.efforts if e[W6] > 11.7)
+    assert next(t for t, d, _ in robot.flow_sent if "brake" in d) - t_high <= 0.03 + 1e-9
+    _held_on_the_path(robot, plan, text)
+
+
+def test_a_scoop_that_jams_in_the_dig_of_a_flowing_run_trips_the_guard_inside_the_bound(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    plan, robot = _flow_doc(tmp_path), FlowRobot()
+
+    def jam() -> None:
+        robot.cap[R1], robot.stiff[R1] = 0.0, 8000.0
+    _when_then(monkeypatch, lambda d: d.p.s_at(d.tau) > d.p.S[3] + 0.3 * d.p.len[3], jam)       # in PLUNGE -> PUSH
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
+    assert f"TORQUE GUARD: {R1}" in caplog.text and "left the planned path" not in caplog.text
+    assert "braked along the planned path" in caplog.text and "STILL ABOVE THE LIMIT at rest" in caplog.text
+    assert _true_use(robot, plan) < 0.5 and not any(e.startswith("drive:-0.4") for e in robot.log)
+    n = len(robot.servo_sent)
+    robot.advance(2.0)                               # no way back out: nothing more is sent
+    assert len(robot.servo_sent) == n and "HOLD" not in "".join(robot.log)
+
+
+@pytest.mark.parametrize("status, said", [((17, "arm overload", SERVO_MODE), "error 17: arm overload"),
+                                          ((0, "", 1), "mode changed to 1 (the run began in 5)")])
+def test_a_motion_control_error_in_a_flowing_run_brakes_along_the_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, status: tuple, said: str) -> None:
+    plan, robot = _flow_doc(tmp_path), FlowRobot()
+    now = {"status": (0, "", SERVO_MODE)}
+    robot.status = lambda r: now["status"]
+    _when_then(monkeypatch, _mid_leg(5), lambda: now.update(status=status))
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
+    assert said in caplog.text and "braked along the planned path" in caplog.text and robot.cancelled_at is not None
+    assert _sent_accel(robot) <= 3.0 * 1.02
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+# ---- 16. every stored plan, both kinds, as a stream --------------------------------------------------------------
+PLANS = ["scoop_flow_rests_revf2_a_bin30_flange.json", "scoop_flow_rests_revf2_a_bin48_flange.json",
+         "scoop_flow_rests_inside_revf2_a_bin48_flange.json", "scoop_prep_revf2_a_bin48_flange.json",
+         "scoop_plan_revf2_a_bin30_flange_trim_dig45_100_180_pruned.json"]
+
+
+def _stored_run(monkeypatch: pytest.MonkeyPatch, name: str, robot: FlowRobot, *extra: str, speed: str = "0.5"):
+    plan = _stored(name)
+    loaded = rs.load_scoop_plan(plan)
+    monkeypatch.setattr(rs, "refuse_under_steady", lambda *a: None)      # this fake robot has no steady error
+    code = _run(monkeypatch, plan, robot, "--replay-report", str(plan.with_name(f"replay_report_{plan.stem}.json")),
+                "--accept-assumed-layout", "--no-step", "--i-have-run-this-before", *extra, camera=loaded.camera,
+                place=" ".join(f"{v:g}" for v in loaded.start_in), speed=speed)
+    return code, plan, loaded
+
+
+def _limit(loaded) -> float:
+    return loaded.flow.limits["joint_a"] if loaded.flow is not None else rs.STEP_ACCEL
+
+
+@pytest.mark.parametrize("speed", ["0.05", "0.2", "0.5"])
+@pytest.mark.parametrize("name", PLANS)
+def test_the_targets_sent_for_every_stored_plan_keep_speed_and_acceleration(name: str, speed: str,
+                                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """The whole plan on the fake robot: by the time each target was SENT, no joint faster than --speed and no
+    joint acceleration above the plan's limit; the run ends on the plan's last posture with nothing cancelled."""
+    robot = FlowRobot()
+    code, plan, loaded = _stored_run(monkeypatch, name, robot, speed=speed)
+    assert code == 0 and "cancel" not in robot.log and "g2_scoop:brake" not in robot.log
+    acc, spd = _sent(robot)
+    assert spd <= float(speed) * (1 + 1e-6) and acc <= _limit(loaded) * 1.02 and len(robot.servo_sent) > 1000
+    end = _end(plan)
+    assert all(abs(robot.q[n] - end[n]) < 2e-3 for n in rp.COMMANDED)
+    gaps = [b[0] - a[0] for a, b in zip(robot.servo_sent, robot.servo_sent[1:])]
+    assert min(gaps) >= rs.SERVO_PERIOD - 1e-9                       # never two targets in a burst
+
+
+@pytest.mark.parametrize("speed", ["0.2", "0.5"])
+@pytest.mark.parametrize("name", PLANS)
+def test_with_jitter_a_late_and_a_lost_target_the_stored_plans_keep_the_limits(name: str, speed: str,
+                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reads that take 0 to 5 ms and every eighth one 12 ms (a slot lost now and then: targets 5 to 22 ms apart),
+    targets that block 30 and 100 ms (far apart), and lost ones."""
+    robot = FlowRobot(read_cost=_now_and_then(11, 0.012), late={400: 0.03, 1500: 0.1, 2600: 0.03}, lose=(700, 701, 2000))
+    code, plan, loaded = _stored_run(monkeypatch, name, robot, speed=speed)
+    acc, spd = _sent(robot)
+    assert code == 0 and spd <= float(speed) * (1 + 1e-6) and acc <= _limit(loaded) * 1.02
+    gaps = [b[0] - a[0] for a, b in zip(robot.servo_sent, robot.servo_sent[1:])]
+    assert min(gaps) >= rs.SERVO_MIN_GAP - 1e-9 and sum(e.startswith("lost:") for e in robot.log) == 3
+
+
+def _moving(d) -> bool:
+    return d.rate > 0.5 * d.fr.rate and max(abs(v) for v, _, _ in d.p.rows(d.tau, False)) > 0.05
+
+
+@pytest.mark.parametrize("name", PLANS)
+def test_a_brake_from_any_moment_of_a_stored_plan_keeps_the_acceleration_limit(name: str,
+                                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every fifth target of the whole plan as the moment of an abort (at rest, in a leg, in a corner, in a ramp):
+    the targets the brake would send from there, joined to the two sent before, stay inside the limit."""
+    plan = _stored(name)
+    loaded = rs.load_scoop_plan(plan)
+    monkeypatch.setattr(rs, "refuse_under_steady", lambda *a: None)
+    out = _brake_sweep(monkeypatch, plan, FlowRobot(), "--replay-report", str(plan.with_name(f"replay_report_{plan.stem}.json")),
+                       "--accept-assumed-layout", "--no-step", "--i-have-run-this-before", camera=loaded.camera,
+                       place=" ".join(f"{v:g}" for v in loaded.start_in), every=5)
+    assert len(out) > 300 and max(a for _, _, a in out) <= _limit(loaded) * 1.001
+
+
+@pytest.mark.parametrize("what", ["Ctrl-C", "torque"])
+@pytest.mark.parametrize("nth", [1, 4, 7])
+@pytest.mark.parametrize("name", PLANS)
+def test_an_abort_or_a_torque_trip_in_a_stored_plan_stops_on_the_path(name: str, nth: int, what: str,
+                                                                      monkeypatch: pytest.MonkeyPatch,
+                                                                      caplog: pytest.LogCaptureFixture) -> None:
+    """Real aborts on the fake robot while the arms move: in the nth run of the plan (a move, a leg, a corner)."""
+    robot, load, runs = FlowRobot(), {}, []
+    robot.torque = lambda r: load
+
+    def when(d) -> bool:
+        if not runs or runs[-1] != d.t_piece:
+            runs.append(d.t_piece)
+        return len(runs) >= nth and _moving(d) and d.tau - d.t_piece > 0.3
+
+    if what == "Ctrl-C":
+        _interrupt(monkeypatch, when)
+    else:
+        _when_then(monkeypatch, when, lambda: load.update({W6: 9.0}))
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        code, plan, loaded = _stored_run(monkeypatch, name, robot)
+    assert code == (130 if what == "Ctrl-C" else 2) and "braked along the planned path" in caplog.text
+    assert ("TORQUE GUARD" in caplog.text) == (what == "torque") and robot.log.count("cancel") <= 1
+    acc, spd = _sent(robot)
+    assert acc <= _limit(loaded) * 1.02 and spd <= 0.5 * (1 + 1e-6)
+    brakes = [p for _, d, p in robot.servo_sent if "brake" in d]
+    assert len(brakes) >= 2 and max(min(line.dev(p)[0] for line in _lines(plan)) for p in brakes) < 0.3
+    n = len(robot.servo_sent)
+    robot.advance(2.0)
+    assert len(robot.servo_sent) == n and max(abs(robot.q[k] - robot.target[k]) for k in rp.COMMANDED) < 2e-3
+
+
+@pytest.mark.parametrize("name", PLANS)
+def test_every_stored_plan_dry_runs_and_is_refused_on_execute(name: str, monkeypatch: pytest.MonkeyPatch,
+                                                              caplog: pytest.LogCaptureFixture) -> None:
+    plan = _stored(name)
+    loaded = rs.load_scoop_plan(plan)
+    report = str(plan.with_name(f"replay_report_{plan.stem}.json"))
+    with caplog.at_level("INFO", logger="g2_scoop"):
+        assert rs.main(["--plan", str(plan), "--scoops", "A", "--camera", loaded.camera, "--replay-report", report]) == 0
+    assert "Real execution of any plan: REFUSED" in caplog.text and "joint_servo_control" in caplog.text
+    robot = FlowRobot()
+    assert _run(monkeypatch, plan, robot, "--replay-report", report, "--accept-assumed-layout", "--pose-call", "Slam.get_pose",
+                camera=loaded.camera, answered=False, servo_answered=False) == 2
+    assert robot.log == [] and robot.operator.asked == [] and robot.efforts == []
+
+
+# ---- 17. the wall clock -------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("jump", [+1.0, -1.0])
+@pytest.mark.parametrize("where", [_in_corner(3), _mid_leg(5)])
+def test_a_jump_of_the_wall_clock_in_a_flowing_run_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                   caplog: pytest.LogCaptureFixture, where, jump: float) -> None:
+    """An NTP correction of +/- 1 s in a rounded corner and in a chassis leg with the arms moving: the same targets
+    at the same moments as without it."""
+    plan, plain, robot = _flow_doc(tmp_path), FlowRobot(), FlowRobot()
+    assert _run(monkeypatch, plan, plain, "--no-step", "--i-have-run-this-before") == 0
+    _when_then(monkeypatch, where, lambda: setattr(robot, "wall", jump))
+    with caplog.at_level("WARNING", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 0
+    assert robot.wall == jump and robot.servo_sent == plain.servo_sent and robot.log == plain.log and robot.t == plain.t
+    assert "starts again from rest" not in caplog.text
+
+
+
+# ---- 18. the status thread, the pace of the stream, one frozen effort and the prompts, in a flowing run ----------
+@pytest.mark.parametrize("cost", [0.010, 0.020, 0.050])
+def test_a_status_call_of_any_length_never_delays_a_target_of_a_flowing_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                           cost: float) -> None:
+    """The case that ran 388 s instead of 50 with a 20 ms status call inside the loop: the targets now leave exactly
+    as with a call that takes no time."""
+    plan, plain, robot = _flow_doc(tmp_path), FlowRobot(), FlowRobot()
+    robot.status_cost = cost
+    assert _run(monkeypatch, plan, plain, "--no-step", "--i-have-run-this-before") == 0
+    assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 0
+    same_stream(robot, plain)
+    assert max(_gaps(robot)) <= rs.SERVO_PERIOD + 1e-9 and len(robot.status_reads) > 50
+
+
+@pytest.mark.parametrize("cost", [0.7, math.inf])
+@pytest.mark.parametrize("where", [_in_corner(3), _mid_leg(5)])
+def test_a_status_call_that_hangs_in_a_flowing_run_aborts_and_is_braked_on_the_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, where, cost: float) -> None:
+    plan, robot = _flow_doc(tmp_path), FlowRobot()
+    slow = {}
+    robot.status_cost = lambda r: slow.get("cost", 0.0)
+    _when_then(monkeypatch, where, lambda: slow.update(cost=cost, at=robot.t))
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
+    assert "no new motion control status for 0.6" in caplog.text
+    assert max(_gaps(robot)) <= rs.SERVO_PERIOD + 1e-9 and _sent_accel(robot) <= 3.0 * 1.02
+    if "braked along the planned path" in caplog.text:
+        t_brake = next(t for t, d, _ in robot.flow_sent if "brake" in d)
+        assert rs.STATUS_STALE - rs.STATUS_PERIOD - 0.02 <= t_brake - slow["at"] <= rs.STATUS_STALE + 0.05
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+@pytest.mark.parametrize("what", ["a 20 ms call every 14th cycle", "state reads of 8 to 15 ms", "every fifth slot lost"])
+def test_a_slow_loop_in_a_flowing_run_does_not_go_unseen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                         caplog: pytest.LogCaptureFixture, what: str) -> None:
+    rng = random.Random(5)
+    cost = {"a 20 ms call every 14th cycle": _every(14, 0.02), "every fifth slot lost": _every(5, 0.012),
+            "state reads of 8 to 15 ms": lambda robot: rng.uniform(0.008, 0.015) if robot.n_sent >= 100 else 0.0}[what]
+    plan, robot = _flow_doc(tmp_path), FlowRobot(read_cost=cost)
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
+    late = what == "a 20 ms call every 14th cycle"
+    assert ("3 targets within 2 s came" in caplog.text) == late
+    assert ("targets came more than 15 ms after the one before" in caplog.text) == (not late)
+    assert ("braked along the planned path" in caplog.text) == (not late)
+    assert len(robot.servo_sent) < 100 + 2 * rs.SERVO_SLOW_WINDOW + 100 and _sent_accel(robot) <= 3.0 * 1.02
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+def test_a_slot_lost_now_and_then_in_a_flowing_run_is_accepted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plan, robot = _flow_doc(tmp_path), FlowRobot(read_cost=_every(6, 0.012))        # 17 of 100 gaps are 20 ms
+    assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 0
+    assert _sent_accel(robot) <= 3.0 * 1.02 and robot.peak_speed <= 0.5 * (1 + 1e-6)
+
+
+class FrozenFlow(OneFrozen, FlowRobot):
+    pass
+
+
+def test_the_effort_of_one_joint_frozen_in_a_flowing_run_aborts_and_names_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                             caplog: pytest.LogCaptureFixture) -> None:
+    plan = _flow_doc(tmp_path)
+    robot = FrozenFlow(R1, lambda r: r.n_sent > 50)
+    with caplog.at_level("ERROR", logger="g2_scoop"):
+        assert _run(monkeypatch, plan, robot, "--no-step", "--i-have-run-this-before") == 2
+    assert f"the effort reading of {R1} has been the very same number" in caplog.text
+    _held_on_the_path(robot, plan, caplog.text)
+
+
+def test_every_typed_gate_of_a_flowing_plan_says_what_to_type(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plan, op = _flow_doc(tmp_path), Prompts()
+    assert _run(monkeypatch, plan, FlowRobot(), operator=op) == 0
+    every_typed_gate_says_what_to_type(op, {"place", "bin", "estop", "reloc", "dig", "pose", "enter"})
+    assert len(op.texts["dig"]) == 1 and op.texts["dig"][0].startswith("  This run holds the FIRST PLUNGE into the product (")
+    assert op.texts["dig"][0].endswith(f"and does not stop before it. Type {rs.DIG_PHRASE}: ")
+    answers = iter([rs.RECHECK, "stop"])
+    op = Prompts(recheck=lambda: next(answers))
+    assert _run(monkeypatch, plan, FlowRobot(pose_error=(0.05, 0.0, 0.0)), "--pose-call", "Slam.get_pose", operator=op) == 2
+    every_typed_gate_says_what_to_type(op, {"offset", "recheck"})

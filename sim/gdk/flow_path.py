@@ -14,6 +14,10 @@ planned without leaving anything the planner checked.
   brake_curve() the highest r at each moment from which the motion can still come to rest at a given moment of
   the plan (a station, the end of a run, a waypoint it may not pass yet) inside those limits.
 
+- step_flow(): the same kind of time law for a plan WITHOUT timing.flow (a plan driven move by move, a
+  preparation plan): every move is a run of its own, at rest at both ends, with a speed and an acceleration the
+  runner gives it, on the plan's straight line. The runner drives both kinds of plan through one FlowPath.
+
 Nothing here talks to a robot.
 """
 from __future__ import annotations
@@ -172,9 +176,11 @@ class FlowPath:
         return next((leg for leg in self.legs if leg["i0"] <= k < leg["i1"]), None)
 
     # ---- the plan's time law ---------------------------------------------------------------------------------------
-    def grid(self, i0: int, i1: int) -> list[float]:
+    def grid(self, i0: int, i1: int, ds: float | None = None) -> list[float]:
         """The grid of s of a run, as sim/flow.py lays it out: every waypoint, the start and the end of every
-        corner, and even steps no longer than ds between two of those points."""
+        corner, and even steps no longer than ds between two of those points (ds: the flow's, or the run's own
+        where a run states one, which only the runner's own time laws do: step_flow)."""
+        ds = self.ds if ds is None else ds
         marks = set()
         for k in range(i0, i1 + 1):
             for m in (self.S[k], self.S[k] - self.blend[k], self.S[k] + self.blend[k]):
@@ -187,7 +193,7 @@ class FlowPath:
         kept[-1] = self.S[i1]
         out: list[float] = []
         for a, b in zip(kept[:-1], kept[1:]):
-            steps = max(1, math.ceil((b - a) / self.ds - 1e-9))
+            steps = max(1, math.ceil((b - a) / ds - 1e-9))
             out += [a + (b - a) * j / steps for j in range(steps)]
         return out + [self.S[i1]]
 
@@ -198,7 +204,10 @@ class FlowPath:
         if (self.runs and self.runs[-1]["i1"] != i0) or (not self.runs and i0 != 0):
             raise ValueError("the runs do not follow one another from the first waypoint")
         sdot = [float(x) for x in r["sdot"]]
-        sg = self.grid(i0, i1)
+        ds = r.get("ds")
+        if ds is not None and not (isinstance(ds, (int, float)) and not isinstance(ds, bool) and math.isfinite(ds) and ds > 0):
+            raise ValueError("the grid step of a run is not a length above 0")
+        sg = self.grid(i0, i1, ds)
         if len(sdot) != len(sg):
             raise ValueError("the speeds of a run are not on this path's grid")
         if sdot[0] != 0 or sdot[-1] != 0 or not all(math.isfinite(x) and x > 0 for x in sdot[1:-1]):
@@ -357,3 +366,39 @@ class BrakeCurve:
         j = min(bisect.bisect_right(self.ts, t) - 1, len(self.ts) - 2)
         f = (t - self.ts[j]) / (self.ts[j + 1] - self.ts[j])
         return math.sqrt(max(0.0, self.xs[j] + (self.xs[j + 1] - self.xs[j]) * f))
+
+
+def step_flow(waypoints: list[dict], joints: list[str], moves: list[dict], limits: dict) -> FlowPath:
+    """The motion of a plan that is driven move by move, as a FlowPath: no rounded corner, one run per move, at
+    rest at both ends of every move. `waypoints` are name and joints (the commanded joints and the chassis pose),
+    one more than `moves`; a move gives the speed `v` and the acceleration `a` of its path parameter (rad of its
+    farthest joint, or m or rad of the chassis where the arms hold still), `hold` s of rest after it, and `leg`
+    (True: the chassis moves in it). The speed along a move is the fastest that stays under v, reaches it from
+    rest with a and comes to rest with a at the end: constant acceleration between grid points, never above a."""
+    n = len(moves)
+    if len(waypoints) != n + 1:
+        raise ValueError("one waypoint more than moves")
+    doc = dict(waypoints=waypoints, timing=dict(flow=dict(
+        dofs=BASE + list(joints), ds=1.0, blend=[0.0] * (n + 1), limits=dict(limits), runs=[],
+        chassis_legs=[dict(name=waypoints[k + 1]["name"], frm=k, to=k + 1) for k, m in enumerate(moves) if m.get("leg")])))
+    runs = doc["timing"]["flow"]["runs"]
+    for k, m in enumerate(moves):                      # the lengths are the path's own: laid out below, from the same numbers
+        d = [float(waypoints[k + 1]["joints"][j]) - float(waypoints[k]["joints"][j]) for j in joints]
+        far = max(abs(x) for x in d)
+        db = [float(waypoints[k + 1]["joints"][j]) - float(waypoints[k]["joints"][j]) for j in BASE]
+        length = far if far > STILL else max(math.hypot(db[0], db[1]), abs(db[2]))
+        if not length > STILL:
+            raise ValueError(f"nothing moves between {waypoints[k]['name']} and {waypoints[k + 1]['name']}")
+        v, a = float(m["v"]), float(m["a"])
+        if not (math.isfinite(v) and v > 0 and math.isfinite(a) and a > 0):
+            raise ValueError(f"the speed and the acceleration of the move to {waypoints[k + 1]['name']} must be above 0")
+        # a grid fine enough for the ramps: 8 steps in the distance the speed is reached in, 4 steps at least
+        ds = min(length / 4.0, max(v * v / (2.0 * a) / 8.0, length / 2000.0))
+        steps = max(1, math.ceil(length / ds - 1e-9))
+        sdot = []
+        for j in range(steps + 1):
+            x = length * j / steps
+            sdot.append(0.0 if j in (0, steps) else min(v, math.sqrt(2.0 * a * x), math.sqrt(2.0 * a * (length - x))))
+        # the run's grid step, stated so that FlowPath.grid() lays out these very steps whatever the rounding
+        runs.append(dict(frm=k, to=k + 1, sdot=sdot, ds=length / (steps - 0.5), hold_s=float(m.get("hold", 0.0))))
+    return FlowPath(doc, joints)
