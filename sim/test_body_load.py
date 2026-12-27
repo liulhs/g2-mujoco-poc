@@ -185,13 +185,79 @@ def test_the_force_left_at_the_lip_respects_every_joint(empty):
         J = empty.lip_jacobian(s)
         for name, u in (("down", np.array([0.0, 0.0, -1.0])), ("against_motion", -np.array([0.2, 0.0, -0.1]) / np.hypot(0.2, 0.1))):
             n, joint = out[s][name]["all"]
-            after = ts[s] + J.T @ (n * u)
+            after = ts[s] - J.T @ (n * u)                        # the joints hold against the force: t - J^T f
             assert np.max(np.abs(after) / rated) <= 0.7 + 1e-9 and np.isclose(abs(after[joint - 1]) / rated[joint - 1], 0.7)
             assert out[s][name]["wrist"][0] >= n - 1e-9          # two joints limit no sooner than all seven
         n_any = out[s]["any"]["all"][0]
         for u in np.random.default_rng(1).normal(size=(50, 3)):   # in no direction does this force pass a joint's room
             u /= np.linalg.norm(u)
-            assert np.max(np.abs(ts[s] + J.T @ (n_any * u)) / rated) <= 0.7 + 1e-9
+            assert np.max(np.abs(ts[s] - J.T @ (n_any * u)) / rated) <= 0.7 + 1e-9
+
+
+def test_the_force_left_at_the_lip_is_what_a_weight_hung_on_the_lip_shows():
+    """The sign of a directed force, pinned by physics and not by the formula: a lump is put on each lip in the
+    model. Its weight F / g kg in a gravity of g along u is a force of F newtons along u on the lip, and inverse
+    dynamics says what the joints then hold. At the force _lip_force gives, the joint it names is at its limit
+    and no joint it speaks for is past it."""
+    g2_model.build_model()
+    spec = mujoco.MjSpec.from_string((g2_model.BUILD / "g2_workcell.xml").read_text())
+    plain = bl.build()
+    for s in "rl":
+        site = plain.site(f"tcp_{s}")
+        b = spec.body(plain.body(int(site.bodyid[0])).name).add_body()
+        b.name, b.pos, b.ipos, b.mass, b.inertia = f"lump_{s}", site.pos, [0.0, 0.0, 0.0], 1e-9, [1e-12] * 3
+        b.explicitinertial = True
+    m = spec.compile()
+    assert all(np.allclose(m.body_ipos[m.body(f"lump_{s}").id], 0.0) for s in "rl")      # the lump is a point on the lip
+    m.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_CONSTRAINT) | int(mujoco.mjtDisableBit.mjDSBL_CONTACT)
+    B = bl.Body(m)
+    lump = {s: m.body(f"lump_{s}").id for s in "rl"}
+    rated, share = np.array(bl.RATED_NM), 0.65
+    idx = {s: [flow.DOFS.index(n) for n in bl.ARMS[s]] for s in "rl"}
+    down = np.array([0.0, 0.0, -1.0])
+
+    def held(q: np.ndarray, s: str, kg: float, gravity: np.ndarray) -> np.ndarray:
+        m.body_mass[list(lump.values())] = 0.0
+        m.body_mass[lump[s]] = kg
+        m.opt.gravity[:] = gravity
+        out = B.torque(q, np.zeros_like(q), np.zeros_like(q))[idx[s]]
+        m.body_mass[list(lump.values())], m.opt.gravity[:] = 0.0, bl.G * down
+        return out
+
+    def joints_with(q: np.ndarray, s: str, f: float, u: np.ndarray) -> np.ndarray:
+        """What the seven joints hold with f newtons along u on the lip: the robot's own weight in real gravity,
+        plus what the lump alone asks for in a gravity along u."""
+        own = held(q, s, 0.0, bl.G * down)
+        return own + held(q, s, f / bl.G, bl.G * u) - held(q, s, 0.0, bl.G * u)
+
+    reset = posture()
+    bent = posture(**{R4: ik.RESET_POSE[R4] - 0.5, L4: ik.RESET_POSE[L4] + 0.5, R1: ik.RESET_POSE[R1] + 0.3,
+                      ik.ARM_L[0]: ik.RESET_POSE[ik.ARM_L[0]] - 0.3, ik.ARM_R[5]: ik.RESET_POSE[ik.ARM_R[5]] + 0.4,
+                      ik.ARM_L[5]: ik.RESET_POSE[ik.ARM_L[5]] - 0.4})
+    signs = set()
+    for q in (vec(reset), vec(bent)):
+        for v in ([0.2, 0.0, -0.1], [-0.1, 0.05, 0.2], [0.0, -0.2, 0.05], [0.1, 0.1, -0.2]):
+            v = np.array(v)
+            tau = B.torque(q, np.zeros_like(q), np.zeros_like(q))            # also sets the posture for the Jacobian
+            ts = {s: tau[idx[s]] for s in "rl"}
+            out = bl._lip_force(B, ts, {s: v for s in "rl"}, rated, share)
+            for s in "rl":
+                # a weight really hung on the lip, in real gravity: the plainest case
+                n, joint = out[s]["down"]["all"]
+                real = held(q, s, n / bl.G, bl.G * down)
+                assert np.isclose(abs(real[joint - 1]) / rated[joint - 1], share, atol=1e-6)
+                assert np.max(np.abs(real) / rated) <= share + 1e-6
+                for name, u in (("down", down), ("against_motion", -v / np.linalg.norm(v))):
+                    for group, rows in (("all", slice(0, 7)), ("wrist", slice(5, 7))):
+                        n, joint = out[s][name][group]
+                        assert 0 < n < 1e4
+                        after = np.abs(joints_with(q, s, n, u)) / rated
+                        assert np.isclose(after[joint - 1], share, atol=1e-6), (s, name, group, joint, after)
+                        assert np.max(after[rows]) <= share + 1e-6, (s, name, group, after)      # the others are inside
+                        more = np.abs(joints_with(q, s, 1.02 * n, u)) / rated
+                        assert more[joint - 1] > share + 1e-6                                    # and no more fits
+                        signs.add(bool(ts[s][joint - 1] * (joints_with(q, s, n, u)[joint - 1] - ts[s][joint - 1]) > 0))
+    assert signs == {True, False}        # forces that add to what a joint already holds, and forces that take from it
 
 
 def test_the_declared_payload_decides_and_the_reference_payload_is_a_result_of_its_own():

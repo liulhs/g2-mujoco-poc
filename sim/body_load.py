@@ -188,9 +188,10 @@ def _lip_force(B: Body, tau: dict, v_lip: dict, rated: np.ndarray, share: float 
             dirs["against_motion"] = -v_lip[s] / speed
         res = {}
         for name, u in dirs.items():
-            c = J.T @ u                                   # Nm per N on each joint
+            c = J.T @ u                                   # Nm per N that the force itself puts on each joint
+            # M a + bias = tau + J^T f: with F newtons along u the joints give t - c F, which must stay in +-room
             with np.errstate(divide="ignore", invalid="ignore"):
-                cap = np.where(np.abs(c) > 1e-9, (room - np.sign(c) * t) / np.abs(c), np.inf)
+                cap = np.where(np.abs(c) > 1e-9, (room + np.sign(c) * t) / np.abs(c), np.inf)
             res[name] = cap
         with np.errstate(divide="ignore"):
             res["any"] = (room - np.abs(t)) / np.maximum(np.linalg.norm(J, axis=0), 1e-9)
