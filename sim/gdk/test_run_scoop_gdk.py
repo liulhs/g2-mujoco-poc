@@ -185,10 +185,11 @@ class SimRobot:
         self.status, self.status_reads = status, []
         self.status_cost, self.status_on_main, self.lock = 0.0, 0, None    # s a status call takes (or a callable, inf: hangs)
         self.low_latency, self.planned, self.plan_busy = [], [], -1.0      # what must stay empty
-        # the chassis cancel: s the call takes (inf: it never returns; (s, error): it raises after s), every call
-        # (when, on the streaming thread?), the runner's cancel objects, and what lets a call that hangs go at the end
+        # the chassis cancel: s the call takes (inf: it never returns; (s, error): it raises after s; a callable of
+        # the robot: one of these per call), every call (when, on the streaming thread?), the runner's cancel
+        # objects, what lets a call that hangs go at the end, and how many thread starts are still to be refused
         self.cancel_cost, self.cancel_calls, self.cancels, self.lock2 = 0.0, [], [], None
-        self.cancel_stop, self.no_thread = threading.Event(), False
+        self.cancel_stop, self.no_thread, self.inline_ok = threading.Event(), 0, False
 
     def advance(self, dt: float) -> None:
         for _ in range(max(1, round(dt / TICK)) if dt > 0 else 0):
@@ -356,7 +357,8 @@ def cancel_call(robot) -> None:
     holding up the stream (Lockstep, as for the status thread); on the streaming thread it holds it up."""
     main = threading.current_thread() is threading.main_thread()
     robot.cancel_calls.append((robot.t, main))
-    cost, error = robot.cancel_cost if isinstance(robot.cancel_cost, tuple) else (robot.cancel_cost, None)
+    cost = robot.cancel_cost(robot) if callable(robot.cancel_cost) else robot.cancel_cost
+    cost, error = cost if isinstance(cost, tuple) else (cost, None)
     if cost and main:
         assert math.isfinite(cost), "a cancel that never returns, called on the streaming thread"
         robot.advance(cost)
@@ -501,6 +503,7 @@ def install_fake(monkeypatch: pytest.MonkeyPatch, robot: SimRobot, operator: Ope
 
     def cancel_start(self) -> None:
         if robot.no_thread:
+            robot.no_thread -= 1
             raise RuntimeError("can't start new thread")
         lock2.watch = types.SimpleNamespace(thread=self.thread, _stop=robot.cancel_stop)
         robot.cancels.append(self)
@@ -528,8 +531,9 @@ def never_the_wrong_interface(robot: SimRobot) -> None:
     went to joint_servo_control), and no planned joint move (joint_control_request) was sent."""
     assert robot.low_latency == [] and robot.planned == []
     assert robot.status_on_main == 0          # the status is read in a thread of its own, never by the stream
-    # the chassis cancel: once at most in a run, and never on the thread that streams
-    assert robot.log.count("cancel") <= 1 and not any(main for _, main in robot.cancel_calls)
+    # the chassis cancel: twice at most in a run (a second try at rest after a definite failure), and never on the
+    # thread that streams, but for a second try for which there was no thread either
+    assert robot.log.count("cancel") <= 2 and (robot.inline_ok or not any(main for _, main in robot.cancel_calls))
 
 
 def _run(monkeypatch: pytest.MonkeyPatch, plan: Path, robot: SimRobot, *extra: str, operator: Operator | None = None,
@@ -1969,8 +1973,9 @@ def test_a_chassis_cancel_that_raises_is_said_as_failed_in_a_stop_and_go_plan(tm
     robot = SimRobot(drift={R4: 0.05})
     with caplog.at_level("ERROR", logger="g2_scoop"):
         assert _run(monkeypatch, _doc(tmp_path), robot, pnc_state=2) == 2                  # 2: still driving
-    assert robot.log == ["drive:+0.000,+0.000,-90.0", "cancel"]         # once: a cancel that failed is not tried again
-    assert "The chassis cancel FAILED (RuntimeError: PNC is not answering)" in caplog.text
+    assert robot.log == ["drive:+0.000,+0.000,-90.0", "cancel", "cancel"]      # tried once more, the arms at rest
+    assert re.search(r"The chassis cancel FAILED \(RuntimeError: PNC is not answering; a second try with the arms at rest, "
+                     r"\d\.\d\d s after the abort began: RuntimeError: PNC is not answering\)", caplog.text)
     assert "hardware E-STOP now" in caplog.text and "chassis task was cancelled" not in caplog.text
 
 

@@ -1441,6 +1441,14 @@ class ChassisCancel:
             self.took = time.monotonic() - self.t0
             self.finished.set()
 
+    def here(self) -> None:
+        """The same call in line, on the calling thread: only for a second try for which no thread could be
+        started, with the arms at rest."""
+        try:
+            self._run()
+        except BaseException:
+            pass
+
 
 # ---- the robot -----------------------------------------------------------------------------------------------------
 class ScoopG2(rp.G2):
@@ -1455,6 +1463,7 @@ class ScoopG2(rp.G2):
         self.braked = ""                                     # what an abort in motion did before stop()
         self.cancel: ChassisCancel | None = None             # the chassis cancel issued since the last leg began
         self.cancel_failed = ""                              # why that cancel could not be issued in its thread
+        self.cancel_at: float | None = None                  # when the abort first went to cancel the chassis
         self.last_target: tuple[float, ...] | None = None    # the last servo target sent: what the arms hold
         self.targets = 0                                     # servo targets sent in this run
         self.guard: TorqueGuard | None = None                # armed by start_guard(), then fed by every read
@@ -1684,7 +1693,7 @@ class ScoopG2(rp.G2):
         req.target.position.x, req.target.position.y = dx, dy
         req.target.orientation.z, req.target.orientation.w = math.sin(dyaw / 2), math.cos(dyaw / 2)
         self.commanded = self.leg_running = True
-        self.legs_started, self.cancel, self.cancel_failed = self.legs_started + 1, None, ""
+        self.legs_started, self.cancel, self.cancel_failed, self.cancel_at = self.legs_started + 1, None, "", None
         self.pnc.relative_move(req)
         return old_id
 
@@ -1719,10 +1728,12 @@ class ScoopG2(rp.G2):
 
     def cancel_chassis(self) -> None:
         """Tell the chassis to stop: Pnc.cancel_task, issued at once from a thread of its own (ChassisCancel), and
-        only once for a leg: a second call here does nothing. This returns at once, so it may be called with the
-        arms still moving; how the call ended is collected by _chassis_stop when the arm target is at rest."""
+        only once from here: a second call does nothing. This returns at once, so it may be called with the arms
+        still moving; how the call ended is collected by _chassis_stop when the arm target is at rest (which may
+        try once more if this one has definitely failed)."""
         if self.cancel is not None or self.cancel_failed:
             return
+        self.cancel_at = time.monotonic()
         if self.pnc is None or not hasattr(self.pnc, "cancel_task"):
             self.cancel_failed = "this GDK build has no Pnc.cancel_task"
             return
@@ -1730,32 +1741,56 @@ class ScoopG2(rp.G2):
         try:
             cancel.start()
             self.cancel = cancel
-        except Exception as exc:                 # no thread to be had: said, and nothing is called in line here
+        except Exception as exc:                 # no thread to be had: not called in line here, the arms may be moving
             LOG.warning("the chassis cancel could not be issued in a thread of its own: %s", exc)
             self.cancel_failed = f"its thread could not be started, {type(exc).__name__}: {exc}"
 
+    @staticmethod
+    def _cancel_answer(c: ChassisCancel) -> tuple[str, bool]:
+        """Wait for the answer of a cancel call, up to CANCEL_LIMIT after it was issued. Returns (why it failed, ""
+        if it did not; is the failure definite). No answer in time, or a Ctrl-C before the answer, is a failure
+        that is not definite: the call may still be running."""
+        try:
+            while not c.finished.is_set() and time.monotonic() - c.t0 < CANCEL_LIMIT:
+                time.sleep(CANCEL_POLL)
+            if c.finished.is_set():
+                return c.error, True
+            return f"cancel_task has given no answer {time.monotonic() - c.t0:.2f} s after the call", False
+        except KeyboardInterrupt:
+            if c.finished.is_set():
+                return c.error, True
+            return (f"the wait for the answer of cancel_task was ended by Ctrl-C {time.monotonic() - c.t0:.2f} s after "
+                    "the call, without an answer"), False
+
     def _chassis_stop(self) -> str:
         """The chassis part of every abort message. The cancel was issued when the brake began if a leg was under
-        way then; otherwise it is issued here, with the arms at rest (once is enough, and the same way: a call
-        that hangs must not hang the abort). Its answer is waited for up to CANCEL_LIMIT after the call."""
+        way then; otherwise it is issued here, with the arms at rest (the same way: a call that hangs must not
+        hang the abort). Its answer is waited for up to CANCEL_LIMIT after the call.
+
+        A first cancel that has DEFINITELY failed (it raised, it was refused, its thread could not be started) is
+        tried once more here, the arms being at rest: a chassis that drives on is the greater risk. In a thread
+        again, with the same time limit; in line if no thread can be had. Not where the first gave no answer (it
+        may still be running: never two calls at once), and never more than two calls."""
         if not self.legs_started:
             return "No chassis leg had been started in this run."
         self.cancel_chassis()
-        c, failed, known = self.cancel, self.cancel_failed, True
-        if c is not None:
+        c = self.cancel
+        failed, known = self._cancel_answer(c) if c is not None else (self.cancel_failed, True)
+        second = ""
+        if failed and known and self.pnc is not None and hasattr(self.pnc, "cancel_task"):
+            LOG.warning("chassis cancel: %s; trying once more, the arms are at rest", failed)
+            first, c = failed, ChassisCancel(self.pnc.cancel_task)
             try:
-                while not c.finished.is_set() and time.monotonic() - c.t0 < CANCEL_LIMIT:
-                    time.sleep(CANCEL_POLL)
-                if c.finished.is_set():
-                    failed = c.error
-                else:
-                    failed, known = f"cancel_task has given no answer {time.monotonic() - c.t0:.2f} s after the call", False
-            except KeyboardInterrupt:
-                if c.finished.is_set():
-                    failed = c.error
-                else:
-                    failed, known = (f"the wait for the answer of cancel_task was ended by Ctrl-C "
-                                     f"{time.monotonic() - c.t0:.2f} s after the call, without an answer"), False
+                c.start()
+            except Exception:                    # no thread for this one either: in line, the arms are at rest
+                c.here()
+            self.cancel = c
+            failed, known = self._cancel_answer(c)
+            since = time.monotonic() - (self.cancel_at if self.cancel_at is not None else c.t0)
+            if failed:
+                failed = f"{first}; a second try with the arms at rest, {since:.2f} s after the abort began: {failed}"
+            else:
+                second = f" at the second try, {since:.2f} s after the abort began (the first cancel failed: {first})"
         if failed:
             LOG.warning("chassis cancel: %s", failed)
             return (f"The chassis cancel FAILED ({failed}): "
@@ -1763,8 +1798,8 @@ class ScoopG2(rp.G2):
                     + (" and a leg was under way: hardware E-STOP now." if self.leg_running
                        else " (no leg of this run was under way): hardware E-STOP if the chassis moves."))
         took = f" cancel_task answered after {c.took * 1e3:.0f} ms." if c is not None and c.took is not None else ""
-        return ("The chassis task was cancelled." if self.leg_running
-                else "A chassis cancel was sent too (no leg of this run was under way).") + took
+        return (f"The chassis task was cancelled{second}." if self.leg_running
+                else f"A chassis cancel was sent too{second} (no leg of this run was under way).") + took
 
     def settle(self, first: Step) -> None:
         """Bring the joints from within the plan's bound of the first posture onto it: a short stream on the
@@ -2328,8 +2363,15 @@ class FlowDriver:
                 age = now - self.t_last
                 if age > SERVO_GAP or now - t0 >= FLOW_BRAKE_TIMEOUT:
                     break
+                rate = self.rate
                 self._advance(age, None, caps)
-                held += self._inside_step()
+                back = self._inside_step()
+                held += back
+                if back and self.rate <= 0.0:
+                    # the law came to rest in the very step that was held back: the target is short of that rest
+                    # and this step is a large one. The brake does not end on it: it goes on from here at half
+                    # the rate, until a step of the law's own ends at rest (a last step of about a * dt * dt)
+                    self.rate = 0.5 * rate
                 self._mark(now)
                 self.t_last = now
                 self._request("g2_scoop:brake")
